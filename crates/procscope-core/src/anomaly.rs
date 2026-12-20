@@ -1272,4 +1272,275 @@ mod tests {
         );
         assert!(events.is_empty(), "unexpected events: {events:#?}");
     }
+
+    #[test]
+    fn monotonic_fds_detected_and_fluctuating_fds_ignored() {
+        let mut monotonic = AnalysisInput::default();
+        for second in 0..=30_u64 {
+            let t = second * TICK_MS;
+            monotonic.tree.push(tree_at(t, 50 * MIB, 5.0));
+            let mut process = proc_at(t, 300, "server", 50 * MIB);
+            process.sample.fds = 10 + second as u32;
+            process.sample.threads = 4;
+            monotonic.processes.push(process);
+        }
+
+        let events = analyze_with_defaults(&monotonic);
+        assert_eq!(events.len(), 1, "events: {events:#?}");
+        assert_eq!(events[0].kind, EventKind::FdLeak);
+        assert_eq!(events[0].pid, Some(300));
+        assert_eq!(events[0].t_ms, 30_000);
+        assert_eq!(events[0].value, Some(40.0));
+        assert_eq!(events[0].details["increase"], 30);
+        assert_eq!(events[0].details["start"], 10);
+        assert_eq!(events[0].details["end"], 40);
+
+        let mut fluctuating = AnalysisInput::default();
+        let pattern = [10_u32, 12, 14, 11, 13, 12, 15, 10, 14, 12];
+        for second in 0..=30_u64 {
+            let t = second * TICK_MS;
+            fluctuating.tree.push(tree_at(t, 50 * MIB, 5.0));
+            let mut process = proc_at(t, 301, "server", 50 * MIB);
+            process.sample.fds = pattern[second as usize % pattern.len()];
+            process.sample.threads = 4;
+            fluctuating.processes.push(process);
+        }
+
+        let events = analyze_with_defaults(&fluctuating);
+        assert!(
+            events_of_kind(&events, EventKind::FdLeak).is_empty(),
+            "fluctuating FDs must not report a leak: {events:#?}"
+        );
+        assert!(events.is_empty(), "unexpected events: {events:#?}");
+    }
+
+    #[test]
+    fn monotonic_threads_detected_and_fluctuating_threads_ignored() {
+        let mut monotonic = AnalysisInput::default();
+        for second in 0..=30_u64 {
+            let t = second * TICK_MS;
+            monotonic.tree.push(tree_at(t, 50 * MIB, 5.0));
+            let mut process = proc_at(t, 400, "worker", 50 * MIB);
+            process.sample.fds = 10;
+            process.sample.threads = 4 + (second / 2) as u32;
+            monotonic.processes.push(process);
+        }
+
+        let events = analyze_with_defaults(&monotonic);
+        assert_eq!(events.len(), 1, "events: {events:#?}");
+        assert_eq!(events[0].kind, EventKind::ThreadLeak);
+        assert_eq!(events[0].pid, Some(400));
+        assert_eq!(events[0].t_ms, 30_000);
+        assert_eq!(events[0].value, Some(19.0));
+        assert_eq!(events[0].details["increase"], 15);
+        assert_eq!(events[0].details["start"], 4);
+        assert_eq!(events[0].details["end"], 19);
+
+        let mut fluctuating = AnalysisInput::default();
+        let pattern = [4_u32, 8, 12, 9, 11, 7, 13, 8, 12, 6];
+        for second in 0..=30_u64 {
+            let t = second * TICK_MS;
+            fluctuating.tree.push(tree_at(t, 50 * MIB, 5.0));
+            let mut process = proc_at(t, 401, "worker", 50 * MIB);
+            process.sample.fds = 10;
+            process.sample.threads = pattern[second as usize % pattern.len()];
+            fluctuating.processes.push(process);
+        }
+
+        let events = analyze_with_defaults(&fluctuating);
+        assert!(
+            events_of_kind(&events, EventKind::ThreadLeak).is_empty(),
+            "fluctuating threads must not report a leak: {events:#?}"
+        );
+        assert!(events.is_empty(), "unexpected events: {events:#?}");
+    }
+
+    #[test]
+    fn config_overrides_thresholds_and_warmup_range() {
+        let default = AnomalyConfig::default();
+        assert_eq!(default.memory_leak_warmup_ms, 12_000);
+        assert_eq!(default.effective_memory_leak_warmup_ms(), 12_000);
+        assert_eq!(
+            AnomalyConfig {
+                memory_leak_warmup_ms: 5_000,
+                ..default.clone()
+            }
+            .effective_memory_leak_warmup_ms(),
+            MIN_MEMORY_LEAK_WARMUP_MS
+        );
+        assert_eq!(
+            AnomalyConfig {
+                memory_leak_warmup_ms: 20_000,
+                ..default.clone()
+            }
+            .effective_memory_leak_warmup_ms(),
+            MAX_MEMORY_LEAK_WARMUP_MS
+        );
+        assert_eq!(
+            AnomalyConfig {
+                memory_leak_warmup_ms: 14_500,
+                ..default.clone()
+            }
+            .effective_memory_leak_warmup_ms(),
+            14_500
+        );
+
+        let mut input = AnalysisInput::default();
+        for second in 0..=20_u64 {
+            let t = second * TICK_MS;
+            let child_ram = if second >= 10 { 80 * MIB } else { 20 * MIB };
+            input.tree.push(tree_at(t, 80 * MIB + child_ram, 5.0));
+            input.processes.push(proc_at(t, 100, "parent", 80 * MIB));
+            input.processes.push(proc_at(t, 200, "child", child_ram));
+        }
+        input.logs = vec![
+            log_at(7_000, LogStream::Stdout, "a"),
+            log_at(10_000, LogStream::Stdout, "b"),
+            log_at(13_000, LogStream::Stdout, "c"),
+        ];
+
+        let strict = AnomalyConfig {
+            spike_min_delta_pct: 500.0,
+            ram_spike_absolute_bytes: u64::MAX,
+            ..default.clone()
+        };
+        assert!(events_of_kind(&analyze(&input, &strict), EventKind::SpikeRam).is_empty());
+
+        let capped = AnomalyConfig {
+            max_logs_per_event: 1,
+            ..default
+        };
+        let events = analyze(&input, &capped);
+        let spikes = events_of_kind(&events, EventKind::SpikeRam);
+        assert_eq!(spikes.len(), 1);
+        assert_eq!(log_times(spikes[0]), vec![7_000]);
+    }
+
+    #[test]
+    fn spike_tie_breaks_to_smallest_pid() {
+        let mut input = AnalysisInput::default();
+        for second in 0..=20_u64 {
+            let t = second * TICK_MS;
+            let stepped = second >= 10;
+            let child_ram = if stepped { 50 * MIB } else { 20 * MIB };
+            input.tree.push(tree_at(t, 60 * MIB + 2 * child_ram, 5.0));
+            input.processes.push(proc_at(t, 100, "parent", 60 * MIB));
+            input.processes.push(proc_at(t, 201, "worker-a", child_ram));
+            input.processes.push(proc_at(t, 202, "worker-b", child_ram));
+        }
+
+        let events = analyze_with_defaults(&input);
+        let spikes = events_of_kind(&events, EventKind::SpikeRam);
+        assert_eq!(spikes.len(), 1, "events: {events:#?}");
+        assert_eq!(spikes[0].pid, Some(201));
+        assert_eq!(spikes[0].process_name.as_deref(), Some("worker-a"));
+    }
+
+    #[test]
+    fn analyze_normalizes_unsorted_input() {
+        let mut sorted = AnalysisInput::default();
+        for second in 0..=20_u64 {
+            let t = second * TICK_MS;
+            let child_ram = if second >= 10 { 80 * MIB } else { 20 * MIB };
+            sorted.tree.push(tree_at(t, 80 * MIB + child_ram, 5.0));
+            sorted.processes.push(proc_at(t, 100, "parent", 80 * MIB));
+            sorted.processes.push(proc_at(t, 200, "child", child_ram));
+        }
+        sorted.logs = vec![
+            log_at(6_000, LogStream::Stdout, "early"),
+            log_at(10_000, LogStream::Stderr, "boom"),
+            log_at(13_000, LogStream::Stdout, "late"),
+        ];
+
+        let mut reversed = sorted.clone();
+        reversed.tree.reverse();
+        reversed.processes.reverse();
+        reversed.logs.reverse();
+
+        let from_sorted = analyze_with_defaults(&sorted);
+        let from_reversed = analyze_with_defaults(&reversed);
+        assert!(!from_sorted.is_empty());
+        assert_eq!(from_sorted, from_reversed);
+    }
+
+    #[test]
+    fn count_leak_respects_max_drop_tolerance() {
+        let mut input = AnalysisInput::default();
+        for second in 0..=30_u64 {
+            let t = second * TICK_MS;
+            input.tree.push(tree_at(t, 50 * MIB, 5.0));
+
+            let mut fd_service = proc_at(t, 700, "fd-service", 25 * MIB);
+            fd_service.sample.fds = if second == 15 { 22 } else { 10 + second as u32 };
+            fd_service.sample.threads = 4;
+            input.processes.push(fd_service);
+
+            let mut thread_service = proc_at(t, 701, "thread-service", 25 * MIB);
+            thread_service.sample.fds = 10;
+            thread_service.sample.threads = if second == 15 { 16 } else { 4 + second as u32 };
+            input.processes.push(thread_service);
+        }
+
+        let tolerant = AnomalyConfig {
+            fd_leak_max_drop: 2,
+            thread_leak_max_drop: 2,
+            ..AnomalyConfig::default()
+        };
+        let events = analyze(&input, &tolerant);
+        let fd_leaks = events_of_kind(&events, EventKind::FdLeak);
+        let thread_leaks = events_of_kind(&events, EventKind::ThreadLeak);
+        assert_eq!(fd_leaks.len(), 1, "events: {events:#?}");
+        assert_eq!(fd_leaks[0].pid, Some(700));
+        assert_eq!(thread_leaks.len(), 1, "events: {events:#?}");
+        assert_eq!(thread_leaks[0].pid, Some(701));
+
+        let strict = AnomalyConfig {
+            fd_leak_max_drop: 1,
+            thread_leak_max_drop: 1,
+            ..AnomalyConfig::default()
+        };
+        let strict_events = analyze(&input, &strict);
+        assert!(
+            strict_events.is_empty(),
+            "drops above tolerance must reject monotonic leaks: {strict_events:#?}"
+        );
+    }
+
+    #[test]
+    fn analysis_is_deterministic_and_sorted() {
+        let mut input = AnalysisInput::default();
+        for second in 0..=45_u64 {
+            let t = second * TICK_MS;
+            let cpu = if (10..35).contains(&second) {
+                65.0
+            } else {
+                5.0
+            };
+            input
+                .tree
+                .push(tree_at(t, 100 * MIB + second * 200_000, cpu));
+            let mut process = proc_at(t, 600, "server", 100 * MIB);
+            process.sample.fds = 10 + second as u32;
+            process.sample.cpu_pct = if (10..35).contains(&second) {
+                60.0
+            } else {
+                5.0
+            };
+            input.processes.push(process);
+        }
+        input.logs = vec![
+            log_at(10_000, LogStream::Stdout, "boom"),
+            log_at(9_000, LogStream::Stderr, "before"),
+            log_at(11_000, LogStream::Stdout, "after"),
+        ];
+
+        let first = analyze_with_defaults(&input);
+        let second = analyze_with_defaults(&input);
+        assert!(!first.is_empty());
+        assert_eq!(first, second);
+        assert!(first.windows(2).all(|w| w[0].t_ms <= w[1].t_ms));
+        assert!(first.iter().all(|event| event.kind == EventKind::SpikeCpu
+            || event.kind == EventKind::FdLeak
+            || event.kind == EventKind::MemoryLeak));
+    }
 }
