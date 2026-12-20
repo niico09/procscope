@@ -923,3 +923,353 @@ fn detect_count_leak(
         details,
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::LogStream;
+
+    const TICK_MS: u64 = 1_000;
+
+    fn tree_at(t_ms: u64, pss_bytes: u64, cpu_pct: f64) -> TreeSample {
+        TreeSample {
+            t_ms,
+            rss_bytes: pss_bytes,
+            pss_bytes,
+            cpu_pct,
+            gpu_pct: None,
+            vram_bytes: None,
+            threads: 4,
+            fds: 10,
+        }
+    }
+
+    fn proc_at(t_ms: u64, pid: i32, name: &str, pss_bytes: u64) -> TimedProcessSample {
+        TimedProcessSample {
+            t_ms,
+            sample: ProcessSample {
+                pid,
+                ppid: 1,
+                name: name.to_string(),
+                cmdline: name.to_string(),
+                cpu_pct: 0.0,
+                rss_bytes: pss_bytes,
+                pss_bytes,
+                threads: 4,
+                fds: 10,
+                gpu_pct: None,
+                vram_bytes: None,
+            },
+        }
+    }
+
+    fn log_at(t_ms: u64, stream: LogStream, line: &str) -> LogLine {
+        LogLine {
+            t_ms,
+            stream,
+            pid: None,
+            line: line.to_string(),
+        }
+    }
+
+    fn approx_abs(actual: f64, expected: f64, tolerance: f64) -> bool {
+        (actual - expected).abs() <= tolerance
+    }
+
+    fn events_of_kind(events: &[DetectedEvent], kind: EventKind) -> Vec<&DetectedEvent> {
+        events.iter().filter(|e| e.kind == kind).collect()
+    }
+
+    fn log_times(event: &DetectedEvent) -> Vec<u64> {
+        event.details["logs"]
+            .as_array()
+            .expect("details.logs array")
+            .iter()
+            .map(|v| v["t_ms"].as_u64().expect("log t_ms"))
+            .collect()
+    }
+
+    #[test]
+    fn flat_noisy_series_produces_no_events() {
+        let noise = [0.0, 0.5, -0.5, 0.25, -0.25];
+        let ram_noise_bytes = [0_i64, 500_000, -500_000, 250_000, -250_000];
+        let fd_pattern = [10_u32, 12, 11, 13, 10, 12];
+        let thread_pattern = [4_u32, 5, 4, 5, 4];
+        let mut input = AnalysisInput::default();
+
+        for second in 0..=100_u64 {
+            let t = second * TICK_MS;
+            let i = second as usize;
+            let n = noise[i % noise.len()];
+            let ram = (100 * MIB as i64 + ram_noise_bytes[i % ram_noise_bytes.len()]) as u64;
+            let mut tree = tree_at(t, ram, 10.0 + n * 0.8);
+            tree.gpu_pct = Some(15.0 + n * 0.4);
+            input.tree.push(tree);
+
+            let mut parent = proc_at(
+                t,
+                100,
+                "parent",
+                (60 * MIB as i64 + ram_noise_bytes[i % ram_noise_bytes.len()] / 2) as u64,
+            );
+            parent.sample.cpu_pct = 6.0 + n * 0.5;
+            parent.sample.fds = fd_pattern[i % fd_pattern.len()];
+            parent.sample.threads = thread_pattern[i % thread_pattern.len()];
+            input.processes.push(parent);
+
+            let mut child = proc_at(
+                t,
+                200,
+                "child",
+                (40 * MIB as i64 - ram_noise_bytes[i % ram_noise_bytes.len()] / 2) as u64,
+            );
+            child.sample.cpu_pct = 4.0 - n * 0.5;
+            child.sample.fds = fd_pattern[(i + 2) % fd_pattern.len()];
+            child.sample.threads = thread_pattern[(i + 1) % thread_pattern.len()];
+            input.processes.push(child);
+        }
+        input
+            .logs
+            .push(log_at(50 * TICK_MS, LogStream::Stdout, "ready"));
+
+        let events = analyze_with_defaults(&input);
+        assert!(events.is_empty(), "unexpected events: {events:#?}");
+    }
+
+    #[test]
+    fn ram_step_detects_spike_with_responsible_pid_and_log_window() {
+        let mut input = AnalysisInput::default();
+        for second in 0..=20_u64 {
+            let t = second * TICK_MS;
+            let stepped = second >= 10;
+            let child_ram = if stepped { 80 * MIB } else { 20 * MIB };
+            let mut tree = tree_at(t, 80 * MIB + child_ram, 5.0);
+            tree.threads = 8;
+            tree.fds = 20;
+            input.tree.push(tree);
+
+            input.processes.push(proc_at(t, 100, "parent", 80 * MIB));
+            input.processes.push(proc_at(t, 200, "child", child_ram));
+        }
+        input.logs = vec![
+            log_at(6_000, LogStream::Stdout, "too early"),
+            log_at(7_000, LogStream::Stdout, "window start"),
+            log_at(10_000, LogStream::Stderr, "boom"),
+            log_at(13_000, LogStream::Stdout, "window end"),
+            log_at(13_001, LogStream::Stdout, "too late"),
+        ];
+
+        let events = analyze_with_defaults(&input);
+        let spikes = events_of_kind(&events, EventKind::SpikeRam);
+        assert_eq!(spikes.len(), 1, "events: {events:#?}");
+        let spike = spikes[0];
+        assert_eq!(spike.t_ms, 10_000);
+        assert_eq!(spike.pid, Some(200));
+        assert_eq!(spike.process_name.as_deref(), Some("child"));
+        assert_eq!(spike.value, Some((160 * MIB) as f64));
+        assert_eq!(spike.details["responsible_pid"], 200);
+        assert_eq!(log_times(spike), vec![7_000, 10_000, 13_000]);
+        assert_eq!(spike.details["logs"][1]["stream"], "stderr");
+        assert_eq!(spike.details["logs"][1]["line"], "boom");
+        assert!(events
+            .iter()
+            .all(|event| event.kind != EventKind::SpikeCpu && event.kind != EventKind::SpikeGpu));
+    }
+
+    #[test]
+    fn ram_spike_falls_back_to_rss_when_pss_is_missing() {
+        let mut input = AnalysisInput::default();
+        for second in 0..=20_u64 {
+            let t = second * TICK_MS;
+            let child_ram = if second >= 10 { 80 * MIB } else { 20 * MIB };
+            let mut tree = tree_at(t, 0, 5.0);
+            tree.rss_bytes = 80 * MIB + child_ram;
+            input.tree.push(tree);
+
+            let mut parent = proc_at(t, 100, "parent", 0);
+            parent.sample.rss_bytes = 80 * MIB;
+            input.processes.push(parent);
+
+            let mut child = proc_at(t, 200, "child", 0);
+            child.sample.rss_bytes = child_ram;
+            input.processes.push(child);
+        }
+
+        let events = analyze_with_defaults(&input);
+        let spikes = events_of_kind(&events, EventKind::SpikeRam);
+        assert_eq!(spikes.len(), 1, "events: {events:#?}");
+        assert_eq!(spikes[0].pid, Some(200));
+        assert_eq!(spikes[0].value, Some((160 * MIB) as f64));
+    }
+
+    #[test]
+    fn cpu_and_gpu_spikes_include_responsible_pid_and_logs() {
+        let mut input = AnalysisInput::default();
+        for second in 0..=20_u64 {
+            let t = second * TICK_MS;
+            let cpu_step = second >= 10;
+            let gpu_step = second >= 15;
+            let mut tree = tree_at(t, 100 * MIB, if cpu_step { 62.0 } else { 12.0 });
+            tree.gpu_pct = Some(if gpu_step { 90.0 } else { 5.0 });
+            input.tree.push(tree);
+
+            let mut parent = proc_at(t, 500, "parent", 60 * MIB);
+            parent.sample.cpu_pct = 10.0;
+            input.processes.push(parent);
+
+            let mut worker = proc_at(t, 501, "worker", 30 * MIB);
+            worker.sample.cpu_pct = if cpu_step { 52.0 } else { 2.0 };
+            input.processes.push(worker);
+
+            let mut gpu_worker = proc_at(t, 502, "gpu-worker", 10 * MIB);
+            gpu_worker.sample.gpu_pct = Some(if gpu_step { 88.0 } else { 2.0 });
+            input.processes.push(gpu_worker);
+        }
+        input.logs = vec![
+            log_at(6_000, LogStream::Stdout, "too early cpu"),
+            log_at(7_000, LogStream::Stdout, "cpu start"),
+            log_at(10_000, LogStream::Stderr, "cpu boom"),
+            log_at(13_000, LogStream::Stdout, "cpu end"),
+            log_at(13_001, LogStream::Stdout, "gpu window only"),
+            log_at(14_000, LogStream::Stdout, "gpu boom"),
+            log_at(18_000, LogStream::Stdout, "gpu end"),
+            log_at(18_001, LogStream::Stdout, "too late gpu"),
+        ];
+
+        let events = analyze_with_defaults(&input);
+        assert_eq!(events.len(), 2, "events: {events:#?}");
+
+        let cpu = events_of_kind(&events, EventKind::SpikeCpu);
+        assert_eq!(cpu.len(), 1);
+        assert_eq!(cpu[0].t_ms, 10_000);
+        assert_eq!(cpu[0].pid, Some(501));
+        assert_eq!(cpu[0].process_name.as_deref(), Some("worker"));
+        assert_eq!(cpu[0].value, Some(62.0));
+        assert_eq!(log_times(cpu[0]), vec![7_000, 10_000, 13_000]);
+
+        let gpu = events_of_kind(&events, EventKind::SpikeGpu);
+        assert_eq!(gpu.len(), 1);
+        assert_eq!(gpu[0].t_ms, 15_000);
+        assert_eq!(gpu[0].pid, Some(502));
+        assert_eq!(gpu[0].process_name.as_deref(), Some("gpu-worker"));
+        assert_eq!(gpu[0].value, Some(90.0));
+        assert_eq!(log_times(gpu[0]), vec![13_000, 13_001, 14_000, 18_000]);
+    }
+
+    #[test]
+    fn spike_cooldown_suppresses_duplicate_events() {
+        let mut input = AnalysisInput::default();
+        for second in 0..=12_u64 {
+            let t = second * TICK_MS;
+            let cpu = if second >= 5 { 70.0 } else { 5.0 };
+            input.tree.push(tree_at(t, 100 * MIB, cpu));
+        }
+
+        let events = analyze_with_defaults(&input);
+        let spikes = events_of_kind(&events, EventKind::SpikeCpu);
+        assert_eq!(spikes.len(), 1, "events: {events:#?}");
+        assert_eq!(spikes[0].t_ms, 5_000);
+    }
+
+    #[test]
+    fn memory_leak_detects_ramp_after_warmup_and_ignores_warmup_peak() {
+        let mut ramp_input = AnalysisInput::default();
+        for second in 0..=72_u64 {
+            let t = second * TICK_MS;
+            let pss = if second <= 2 {
+                500 * MIB
+            } else if t < 12_000 {
+                100 * MIB
+            } else {
+                100 * MIB + (t - 12_000) * 20 * MIB / 60_000
+            };
+            ramp_input.tree.push(tree_at(t, pss, 5.0));
+        }
+
+        let events = analyze_with_defaults(&ramp_input);
+        let leaks = events_of_kind(&events, EventKind::MemoryLeak);
+        assert_eq!(leaks.len(), 1, "events: {events:#?}");
+        let leak = leaks[0];
+        assert_eq!(leak.pid, None);
+        assert_eq!(leak.t_ms, 72_000);
+        let slope = leak.value.expect("slope value");
+        assert!(
+            approx_abs(slope, 20.0, 0.5),
+            "slope was {slope}, events: {events:#?}"
+        );
+        assert!(leak.details["r2"].as_f64().unwrap() > 0.99);
+        assert_eq!(leak.details["warmup_ms"], 12_000);
+        assert_eq!(leak.details["scope"], "tree");
+        assert_eq!(leak.details["sample_count"], 61);
+
+        let mut peak_only_input = AnalysisInput::default();
+        for second in 0..=72_u64 {
+            let t = second * TICK_MS;
+            let pss = if second <= 2 { 500 * MIB } else { 100 * MIB };
+            peak_only_input.tree.push(tree_at(t, pss, 5.0));
+        }
+        let peak_only_events = analyze_with_defaults(&peak_only_input);
+        assert!(
+            events_of_kind(&peak_only_events, EventKind::MemoryLeak).is_empty(),
+            "warmup peak alone must not trigger a leak: {peak_only_events:#?}"
+        );
+    }
+
+    #[test]
+    fn memory_leak_is_detected_per_process_and_for_tree_totals() {
+        let mut input = AnalysisInput::default();
+        for second in 0..=72_u64 {
+            let t = second * TICK_MS;
+            let child_pss = if t < 12_000 {
+                20 * MIB
+            } else {
+                20 * MIB + (t - 12_000) * 20 * MIB / 60_000
+            };
+            let parent_pss = 80 * MIB;
+            input.tree.push(tree_at(t, parent_pss + child_pss, 5.0));
+            input.processes.push(proc_at(t, 100, "parent", parent_pss));
+            input.processes.push(proc_at(t, 200, "child", child_pss));
+        }
+
+        let events = analyze_with_defaults(&input);
+        let leaks = events_of_kind(&events, EventKind::MemoryLeak);
+        assert_eq!(leaks.len(), 2, "events: {events:#?}");
+
+        let tree_leak = leaks.iter().find(|e| e.pid.is_none()).expect("tree leak");
+        assert!(approx_abs(tree_leak.value.unwrap(), 20.0, 0.5));
+        let child_leak = leaks
+            .iter()
+            .find(|e| e.pid == Some(200))
+            .expect("child leak");
+        assert_eq!(child_leak.process_name.as_deref(), Some("child"));
+        assert_eq!(child_leak.details["scope"], "process");
+        assert!(approx_abs(child_leak.value.unwrap(), 20.0, 0.5));
+        assert!(leaks.iter().all(|e| e.pid != Some(100)));
+    }
+
+    #[test]
+    fn memory_leak_ignores_sawtooth_returning_to_baseline() {
+        let mut input = AnalysisInput::default();
+        for second in 0..=110_u64 {
+            let t = second * TICK_MS;
+            let pss = if t < 12_000 {
+                100 * MIB
+            } else {
+                let elapsed = (t - 12_000) % 20_000;
+                if elapsed < 10_000 {
+                    100 * MIB + elapsed * 10 * MIB / 10_000
+                } else {
+                    100 * MIB
+                }
+            };
+            input.tree.push(tree_at(t, pss, 5.0));
+        }
+
+        let events = analyze_with_defaults(&input);
+        assert!(
+            events_of_kind(&events, EventKind::MemoryLeak).is_empty(),
+            "sawtooth must not report a leak: {events:#?}"
+        );
+        assert!(events.is_empty(), "unexpected events: {events:#?}");
+    }
+}
