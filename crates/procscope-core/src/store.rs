@@ -33,6 +33,9 @@ use crate::model::{
 };
 
 /// Default interval between batched flushes.
+pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Version of the JSON document returned by [`Store::export_run_json`].
 pub const EXPORT_SCHEMA_VERSION: u32 = 1;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -478,6 +481,152 @@ impl Store {
     }
 }
 
+/// Buffers rows in memory and writes them in one transaction.
+///
+/// Call [`BatchWriter::flush_if_due`] with the current instant on each sampling
+/// tick, or [`BatchWriter::flush`] explicitly. [`BatchWriter::finish`] flushes
+/// any remaining rows. Tests can inject a deterministic start instant with
+/// [`BatchWriter::with_interval_at`].
+///
+/// # Error policy
+///
+/// A transient SQLite busy/locked error keeps the buffer intact so the next
+/// due flush retries the same batch. Any other error is treated as a data
+/// error: the failed batch is discarded (after the transaction rolled back)
+/// and the error is returned, so a single bad row cannot poison every later
+/// flush or grow memory without bound. Samples and process samples use
+/// `INSERT OR REPLACE`, so replaying or overlapping a tick replaces the row
+/// instead of failing the batch.
+pub struct BatchWriter<'a> {
+    store: &'a Store,
+    flush_interval: Duration,
+    last_flush: Instant,
+    buffer: BatchBuffer,
+}
+
+impl<'a> BatchWriter<'a> {
+    /// Create a writer with the default one-second flush interval.
+    pub fn new(store: &'a Store) -> Self {
+        Self::with_interval(store, DEFAULT_FLUSH_INTERVAL)
+    }
+
+    /// Create a writer with a custom flush interval starting at `Instant::now()`.
+    pub fn with_interval(store: &'a Store, flush_interval: Duration) -> Self {
+        Self::with_interval_at(store, flush_interval, Instant::now())
+    }
+
+    /// Create a writer with an explicit starting instant (deterministic tests).
+    pub fn with_interval_at(store: &'a Store, flush_interval: Duration, now: Instant) -> Self {
+        Self {
+            store,
+            flush_interval,
+            last_flush: now,
+            buffer: BatchBuffer::default(),
+        }
+    }
+
+    /// Buffer one tree sample.
+    pub fn push_sample(&mut self, run_id: i64, sample: &TreeSample) {
+        self.buffer.samples.push((run_id, sample.clone()));
+    }
+
+    /// Buffer one process sample for the given relative timestamp.
+    pub fn push_process_sample(&mut self, run_id: i64, t_ms: u64, sample: &ProcessSample) {
+        self.buffer
+            .process_samples
+            .push((run_id, t_ms, sample.clone()));
+    }
+
+    /// Buffer one event.
+    pub fn push_event(&mut self, run_id: i64, event: &NewEvent) {
+        self.buffer.events.push((run_id, event.clone()));
+    }
+
+    /// Buffer one log line.
+    pub fn push_log(&mut self, run_id: i64, log: &LogLine) {
+        self.buffer.logs.push((run_id, log.clone()));
+    }
+
+    /// Whether no rows are currently buffered.
+    pub fn is_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+
+    /// Flush the buffer if at least `flush_interval` elapsed since the previous
+    /// flush. Returns `true` when rows were written.
+    pub fn flush_if_due(&mut self, now: Instant) -> StoreResult<bool> {
+        if now.saturating_duration_since(self.last_flush) < self.flush_interval {
+            return Ok(false);
+        }
+        self.flush_at(now)
+    }
+
+    /// Flush all buffered rows in a single transaction.
+    pub fn flush(&mut self) -> StoreResult<()> {
+        self.flush_at(Instant::now())?;
+        Ok(())
+    }
+
+    /// Flush all buffered rows and consume the writer.
+    pub fn finish(mut self) -> StoreResult<()> {
+        self.flush()
+    }
+
+    fn flush_at(&mut self, now: Instant) -> StoreResult<bool> {
+        if self.buffer.is_empty() {
+            self.last_flush = now;
+            return Ok(false);
+        }
+        self.write_buffer()?;
+        self.last_flush = now;
+        Ok(true)
+    }
+
+    fn write_buffer(&mut self) -> StoreResult<()> {
+        let store = self.store;
+        let result = {
+            let buffer = &self.buffer;
+            store.in_transaction(|conn| insert_batch(conn, buffer))
+        };
+        match result {
+            Ok(()) => {
+                self.buffer.clear();
+                Ok(())
+            }
+            Err(error) => {
+                if !error.is_transient() {
+                    self.buffer.clear();
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct BatchBuffer {
+    samples: Vec<(i64, TreeSample)>,
+    process_samples: Vec<(i64, u64, ProcessSample)>,
+    events: Vec<(i64, NewEvent)>,
+    logs: Vec<(i64, LogLine)>,
+}
+
+impl BatchBuffer {
+    fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+            && self.process_samples.is_empty()
+            && self.events.is_empty()
+            && self.logs.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.samples.clear();
+        self.process_samples.clear();
+        self.events.clear();
+        self.logs.clear();
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct TimedProcessSample {
     t_ms: u64,
@@ -854,6 +1003,78 @@ fn insert_event_row(
     Ok(conn.last_insert_rowid())
 }
 
+fn insert_batch(conn: &Connection, buffer: &BatchBuffer) -> StoreResult<()> {
+    if !buffer.samples.is_empty() {
+        let mut stmt = conn.prepare_cached(
+            "INSERT OR REPLACE INTO samples \
+             (run_id, t_ms, rss, pss, cpu_pct, gpu_pct, vram, threads, fds) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        for (run_id, sample) in &buffer.samples {
+            stmt.execute(params![
+                *run_id,
+                u64_to_i64(sample.t_ms),
+                u64_to_i64(sample.rss_bytes),
+                u64_to_i64(sample.pss_bytes),
+                sample.cpu_pct,
+                sample.gpu_pct,
+                sample.vram_bytes.map(u64_to_i64),
+                u64_to_i64(sample.threads),
+                u64_to_i64(sample.fds),
+            ])?;
+        }
+    }
+
+    if !buffer.process_samples.is_empty() {
+        let mut stmt = conn.prepare_cached(
+            "INSERT OR REPLACE INTO process_samples \
+             (run_id, t_ms, pid, ppid, name, cmdline, rss, pss, cpu_pct, gpu_pct, vram, threads, fds) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        )?;
+        for (run_id, t_ms, sample) in &buffer.process_samples {
+            stmt.execute(params![
+                *run_id,
+                u64_to_i64(*t_ms),
+                sample.pid,
+                sample.ppid,
+                sample.name.as_str(),
+                sample.cmdline.as_str(),
+                u64_to_i64(sample.rss_bytes),
+                u64_to_i64(sample.pss_bytes),
+                sample.cpu_pct,
+                sample.gpu_pct,
+                sample.vram_bytes.map(u64_to_i64),
+                u64_to_i64(u64::from(sample.threads)),
+                u64_to_i64(u64::from(sample.fds)),
+            ])?;
+        }
+    }
+
+    if !buffer.events.is_empty() {
+        let mut stmt = conn.prepare_cached(INSERT_EVENT_SQL)?;
+        for (run_id, event) in &buffer.events {
+            insert_event_row(&mut stmt, conn, *run_id, event)?;
+        }
+    }
+
+    if !buffer.logs.is_empty() {
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO logs (run_id, t_ms, stream, pid, line) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (run_id, log) in &buffer.logs {
+            stmt.execute(params![
+                *run_id,
+                u64_to_i64(log.t_ms),
+                log.stream.as_str(),
+                log.pid,
+                log.line.as_str(),
+            ])?;
+        }
+    }
+
+    Ok(())
+}
+
 fn export_locked(conn: &Connection, run_id: i64) -> StoreResult<serde_json::Value> {
     ensure_run(conn, run_id)?;
     let run = serde_json::to_value(get_run_conn(conn, run_id)?)?;
@@ -1086,6 +1307,123 @@ mod tests {
             Store::default_path_from(None, None),
             Err(StoreError::NoDataDir)
         ));
+    }
+
+    #[test]
+    fn batch_writer_waits_for_interval_and_flushes_on_finish() {
+        let (_dir, store, _) = open_temp();
+        let run_id = store
+            .create_run(&run_meta("demo", None, None, None, 1_000))
+            .unwrap();
+
+        let start = Instant::now();
+        let mut writer = BatchWriter::with_interval_at(&store, Duration::from_secs(1), start);
+        writer.push_sample(run_id, &tree_sample(0));
+        writer.push_process_sample(run_id, 0, &process_sample(10, 1, "demo"));
+        writer.push_event(
+            run_id,
+            &NewEvent::new(EventKind::Mark, 0, "opened inventory screen"),
+        );
+        writer.push_log(
+            run_id,
+            &log_line(0, LogStream::Stdout, Some(10), "starting"),
+        );
+
+        // Nothing is persisted before the interval elapses.
+        assert!(!writer
+            .flush_if_due(start + Duration::from_millis(999))
+            .unwrap());
+        assert!(store.tree_series(run_id).unwrap().t_ms.is_empty());
+        assert!(store.process_series(run_id, None).unwrap().is_empty());
+        assert!(store.events(run_id, &[]).unwrap().is_empty());
+        assert!(store
+            .logs(run_id, &LogFilter::default())
+            .unwrap()
+            .is_empty());
+
+        // At the interval boundary everything is written.
+        assert!(writer.flush_if_due(start + Duration::from_secs(1)).unwrap());
+        assert_eq!(store.tree_series(run_id).unwrap().t_ms, vec![0]);
+        assert_eq!(store.process_series(run_id, None).unwrap().len(), 1);
+        assert_eq!(store.events(run_id, &[]).unwrap().len(), 1);
+        assert_eq!(store.logs(run_id, &LogFilter::default()).unwrap().len(), 1);
+
+        // `finish` flushes buffered rows without waiting for the interval.
+        writer.push_sample(run_id, &tree_sample(250));
+        writer.push_log(
+            run_id,
+            &log_line(250, LogStream::Stderr, Some(10), "warning"),
+        );
+        assert_eq!(store.tree_series(run_id).unwrap().t_ms, vec![0]);
+        writer.finish().unwrap();
+        assert_eq!(store.tree_series(run_id).unwrap().t_ms, vec![0, 250]);
+        assert_eq!(store.logs(run_id, &LogFilter::default()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn batch_writer_flush_rolls_back_the_whole_transaction_on_error() {
+        let (_dir, store, _) = open_temp();
+        let run_id = store
+            .create_run(&run_meta("demo", None, None, None, 1_000))
+            .unwrap();
+
+        let mut writer = BatchWriter::new(&store);
+        writer.push_sample(run_id, &tree_sample(0));
+        writer.push_log(
+            run_id,
+            &log_line(0, LogStream::Stdout, Some(10), "should roll back"),
+        );
+        // Missing parent run violates the foreign key and aborts the batch.
+        writer.push_event(9_999, &NewEvent::new(EventKind::Mark, 0, "invalid run"));
+        assert!(writer.flush().is_err());
+        // A data error discards the failed batch so later batches can persist.
+        assert!(writer.is_empty());
+
+        assert!(store.tree_series(run_id).unwrap().t_ms.is_empty());
+        assert!(store
+            .logs(run_id, &LogFilter::default())
+            .unwrap()
+            .is_empty());
+
+        writer.push_sample(run_id, &tree_sample(250));
+        writer.push_log(run_id, &log_line(250, LogStream::Stdout, Some(10), "clean"));
+        writer.finish().unwrap();
+        assert_eq!(store.tree_series(run_id).unwrap().t_ms, vec![250]);
+        assert_eq!(store.logs(run_id, &LogFilter::default()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn batch_writer_replaces_duplicate_ticks_without_poisoning_the_batch() {
+        let (_dir, store, _) = open_temp();
+        let run_id = store
+            .create_run(&run_meta("demo", None, None, None, 1_000))
+            .unwrap();
+
+        let mut writer = BatchWriter::new(&store);
+        writer.push_sample(run_id, &tree_sample(0));
+        writer.push_process_sample(run_id, 0, &process_sample(10, 1, "demo"));
+        writer.finish().unwrap();
+
+        let mut writer = BatchWriter::new(&store);
+        let duplicate = TreeSample {
+            rss_bytes: 200,
+            ..tree_sample(0)
+        };
+        let mut duplicate_process = process_sample(10, 1, "demo");
+        duplicate_process.rss_bytes = 777;
+        writer.push_sample(run_id, &duplicate);
+        writer.push_process_sample(run_id, 0, &duplicate_process);
+        writer.push_sample(run_id, &tree_sample(250));
+        writer.finish().unwrap();
+
+        let series = store.tree_series(run_id).unwrap();
+        assert_eq!(series.t_ms, vec![0, 250]);
+        assert_eq!(series.rss_bytes, vec![Some(200), Some(1_250)]);
+
+        let processes = store.process_series(run_id, None).unwrap();
+        assert_eq!(processes.len(), 1);
+        assert_eq!(processes[0].series.t_ms, vec![0]);
+        assert_eq!(processes[0].series.rss_bytes, vec![Some(777)]);
     }
 
     #[test]
