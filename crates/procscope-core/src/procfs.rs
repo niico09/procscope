@@ -435,6 +435,90 @@ fn parse_cpu_stat(contents: &str) -> Result<CpuStat, String> {
     })
 }
 
+/// Converts per-process tick deltas into `top`-compatible CPU percentages.
+///
+/// The first call establishes the baseline (all percentages are `0.0`). Later
+/// calls compare per-process ticks against total system ticks multiplied by the
+/// CPU count, so 100% means one fully used core.
+#[derive(Debug, Default)]
+pub struct CpuTracker {
+    prev_system_ticks: Option<u64>,
+    prev_process_ticks: HashMap<i32, u64>,
+}
+
+impl CpuTracker {
+    /// Create an empty tracker.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Update the tracker from raw tick counters and return CPU percentages by PID.
+    ///
+    /// `processes` contains `(pid, total_cpu_ticks)` pairs for the current tick.
+    /// Processes not seen on the previous tick or with a non-positive system
+    /// delta report `0.0`; vanished processes are no longer tracked.
+    pub fn update(
+        &mut self,
+        system_ticks: u64,
+        cpu_count: usize,
+        processes: &[(i32, u64)],
+    ) -> HashMap<i32, f64> {
+        let cpu_count = cpu_count as f64;
+        let mut percentages = HashMap::with_capacity(processes.len());
+        let previous_system = self.prev_system_ticks.replace(system_ticks);
+
+        let Some(previous_system) = previous_system else {
+            let mut next = HashMap::with_capacity(processes.len());
+            for &(pid, ticks) in processes {
+                percentages.insert(pid, 0.0);
+                next.insert(pid, ticks);
+            }
+            self.prev_process_ticks = next;
+            return percentages;
+        };
+
+        let system_delta = system_ticks.saturating_sub(previous_system);
+        let mut next = HashMap::with_capacity(processes.len());
+        for &(pid, ticks) in processes {
+            let cpu_pct = if system_delta == 0 {
+                0.0
+            } else if let Some(&previous_ticks) = self.prev_process_ticks.get(&pid) {
+                let process_delta = ticks.saturating_sub(previous_ticks);
+                (process_delta as f64 / system_delta as f64) * cpu_count * 100.0
+            } else {
+                0.0
+            };
+            percentages.insert(pid, cpu_pct);
+            next.insert(pid, ticks);
+        }
+        self.prev_process_ticks = next;
+        percentages
+    }
+
+    /// Read `/proc/stat` and per-process ticks from `source` and compute CPU
+    /// percentages for `pids`. Unreadable process entries are skipped with a warning.
+    pub fn sample(&mut self, source: &ProcSource, pids: &[i32]) -> HashMap<i32, f64> {
+        let cpu_stat = match source.cpu_stat() {
+            Ok(cpu_stat) => cpu_stat,
+            Err(error) => {
+                tracing::warn!(error = %error, "failed to read /proc/stat; skipping CPU sample");
+                return HashMap::new();
+            }
+        };
+
+        let mut processes = Vec::with_capacity(pids.len());
+        for &pid in pids {
+            match source.stat(pid) {
+                Ok(stat) => processes.push((pid, stat.cpu_ticks())),
+                Err(error) => {
+                    tracing::warn!(pid, error = %error, "skipping process while computing CPU usage");
+                }
+            }
+        }
+        self.update(cpu_stat.total_ticks, cpu_stat.cpu_count, &processes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,6 +629,77 @@ mod tests {
         assert_eq!(sample.pss_bytes, 100 * 1024);
         assert_eq!(sample.threads, 4);
         assert_eq!(source.threads(401).unwrap(), 4);
+    }
+
+    #[test]
+    fn cpu_tracker_uses_tick_deltas_against_system_ticks_and_cpu_count() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        // First tick: system total = 10 + 0 + 10 + 80 = 100 ticks across 2 CPUs.
+        write_file(
+            &root.join("stat"),
+            "cpu  10 0 10 80 0 0 0 0 0 0\n\
+             cpu0 5 0 5 40 0 0 0 0 0 0\n\
+             cpu1 5 0 5 40 0 0 0 0 0 0\n",
+        );
+        // Process 600 has 4 + 6 = 10 ticks on the first tick.
+        write_file(
+            &root.join("600").join("stat"),
+            &stat_line(600, "burner", 1, 600, 4, 6),
+        );
+
+        let source = ProcSource::new(root);
+        let cpu = source.cpu_stat().unwrap();
+        assert_eq!(cpu.total_ticks, 100);
+        assert_eq!(cpu.cpu_count, 2);
+
+        let mut tracker = CpuTracker::new();
+        let first = tracker.sample(&source, &[600]);
+        assert_eq!(first.get(&600), Some(&0.0));
+
+        // Second tick: system total = 20 + 0 + 20 + 160 = 200 (delta 100).
+        // Process ticks = 30 + 30 = 60 (delta 50): 50/100 * 2 CPUs * 100 = 100%.
+        write_file(
+            &root.join("stat"),
+            "cpu  20 0 20 160 0 0 0 0 0 0\n\
+             cpu0 10 0 10 80 0 0 0 0 0 0\n\
+             cpu1 10 0 10 80 0 0 0 0 0 0\n",
+        );
+        write_file(
+            &root.join("600").join("stat"),
+            &stat_line(600, "burner", 1, 600, 30, 30),
+        );
+
+        let second = tracker.sample(&source, &[600]);
+        let pct = *second.get(&600).unwrap();
+        assert!((pct - 100.0).abs() < 1e-9, "expected 100%, got {pct}");
+    }
+
+    #[test]
+    fn cpu_tracker_handles_new_vanished_pids_and_stalled_system_ticks() {
+        let mut tracker = CpuTracker::new();
+        let first = tracker.update(1_000, 2, &[(1, 100)]);
+        assert_eq!(first.get(&1), Some(&0.0));
+
+        // A pid seen for the first time reports 0.0 even while another process
+        // advances (pid 1: 50/100 ticks * 2 CPUs * 100 = 100%).
+        let second = tracker.update(1_100, 2, &[(1, 150), (2, 40)]);
+        assert_eq!(second.len(), 2);
+        assert!((second[&1] - 100.0).abs() < 1e-9);
+        assert_eq!(second.get(&2), Some(&0.0));
+
+        // Stalled system ticks yield 0.0 for every process despite tick growth.
+        let stalled = tracker.update(1_100, 2, &[(1, 180), (2, 40)]);
+        assert_eq!(stalled.get(&1), Some(&0.0));
+        assert_eq!(stalled.get(&2), Some(&0.0));
+
+        // Vanished pid 1 is dropped from the result; pid 2 advances 10 ticks
+        // over 100 system ticks -> 10/100 * 2 CPUs * 100 = 20%.
+        let fourth = tracker.update(1_200, 2, &[(2, 50)]);
+        assert_eq!(fourth.len(), 1);
+        assert!(!fourth.contains_key(&1));
+        let pct = fourth[&2];
+        assert!((pct - 20.0).abs() < 1e-9, "expected 20%, got {pct}");
     }
 
     #[test]
