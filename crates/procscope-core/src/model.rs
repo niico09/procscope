@@ -50,6 +50,29 @@ pub struct TreeSample {
     pub fds: u64,
 }
 
+/// Output stream of a captured application log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogStream {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+}
+
+/// Timestamped line captured from the profiled application.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogLine {
+    /// Milliseconds relative to the run start.
+    pub t_ms: u64,
+    /// Whether the line came from stdout or stderr.
+    pub stream: LogStream,
+    /// Process that emitted the line, when known.
+    pub pid: Option<i32>,
+    /// Text of the line without the trailing newline.
+    pub line: String,
+}
+
 /// Process tree membership change detected between two scans.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
