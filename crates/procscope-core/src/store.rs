@@ -110,6 +110,35 @@ CREATE INDEX idx_logs_run_t_ms ON logs (run_id, t_ms);
 
 const MIGRATIONS: &[&str] = &[MIGRATION_V1];
 
+const RUN_SUMMARY_COLUMNS: &str = r#"
+SELECT r.id, r.app, r.command, r.tag, r.mode, r.interval_ms,
+       r.git_branch, r.git_commit, r.started_at_ms, r.ended_at_ms, r.exit_code,
+       (SELECT MAX(s.rss) FROM samples s WHERE s.run_id = r.id),
+       (SELECT MAX(s.pss) FROM samples s WHERE s.run_id = r.id),
+       (SELECT MAX(s.cpu_pct) FROM samples s WHERE s.run_id = r.id),
+       (SELECT MAX(s.gpu_pct) FROM samples s WHERE s.run_id = r.id),
+       (SELECT MAX(s.vram) FROM samples s WHERE s.run_id = r.id),
+       (SELECT COUNT(*) FROM events e
+        WHERE e.run_id = r.id
+          AND e.kind IN (
+"#;
+
+const RUN_SUMMARY_TAIL: &str = "))\nFROM runs r\n";
+
+fn run_summary_select() -> (String, Vec<Value>) {
+    let alert_kinds: Vec<&EventKind> = EventKind::ALL
+        .iter()
+        .filter(|kind| kind.is_alert())
+        .collect();
+    let placeholders = vec!["?"; alert_kinds.len()].join(", ");
+    let sql = format!("{RUN_SUMMARY_COLUMNS}{placeholders}{RUN_SUMMARY_TAIL}");
+    let values = alert_kinds
+        .into_iter()
+        .map(|kind| Value::Text(kind.as_str().to_string()))
+        .collect();
+    (sql, values)
+}
+
 /// Errors returned by the storage layer.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -158,6 +187,28 @@ impl StoreError {
         )
     }
 }
+
+/// Filters for [`Store::list_runs`]. Every field is optional and substring
+/// filters (`app`, `tag`, `branch`, `commit`) are case-insensitive.
+#[derive(Debug, Clone, Default)]
+pub struct RunFilter {
+    /// Substring match on the application name.
+    pub app: Option<String>,
+    /// Substring match on the tag.
+    pub tag: Option<String>,
+    /// Substring match on the git branch.
+    pub branch: Option<String>,
+    /// Substring match on the git commit.
+    pub commit: Option<String>,
+    /// Inclusive lower bound on `started_at_ms`.
+    pub from_ms: Option<u64>,
+    /// Inclusive upper bound on `started_at_ms`.
+    pub to_ms: Option<u64>,
+    /// Maximum number of runs returned.
+    pub limit: Option<u32>,
+}
+
+
 /// SQLite-backed storage for recorded runs.
 ///
 /// The connection is guarded by a mutex so the store can be shared between the
@@ -256,6 +307,83 @@ impl Store {
         Ok(())
     }
 
+    /// List runs matching all provided filters, newest first.
+    pub fn list_runs(&self, filter: &RunFilter) -> StoreResult<Vec<RunSummary>> {
+        if filter.limit == Some(0) {
+            return Ok(Vec::new());
+        }
+
+        let app_lower = filter.app.as_deref().map(str::to_lowercase);
+        let tag_lower = filter.tag.as_deref().map(str::to_lowercase);
+        let branch_lower = filter.branch.as_deref().map(str::to_lowercase);
+        let commit_lower = filter.commit.as_deref().map(str::to_lowercase);
+        let has_text_filters = app_lower.is_some()
+            || tag_lower.is_some()
+            || branch_lower.is_some()
+            || commit_lower.is_some();
+
+        // SQLite's lower() only folds ASCII, so text filters run in Rust for
+        // Unicode-aware case-insensitive matching. When any text filter is set,
+        // LIMIT is applied after filtering instead of in SQL.
+        let (mut sql, mut values) = run_summary_select();
+        let mut clauses: Vec<&str> = Vec::new();
+
+        if let Some(from_ms) = filter.from_ms {
+            clauses.push("r.started_at_ms >= ?");
+            values.push(Value::Integer(u64_to_i64(from_ms)));
+        }
+        if let Some(to_ms) = filter.to_ms {
+            clauses.push("r.started_at_ms <= ?");
+            values.push(Value::Integer(u64_to_i64(to_ms)));
+        }
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        sql.push_str(" ORDER BY r.started_at_ms DESC, r.id DESC");
+        if !has_text_filters {
+            if let Some(limit) = filter.limit {
+                sql.push_str(" LIMIT ?");
+                values.push(Value::Integer(i64::from(limit)));
+            }
+        }
+
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(values.iter()), map_run_summary)?;
+        let mut runs = Vec::new();
+        for row in rows {
+            let run = row?;
+            if !matches_text_filter(Some(&run.app), app_lower.as_deref())
+                || !matches_text_filter(run.tag.as_deref(), tag_lower.as_deref())
+                || !matches_text_filter(run.git_branch.as_deref(), branch_lower.as_deref())
+                || !matches_text_filter(run.git_commit.as_deref(), commit_lower.as_deref())
+            {
+                continue;
+            }
+            runs.push(run);
+            if let Some(limit) = filter.limit {
+                if runs.len() >= limit as usize {
+                    break;
+                }
+            }
+        }
+        Ok(runs)
+    }
+
+    /// Fetch one run including its computed maxima and alert count.
+    pub fn get_run(&self, run_id: i64) -> StoreResult<RunSummary> {
+        let conn = self.lock();
+        get_run_conn(&conn, run_id)
+    }
+
+    /// List observed processes for a run with first/last seen timestamps.
+    pub fn run_processes(&self, run_id: i64) -> StoreResult<Vec<ProcessInfo>> {
+        let conn = self.lock();
+        ensure_run(&conn, run_id)?;
+        run_processes_conn(&conn, run_id)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn
             .lock()
@@ -280,6 +408,122 @@ fn migrate(conn: &mut Connection) -> StoreResult<()> {
         tx.commit()?;
     }
     Ok(())
+}
+
+fn ensure_run(conn: &Connection, run_id: i64) -> StoreResult<()> {
+    let found: Option<i64> = conn
+        .query_row("SELECT id FROM runs WHERE id = ?1", [run_id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    if found.is_some() {
+        Ok(())
+    } else {
+        Err(StoreError::RunNotFound(run_id))
+    }
+}
+
+fn get_run_conn(conn: &Connection, run_id: i64) -> StoreResult<RunSummary> {
+    let (select, mut values) = run_summary_select();
+    let sql = format!("{select} WHERE r.id = ?");
+    values.push(Value::Integer(run_id));
+    let summary = conn
+        .query_row(&sql, params_from_iter(values.iter()), map_run_summary)
+        .optional()?;
+    summary.ok_or(StoreError::RunNotFound(run_id))
+}
+
+fn map_run_summary(row: &Row<'_>) -> rusqlite::Result<RunSummary> {
+    let command_json: String = row.get(2)?;
+    let command: Vec<String> =
+        serde_json::from_str(&command_json).map_err(|err| conversion_error(2, err))?;
+    let mode_text: String = row.get(4)?;
+    let mode = RunMode::parse(&mode_text)
+        .ok_or_else(|| conversion_message(4, format!("unknown run mode: {mode_text}")))?;
+    Ok(RunSummary {
+        id: row.get(0)?,
+        app: row.get(1)?,
+        command,
+        tag: row.get(3)?,
+        git_branch: row.get(6)?,
+        git_commit: row.get(7)?,
+        mode,
+        interval_ms: i64_to_u64(row.get::<_, i64>(5)?),
+        started_at_ms: i64_to_u64(row.get::<_, i64>(8)?),
+        ended_at_ms: row.get::<_, Option<i64>>(9)?.map(i64_to_u64),
+        exit_code: row.get(10)?,
+        max_rss_bytes: row.get::<_, Option<i64>>(11)?.map(i64_to_u64),
+        max_pss_bytes: row.get::<_, Option<i64>>(12)?.map(i64_to_u64),
+        max_cpu_pct: row.get(13)?,
+        max_gpu_pct: row.get(14)?,
+        max_vram_bytes: row.get::<_, Option<i64>>(15)?.map(i64_to_u64),
+        alert_count: i64_to_u64(row.get::<_, i64>(16)?),
+    })
+}
+
+fn run_processes_conn(conn: &Connection, run_id: i64) -> StoreResult<Vec<ProcessInfo>> {
+    struct Agg {
+        ppid: i32,
+        name: String,
+        cmdline: String,
+        first_seen_ms: u64,
+        last_seen_ms: u64,
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT t_ms, pid, ppid, name, cmdline \
+         FROM process_samples WHERE run_id = ?1 ORDER BY t_ms ASC, pid ASC",
+    )?;
+    let rows = stmt.query_map([run_id], |row| {
+        Ok((
+            i64_to_u64(row.get::<_, i64>(0)?),
+            row.get::<_, i32>(1)?,
+            row.get::<_, i32>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut by_pid: BTreeMap<i32, Agg> = BTreeMap::new();
+    for row in rows {
+        let (t_ms, pid, ppid, name, cmdline) = row?;
+        let entry = by_pid.entry(pid).or_insert_with(|| Agg {
+            ppid,
+            name: name.clone(),
+            cmdline: cmdline.clone(),
+            first_seen_ms: t_ms,
+            last_seen_ms: t_ms,
+        });
+        entry.ppid = ppid;
+        entry.name = name;
+        entry.cmdline = cmdline;
+        entry.first_seen_ms = entry.first_seen_ms.min(t_ms);
+        entry.last_seen_ms = entry.last_seen_ms.max(t_ms);
+    }
+
+    let mut exit_stmt = conn.prepare(
+        "SELECT DISTINCT pid FROM events \
+         WHERE run_id = ?1 AND kind = ?2 AND pid IS NOT NULL",
+    )?;
+    let exit_pids: HashSet<i32> = exit_stmt
+        .query_map(params![run_id, EventKind::Exit.as_str()], |row| {
+            row.get::<_, i32>(0)
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let mut processes: Vec<ProcessInfo> = by_pid
+        .into_iter()
+        .map(|(pid, agg)| ProcessInfo {
+            pid,
+            ppid: agg.ppid,
+            name: agg.name,
+            cmdline: agg.cmdline,
+            first_seen_ms: agg.first_seen_ms,
+            last_seen_ms: agg.last_seen_ms,
+            exited: exit_pids.contains(&pid),
+        })
+        .collect();
+    processes.sort_by_key(|process| (process.first_seen_ms, process.pid));
+    Ok(processes)
 }
 
 fn conversion_error(
@@ -353,6 +597,80 @@ mod tests {
         }
     }
 
+    fn event_ids(runs: &[RunSummary]) -> Vec<i64> {
+        runs.iter().map(|run| run.id).collect()
+    }
+
+    #[test]
+    fn open_enables_wal_and_runs_versioned_migrations() {
+        let (_dir, store, path) = open_temp();
+
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+
+        let version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+
+        for table in ["runs", "samples", "process_samples", "events", "logs"] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "missing table {table}");
+        }
+
+        for index in [
+            "idx_samples_run_t_ms",
+            "idx_process_samples_run_t_ms",
+            "idx_events_run_t_ms",
+            "idx_logs_run_t_ms",
+        ] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [index],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "missing index {index}");
+        }
+
+        // Reopening runs no migrations and preserves existing data.
+        let run_id = store
+            .create_run(&run_meta("demo", None, None, None, 1_000))
+            .unwrap();
+        drop(conn);
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.get_run(run_id).unwrap().app, "demo");
+        let version_after: u32 = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version_after, 1);
+
+        // A database from a newer version is refused instead of downgraded.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("PRAGMA user_version = 2;")
+            .unwrap();
+        assert!(matches!(
+            Store::open(&path),
+            Err(StoreError::UnsupportedSchema {
+                found: 2,
+                supported: 1
+            })
+        ));
+    }
+
     #[test]
     fn default_path_resolves_xdg_data_home_and_home_fallback() {
         let tmp = tempfile::tempdir().unwrap();
@@ -375,6 +693,31 @@ mod tests {
             Store::default_path_from(None, None),
             Err(StoreError::NoDataDir)
         ));
+    }
+
+    #[test]
+    fn text_filters_apply_before_limit() {
+        let (_dir, store, _) = open_temp();
+        let old = store
+            .create_run(&run_meta("Alpha old", None, None, None, 1_000))
+            .unwrap();
+        let newest_other = store
+            .create_run(&run_meta("Beta newest", None, None, None, 4_000))
+            .unwrap();
+        let newest_match = store
+            .create_run(&run_meta("Alpha new", None, None, None, 3_000))
+            .unwrap();
+
+        let runs = store
+            .list_runs(&RunFilter {
+                app: Some("alpha".to_string()),
+                limit: Some(1),
+                ..RunFilter::default()
+            })
+            .unwrap();
+        assert_eq!(event_ids(&runs), vec![newest_match]);
+        assert_ne!(newest_match, newest_other);
+        assert_ne!(newest_match, old);
     }
 
     #[test]
