@@ -424,4 +424,92 @@ mod tests {
             exit_code: None,
         }
     }
+
+    #[test]
+    fn ticks_record_samples_and_spawn_exit_events() {
+        let dir = tempdir().unwrap();
+        let proc_root = dir.path().join("proc");
+        write_cpu_stat(&proc_root, 100);
+        write_proc(&proc_root, 900, "root", 1, 900, "root\0--flag\0");
+        write_proc(&proc_root, 901, "child", 900, 900, "child\0--work\0");
+
+        let store = Store::open(dir.path().join("sessions.db")).unwrap();
+        let run_id = store.create_run(&run_meta()).unwrap();
+
+        let base = Instant::now();
+        let clock = FakeClock::new(base);
+        let writer = BatchWriter::with_interval_at(&store, Duration::from_secs(1), base);
+        let mut sampler = Sampler::new(
+            ProcSource::new(&proc_root),
+            Box::new(NoopGpuCollector),
+            writer,
+            Box::new(clock.clone()),
+            900,
+            Some(900),
+            base,
+        );
+
+        let first = sampler.tick(run_id).unwrap();
+        assert_eq!(first.t_ms, 0);
+        assert!(!first.tree_empty);
+        assert!(first.root_alive);
+        assert_eq!(first.sample.rss_bytes, 200 * 1024);
+        assert_eq!(first.sample.pss_bytes, 160 * 1024);
+        assert_eq!(first.sample.threads, 4);
+        assert_eq!(first.sample.fds, 4);
+
+        clock.advance(Duration::from_millis(250));
+        fs::remove_dir_all(proc_root.join("901")).unwrap();
+        let second = sampler.tick(run_id).unwrap();
+        assert_eq!(second.t_ms, 250);
+        assert!(!second.tree_empty);
+        assert!(second.root_alive);
+        assert_eq!(second.sample.rss_bytes, 100 * 1024);
+
+        clock.advance(Duration::from_millis(250));
+        fs::remove_dir_all(proc_root.join("900")).unwrap();
+        let third = sampler.tick(run_id).unwrap();
+        assert_eq!(third.t_ms, 500);
+        assert!(third.tree_empty);
+        assert!(!third.root_alive);
+        assert_eq!(third.sample.rss_bytes, 0);
+
+        sampler.finish().unwrap();
+
+        let series = store.tree_series(run_id).unwrap();
+        assert_eq!(series.t_ms, vec![0, 250, 500]);
+        assert_eq!(
+            series.rss_bytes,
+            vec![Some(200 * 1024), Some(100 * 1024), Some(0)]
+        );
+
+        let processes = store.run_processes(run_id).unwrap();
+        assert_eq!(
+            processes
+                .iter()
+                .map(|process| process.pid)
+                .collect::<Vec<_>>(),
+            vec![900, 901]
+        );
+        let root = processes.iter().find(|process| process.pid == 900).unwrap();
+        assert_eq!(root.first_seen_ms, 0);
+        assert_eq!(root.last_seen_ms, 250);
+        assert!(root.exited);
+        let child = processes.iter().find(|process| process.pid == 901).unwrap();
+        assert_eq!(child.first_seen_ms, 0);
+        assert_eq!(child.last_seen_ms, 0);
+        assert!(child.exited);
+
+        let events = store.events(run_id, &[]).unwrap();
+        let observed: Vec<(EventKind, Option<i32>)> =
+            events.iter().map(|event| (event.kind, event.pid)).collect();
+        assert!(observed.contains(&(EventKind::Spawn, Some(900))));
+        assert!(observed.contains(&(EventKind::Spawn, Some(901))));
+        assert!(observed.contains(&(EventKind::Exit, Some(901))));
+        assert!(observed.contains(&(EventKind::Exit, Some(900))));
+        assert_eq!(observed.len(), 4);
+
+        let process_series = store.process_series(run_id, None).unwrap();
+        assert_eq!(process_series.len(), 2);
+    }
 }
