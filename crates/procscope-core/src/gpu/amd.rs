@@ -20,7 +20,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use super::{sum_opt_f64, sum_opt_u64, GpuCollector, GpuProcessMetrics, GpuSnapshot};
+use super::{
+    max_opt_u64, mean_opt_f64, sum_opt_f64, sum_opt_u64, GpuCollector, GpuProcessMetrics,
+    GpuSnapshot,
+};
 
 /// AMD backend reading DRM `fdinfo` and `amdgpu` sysfs counters.
 pub struct AmdDrmGpuCollector {
@@ -277,15 +280,6 @@ fn accumulate_pid_metrics(
     }
 }
 
-fn max_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
 fn has_amdgpu_driver(sys_root: &Path) -> bool {
     card_devices(sys_root).into_iter().any(|card| {
         let driver = card.join("device").join("driver");
@@ -326,8 +320,7 @@ fn is_card_name(name: &str) -> bool {
 }
 
 fn read_sysfs_device_metrics(sys_root: &Path) -> (Option<f64>, Option<u64>) {
-    let mut gpu_sum = 0.0_f64;
-    let mut gpu_count = 0usize;
+    let mut gpu_values: Vec<f64> = Vec::new();
     let mut vram_bytes: Option<u64> = None;
 
     for card in card_devices(sys_root) {
@@ -338,8 +331,7 @@ fn read_sysfs_device_metrics(sys_root: &Path) -> (Option<f64>, Option<u64>) {
             .and_then(|text| text.trim().parse::<f64>().ok())
             .filter(|pct| pct.is_finite())
         {
-            gpu_sum += pct;
-            gpu_count += 1;
+            gpu_values.push(pct);
         }
 
         if let Some(bytes) = fs::read_to_string(device.join("mem_info_vram_used"))
@@ -350,12 +342,7 @@ fn read_sysfs_device_metrics(sys_root: &Path) -> (Option<f64>, Option<u64>) {
         }
     }
 
-    let gpu_pct = if gpu_count > 0 {
-        Some(gpu_sum / gpu_count as f64)
-    } else {
-        None
-    };
-    (gpu_pct, vram_bytes)
+    (mean_opt_f64(gpu_values), vram_bytes)
 }
 
 #[cfg(test)]
@@ -479,6 +466,25 @@ mod tests {
         assert_close(metrics.gpu_pct, 75.0);
         assert_eq!(metrics.vram_bytes, Some(3 * 1024 * 1024));
         assert!(!second.processes.contains_key(&101));
+    }
+
+    #[test]
+    fn multi_card_sysfs_gpu_percent_is_averaged_and_vram_summed() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys_root = dir.path().join("sys");
+        let card0 = sys_root.join("class/drm/card0/device");
+        let card1 = sys_root.join("class/drm/card1/device");
+        fs::create_dir_all(&card0).unwrap();
+        fs::create_dir_all(&card1).unwrap();
+        fs::write(card0.join("gpu_busy_percent"), "40\n").unwrap();
+        fs::write(card0.join("mem_info_vram_used"), "1000\n").unwrap();
+        fs::write(card1.join("gpu_busy_percent"), "60\n").unwrap();
+        fs::write(card1.join("mem_info_vram_used"), "2000\n").unwrap();
+
+        let mut collector = AmdDrmGpuCollector::with_roots(dir.path().join("proc"), &sys_root);
+        let snapshot = collector.sample(&[]);
+        assert_eq!(snapshot.device_gpu_pct, Some(50.0));
+        assert_eq!(snapshot.device_vram_bytes, Some(3000));
     }
 
     #[test]

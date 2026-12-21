@@ -1,11 +1,12 @@
 //! Sampling loop that turns `/proc` readings into persisted run data.
 
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use procscope_core::gpu::GpuCollector;
-use procscope_core::model::{EventKind, LogLine, NewEvent, ProcessEvent, TreeSample};
+use procscope_core::gpu::{GpuCollector, GpuSnapshot};
+use procscope_core::model::{
+    EventKind, LogLine, NewEvent, ProcessEvent, ProcessSample, TreeSample,
+};
 use procscope_core::procfs::{CpuTracker, ProcSource};
 use procscope_core::store::{BatchWriter, Store, StoreResult};
 use procscope_core::tree::ProcessTree;
@@ -32,7 +33,7 @@ impl Clock for SystemClock {
 /// Result of one sampling tick.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TickOutcome {
-    /// Milliseconds relative to the sampler start.
+    /// Milliseconds relative to the run start.
     pub t_ms: u64,
     /// Aggregated tree sample written on this tick.
     pub sample: TreeSample,
@@ -60,39 +61,33 @@ pub trait DriverHooks {
     }
 }
 
+/// Injected dependencies for [`Sampler`].
+pub struct SamplerDeps<'a> {
+    /// Read-only `/proc` source.
+    pub proc_source: ProcSource,
+    /// GPU metrics backend.
+    pub gpu: Box<dyn GpuCollector>,
+    /// Batched persistence writer.
+    pub writer: BatchWriter<'a>,
+    /// Monotonic clock.
+    pub clock: Box<dyn Clock>,
+}
+
 /// Samples a process tree, writes metrics/events to storage and tracks logs.
 pub struct Sampler<'a> {
-    proc_source: ProcSource,
-    gpu: Box<dyn GpuCollector>,
-    writer: BatchWriter<'a>,
+    deps: SamplerDeps<'a>,
     cpu: CpuTracker,
     tree: ProcessTree,
-    clock: Box<dyn Clock>,
     start: Instant,
 }
 
 impl<'a> Sampler<'a> {
-    /// Create a sampler rooted at `root_pid`.
-    ///
-    /// Every dependency (procfs source, GPU collector, batched writer and
-    /// clock) is injected so the loop stays deterministic in unit tests.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        proc_source: ProcSource,
-        gpu: Box<dyn GpuCollector>,
-        writer: BatchWriter<'a>,
-        clock: Box<dyn Clock>,
-        root_pid: i32,
-        pgid: Option<i32>,
-        start: Instant,
-    ) -> Self {
+    /// Create a sampler from injected dependencies, a tracked tree and start instant.
+    pub fn new(deps: SamplerDeps<'a>, tree: ProcessTree, start: Instant) -> Self {
         Self {
-            proc_source,
-            gpu,
-            writer,
+            deps,
             cpu: CpuTracker::new(),
-            tree: ProcessTree::new(root_pid, pgid),
-            clock,
+            tree,
             start,
         }
     }
@@ -102,104 +97,24 @@ impl<'a> Sampler<'a> {
     /// A sample is written on every tick, including the terminal tick where
     /// the tree became empty and only exit events remain to be recorded.
     pub fn tick(&mut self, run_id: i64) -> Result<TickOutcome> {
-        let now = self.clock.now();
-        let t_ms = u64::try_from(now.saturating_duration_since(self.start).as_millis())
-            .unwrap_or(u64::MAX);
-
-        // Read every /proc/<pid>/stat once per tick and feed the same snapshot
-        // to tree discovery, CPU accounting and process metric collection.
-        let stats = self.proc_source.stat_snapshot()?;
-        let process_events = self.tree.refresh_with_stats(&stats);
-        let pids = self.tree.pids();
-        let cpu = match self.proc_source.cpu_stat() {
-            Ok(cpu_stat) => {
-                let ticks: Vec<(i32, u64)> = pids
-                    .iter()
-                    .filter_map(|pid| stats.get(pid).map(|stat| (*pid, stat.cpu_ticks())))
-                    .collect();
-                self.cpu
-                    .update(cpu_stat.total_ticks, cpu_stat.cpu_count, &ticks)
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, "failed to read /proc/stat; skipping CPU sample");
-                HashMap::new()
-            }
-        };
-        let gpu = self.gpu.sample(&pids);
-
-        let mut process_samples = Vec::with_capacity(pids.len());
-        for &pid in &pids {
-            let Some(stat) = stats.get(&pid) else {
-                continue;
-            };
-            let cpu_pct = cpu.get(&pid).copied().unwrap_or(0.0);
-            let Some(mut sample) = self.proc_source.sample_process_or_skip_with(stat, cpu_pct)
-            else {
-                continue;
-            };
-            if let Some(gpu_process) = gpu.processes.get(&pid) {
-                sample.gpu_pct = gpu_process.gpu_pct;
-                sample.vram_bytes = gpu_process.vram_bytes;
-            }
-            process_samples.push(sample);
+        let collected = collect_tick(
+            &self.deps.proc_source,
+            self.deps.gpu.as_mut(),
+            &mut self.cpu,
+            &mut self.tree,
+            self.deps.clock.as_ref(),
+            self.start,
+        )?;
+        self.deps.writer.push_sample(run_id, &collected.sample);
+        for process_sample in &collected.process_samples {
+            self.deps
+                .writer
+                .push_process_sample(run_id, collected.t_ms, process_sample);
         }
-
-        let mut rss_bytes = 0u64;
-        let mut pss_bytes = 0u64;
-        let mut cpu_pct = 0.0f64;
-        let mut threads = 0u64;
-        let mut fds = 0u64;
-        let mut process_gpu_pct: Option<f64> = None;
-        let mut process_vram_bytes: Option<u64> = None;
-        for sample in &process_samples {
-            rss_bytes = rss_bytes.saturating_add(sample.rss_bytes);
-            pss_bytes = pss_bytes.saturating_add(sample.pss_bytes);
-            cpu_pct += sample.cpu_pct;
-            threads = threads.saturating_add(u64::from(sample.threads));
-            fds = fds.saturating_add(u64::from(sample.fds));
-            if let Some(value) = sample.gpu_pct {
-                process_gpu_pct = Some(process_gpu_pct.unwrap_or(0.0) + value);
-            }
-            if let Some(value) = sample.vram_bytes {
-                process_vram_bytes = Some(process_vram_bytes.unwrap_or(0).saturating_add(value));
-            }
+        for event in events_for_tick(collected.t_ms, &collected.process_events) {
+            self.deps.writer.push_event(run_id, &event);
         }
-        let gpu_pct = process_gpu_pct.or(gpu.device_gpu_pct);
-        let vram_bytes = process_vram_bytes.or(gpu.device_vram_bytes);
-
-        let sample = TreeSample {
-            t_ms,
-            rss_bytes,
-            pss_bytes,
-            cpu_pct,
-            gpu_pct,
-            vram_bytes,
-            threads,
-            fds,
-        };
-
-        self.writer.push_sample(run_id, &sample);
-        for process_sample in &process_samples {
-            self.writer
-                .push_process_sample(run_id, t_ms, process_sample);
-        }
-        for event in &process_events {
-            let new_event = match event {
-                ProcessEvent::Spawn { pid, ppid, name } => NewEvent::new(
-                    EventKind::Spawn,
-                    t_ms,
-                    format!("spawned {name} (pid {pid})"),
-                )
-                .with_pid(*pid, Some(name.clone()))
-                .with_details(serde_json::json!({ "ppid": ppid })),
-                ProcessEvent::Exit { pid, name } => {
-                    NewEvent::new(EventKind::Exit, t_ms, format!("exited {name} (pid {pid})"))
-                        .with_pid(*pid, Some(name.clone()))
-                }
-            };
-            self.writer.push_event(run_id, &new_event);
-        }
-        match self.writer.flush_if_due(now) {
+        match self.deps.writer.flush_if_due(collected.now) {
             Ok(_) => {}
             Err(error) if error.is_transient() => {
                 tracing::warn!(
@@ -209,26 +124,164 @@ impl<'a> Sampler<'a> {
             }
             Err(error) => return Err(error.into()),
         }
-
-        let tree_empty = pids.is_empty();
-        let root_alive = pids.contains(&self.tree.root_pid());
         Ok(TickOutcome {
-            t_ms,
-            sample,
-            tree_empty,
-            root_alive,
+            t_ms: collected.t_ms,
+            sample: collected.sample,
+            tree_empty: collected.tree_empty,
+            root_alive: collected.root_alive,
         })
     }
 
     /// Buffer one captured log line for storage.
     pub fn push_log(&mut self, run_id: i64, log: &LogLine) {
-        self.writer.push_log(run_id, log);
+        self.deps.writer.push_log(run_id, log);
     }
 
     /// Flush all buffered rows and consume the sampler.
     pub fn finish(self) -> StoreResult<()> {
-        self.writer.finish()
+        self.deps.writer.finish()
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct TreeAggregate {
+    rss_bytes: u64,
+    pss_bytes: u64,
+    cpu_pct: f64,
+    gpu_pct: Option<f64>,
+    vram_bytes: Option<u64>,
+    threads: u64,
+    fds: u64,
+}
+
+/// Sum per-process metrics and fall back to device-wide GPU values.
+fn aggregate_tree(samples: &[ProcessSample], gpu: &GpuSnapshot) -> TreeAggregate {
+    let mut aggregate = TreeAggregate {
+        rss_bytes: 0,
+        pss_bytes: 0,
+        cpu_pct: 0.0,
+        gpu_pct: None,
+        vram_bytes: None,
+        threads: 0,
+        fds: 0,
+    };
+    for sample in samples {
+        aggregate.rss_bytes = aggregate.rss_bytes.saturating_add(sample.rss_bytes);
+        aggregate.pss_bytes = aggregate.pss_bytes.saturating_add(sample.pss_bytes);
+        aggregate.cpu_pct += sample.cpu_pct;
+        aggregate.threads = aggregate.threads.saturating_add(u64::from(sample.threads));
+        aggregate.fds = aggregate.fds.saturating_add(u64::from(sample.fds));
+        if let Some(value) = sample.gpu_pct {
+            aggregate.gpu_pct = Some(aggregate.gpu_pct.unwrap_or(0.0) + value);
+        }
+        if let Some(value) = sample.vram_bytes {
+            aggregate.vram_bytes = Some(aggregate.vram_bytes.unwrap_or(0).saturating_add(value));
+        }
+    }
+    aggregate.gpu_pct = aggregate.gpu_pct.or(gpu.device_gpu_pct);
+    aggregate.vram_bytes = aggregate.vram_bytes.or(gpu.device_vram_bytes);
+    aggregate
+}
+
+/// Translate process-tree membership changes into persisted event rows.
+fn events_for_tick(t_ms: u64, events: &[ProcessEvent]) -> Vec<NewEvent> {
+    events
+        .iter()
+        .map(|event| match event {
+            ProcessEvent::Spawn { pid, ppid, name } => NewEvent::new(
+                EventKind::Spawn,
+                t_ms,
+                format!("spawned {name} (pid {pid})"),
+            )
+            .with_pid(*pid, Some(name.clone()))
+            .with_details(serde_json::json!({ "ppid": ppid })),
+            ProcessEvent::Exit { pid, name } => {
+                NewEvent::new(EventKind::Exit, t_ms, format!("exited {name} (pid {pid})"))
+                    .with_pid(*pid, Some(name.clone()))
+            }
+        })
+        .collect()
+}
+
+struct CollectedTick {
+    now: Instant,
+    t_ms: u64,
+    sample: TreeSample,
+    process_samples: Vec<ProcessSample>,
+    process_events: Vec<ProcessEvent>,
+    tree_empty: bool,
+    root_alive: bool,
+}
+
+fn collect_tick(
+    proc_source: &ProcSource,
+    gpu: &mut dyn GpuCollector,
+    cpu_tracker: &mut CpuTracker,
+    tree: &mut ProcessTree,
+    clock: &dyn Clock,
+    start: Instant,
+) -> Result<CollectedTick> {
+    let now = clock.now();
+    let t_ms = u64::try_from(now.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX);
+
+    // Read every /proc/<pid>/stat once per tick and feed the same snapshot
+    // to tree discovery, CPU accounting and process metric collection.
+    let stats = proc_source.stat_snapshot()?;
+    let process_events = tree.refresh_with_stats(&stats);
+    let pids = tree.pids();
+    let cpu = match proc_source.cpu_stat() {
+        Ok(cpu_stat) => {
+            let ticks: Vec<(i32, u64)> = pids
+                .iter()
+                .filter_map(|pid| stats.get(pid).map(|stat| (*pid, stat.cpu_ticks())))
+                .collect();
+            cpu_tracker.update(cpu_stat.total_ticks, cpu_stat.cpu_count, &ticks)
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to read /proc/stat; skipping CPU sample");
+            Default::default()
+        }
+    };
+    let gpu_snapshot = gpu.sample(&pids);
+
+    let mut process_samples = Vec::with_capacity(pids.len());
+    for &pid in &pids {
+        let Some(stat) = stats.get(&pid) else {
+            continue;
+        };
+        let cpu_pct = cpu.get(&pid).copied().unwrap_or(0.0);
+        let Some(mut sample) = proc_source.sample_process_or_skip_with(stat, cpu_pct) else {
+            continue;
+        };
+        if let Some(gpu_process) = gpu_snapshot.processes.get(&pid) {
+            sample.gpu_pct = gpu_process.gpu_pct;
+            sample.vram_bytes = gpu_process.vram_bytes;
+        }
+        process_samples.push(sample);
+    }
+
+    let aggregate = aggregate_tree(&process_samples, &gpu_snapshot);
+    let sample = TreeSample {
+        t_ms,
+        rss_bytes: aggregate.rss_bytes,
+        pss_bytes: aggregate.pss_bytes,
+        cpu_pct: aggregate.cpu_pct,
+        gpu_pct: aggregate.gpu_pct,
+        vram_bytes: aggregate.vram_bytes,
+        threads: aggregate.threads,
+        fds: aggregate.fds,
+    };
+    let tree_empty = pids.is_empty();
+    let root_alive = pids.contains(&tree.root_pid());
+    Ok(CollectedTick {
+        now,
+        t_ms,
+        sample,
+        process_samples,
+        process_events,
+        tree_empty,
+        root_alive,
+    })
 }
 
 /// Drive the sampling loop, signals, flush and run finalization for a command.
@@ -285,14 +338,14 @@ pub async fn drive_sampler<'a, H: DriverHooks>(
     }
     let stored_exit_code = hooks.exit_code();
     let flush_result = sampler.finish();
-    let finish_result = store.finish_run(run_id, storage::unix_now_ms(), stored_exit_code, None);
     if let Some(error) = loop_error {
         let _ = flush_result;
-        let _ = finish_result;
+        let _ = store.finish_run(run_id, storage::unix_now_ms(), stored_exit_code, None);
         return Err(error);
     }
     flush_result.context("failed to flush collected samples")?;
-    finish_result.context("failed to finalize run")?;
+    crate::analysis::analyze_and_finish(store, run_id, storage::unix_now_ms(), stored_exit_code)
+        .context("failed to analyze and finalize run")?;
     if let Some(signal) = stop_signal {
         return Ok(128 + signal);
     }
@@ -378,12 +431,13 @@ mod tests {
         let clock = FakeClock::new(base);
         let writer = BatchWriter::with_interval_at(&store, Duration::from_secs(1), base);
         let mut sampler = Sampler::new(
-            ProcSource::new(&proc_root),
-            Box::new(NoopGpuCollector),
-            writer,
-            Box::new(clock.clone()),
-            910,
-            Some(910),
+            SamplerDeps {
+                proc_source: ProcSource::new(&proc_root),
+                gpu: Box::new(NoopGpuCollector),
+                writer,
+                clock: Box::new(clock.clone()),
+            },
+            ProcessTree::new(910, Some(910)),
             base,
         );
 
@@ -440,12 +494,13 @@ mod tests {
         let clock = FakeClock::new(base);
         let writer = BatchWriter::with_interval_at(&store, Duration::from_secs(1), base);
         let mut sampler = Sampler::new(
-            ProcSource::new(&proc_root),
-            Box::new(NoopGpuCollector),
-            writer,
-            Box::new(clock.clone()),
-            900,
-            Some(900),
+            SamplerDeps {
+                proc_source: ProcSource::new(&proc_root),
+                gpu: Box::new(NoopGpuCollector),
+                writer,
+                clock: Box::new(clock.clone()),
+            },
+            ProcessTree::new(900, Some(900)),
             base,
         );
 
@@ -511,5 +566,137 @@ mod tests {
 
         let process_series = store.process_series(run_id, None).unwrap();
         assert_eq!(process_series.len(), 2);
+    }
+
+    struct FakeGpuCollector {
+        snapshot: procscope_core::gpu::GpuSnapshot,
+    }
+
+    impl procscope_core::gpu::GpuCollector for FakeGpuCollector {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+
+        fn sample(&mut self, _pids: &[i32]) -> procscope_core::gpu::GpuSnapshot {
+            self.snapshot.clone()
+        }
+    }
+
+    #[test]
+    fn gpu_metrics_fill_process_and_tree_totals() {
+        use procscope_core::gpu::{GpuProcessMetrics, GpuSnapshot};
+
+        let dir = tempdir().unwrap();
+        let proc_root = dir.path().join("proc");
+        write_cpu_stat(&proc_root, 100);
+        write_proc(&proc_root, 950, "root", 1, 950, "root\0");
+        write_proc(&proc_root, 951, "child", 950, 950, "child\0");
+
+        let store = Store::open(dir.path().join("sessions.db")).unwrap();
+        let run_id = store.create_run(&run_meta()).unwrap();
+        let base = Instant::now();
+        let clock = FakeClock::new(base);
+        let writer = BatchWriter::with_interval_at(&store, Duration::from_secs(1), base);
+        let mut snapshot = GpuSnapshot::default();
+        snapshot.processes.insert(
+            950,
+            GpuProcessMetrics {
+                gpu_pct: Some(12.5),
+                vram_bytes: Some(1024),
+            },
+        );
+        snapshot.processes.insert(
+            951,
+            GpuProcessMetrics {
+                gpu_pct: Some(7.5),
+                vram_bytes: Some(2048),
+            },
+        );
+        snapshot.device_gpu_pct = Some(99.0);
+        snapshot.device_vram_bytes = Some(9999);
+
+        let mut sampler = Sampler::new(
+            SamplerDeps {
+                proc_source: ProcSource::new(&proc_root),
+                gpu: Box::new(FakeGpuCollector { snapshot }),
+                writer,
+                clock: Box::new(clock),
+            },
+            ProcessTree::new(950, Some(950)),
+            base,
+        );
+        let outcome = sampler.tick(run_id).unwrap();
+        assert_eq!(outcome.sample.gpu_pct, Some(20.0));
+        assert_eq!(outcome.sample.vram_bytes, Some(3072));
+        sampler.finish().unwrap();
+
+        let series = store.tree_series(run_id).unwrap();
+        assert_eq!(series.gpu_pct, vec![Some(20.0)]);
+        assert_eq!(series.vram_bytes, vec![Some(3072)]);
+        let processes = store.process_series(run_id, None).unwrap();
+        assert_eq!(processes.len(), 2);
+        let root = processes.iter().find(|process| process.pid == 950).unwrap();
+        assert_eq!(root.series.gpu_pct, vec![Some(12.5)]);
+        assert_eq!(root.series.vram_bytes, vec![Some(1024)]);
+        let child = processes.iter().find(|process| process.pid == 951).unwrap();
+        assert_eq!(child.series.gpu_pct, vec![Some(7.5)]);
+        assert_eq!(child.series.vram_bytes, vec![Some(2048)]);
+    }
+
+    #[test]
+    fn aggregate_tree_falls_back_to_device_gpu_metrics() {
+        use procscope_core::gpu::GpuSnapshot;
+        use procscope_core::model::ProcessSample;
+
+        let sample = ProcessSample {
+            pid: 1,
+            ppid: 0,
+            name: "demo".to_string(),
+            cmdline: "demo".to_string(),
+            cpu_pct: 12.5,
+            rss_bytes: 100,
+            pss_bytes: 80,
+            threads: 2,
+            fds: 3,
+            gpu_pct: None,
+            vram_bytes: None,
+        };
+        let snapshot = GpuSnapshot {
+            device_gpu_pct: Some(42.0),
+            device_vram_bytes: Some(1024),
+            ..GpuSnapshot::default()
+        };
+        let aggregate = aggregate_tree(&[sample], &snapshot);
+        assert_eq!(aggregate.rss_bytes, 100);
+        assert_eq!(aggregate.pss_bytes, 80);
+        assert_eq!(aggregate.cpu_pct, 12.5);
+        assert_eq!(aggregate.threads, 2);
+        assert_eq!(aggregate.fds, 3);
+        assert_eq!(aggregate.gpu_pct, Some(42.0));
+        assert_eq!(aggregate.vram_bytes, Some(1024));
+    }
+
+    #[test]
+    fn events_for_tick_translates_spawn_and_exit() {
+        let events = events_for_tick(
+            250,
+            &[
+                ProcessEvent::Spawn {
+                    pid: 10,
+                    ppid: 5,
+                    name: "worker".to_string(),
+                },
+                ProcessEvent::Exit {
+                    pid: 11,
+                    name: "helper".to_string(),
+                },
+            ],
+        );
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, EventKind::Spawn);
+        assert_eq!(events[0].t_ms, 250);
+        assert_eq!(events[0].pid, Some(10));
+        assert_eq!(events[1].kind, EventKind::Exit);
+        assert_eq!(events[1].pid, Some(11));
     }
 }

@@ -108,7 +108,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::model::{LogLine, ProcessSample, TreeSample};
+use crate::model::{LogLine, NewEvent, ProcessSample, TreeSample};
+
+pub use crate::model::EventKind;
 
 /// Minimum accepted memory-leak warmup in milliseconds (10 s).
 pub const MIN_MEMORY_LEAK_WARMUP_MS: u64 = 10_000;
@@ -145,24 +147,6 @@ pub struct AnalysisInput {
     pub logs: Vec<LogLine>,
 }
 
-/// Kind of anomaly event produced by the engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EventKind {
-    /// Tree RAM (PSS or RSS) spike.
-    SpikeRam,
-    /// Tree CPU spike.
-    SpikeCpu,
-    /// Tree GPU utilization spike.
-    SpikeGpu,
-    /// Suspected linear memory leak.
-    MemoryLeak,
-    /// Suspected monotonic file-descriptor leak.
-    FdLeak,
-    /// Suspected monotonic thread leak.
-    ThreadLeak,
-}
-
 /// Deterministic event detected by the anomaly engine.
 ///
 /// The shape mirrors the API `Event` type without the database-assigned `id`.
@@ -182,6 +166,20 @@ pub struct DetectedEvent {
     pub value: Option<f64>,
     /// Additional structured evidence (baseline, logs, regression stats, ...).
     pub details: serde_json::Value,
+}
+
+impl From<DetectedEvent> for NewEvent {
+    fn from(event: DetectedEvent) -> Self {
+        Self {
+            kind: event.kind,
+            t_ms: event.t_ms,
+            pid: event.pid,
+            process_name: event.process_name,
+            message: event.message,
+            value: event.value,
+            details: event.details,
+        }
+    }
 }
 
 /// Configurable thresholds for [`analyze`].

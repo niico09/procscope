@@ -1,22 +1,19 @@
 //! `procscope run`: launch a command, sample its tree and capture its logs.
 
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use procscope_core::gpu::detect_gpu_collector;
-use procscope_core::model::{LogStream, RunMeta, RunMode};
+use anyhow::Result;
+use procscope_core::model::{LogStream, RunMode};
 use procscope_core::procfs::ProcSource;
-use procscope_core::store::BatchWriter;
 
-use crate::git;
 use crate::logs::{self, LogMessage};
-use crate::sampler::{drive_sampler, DriverHooks, Sampler, SystemClock, TickOutcome};
-use crate::storage;
+use crate::sampler::{DriverHooks, Sampler, TickOutcome};
+use crate::session::{LiveSession, SessionRequest};
 
 /// Options for `procscope run`.
 pub struct RunOptions {
@@ -25,7 +22,7 @@ pub struct RunOptions {
     /// Sampling interval.
     pub interval: Duration,
     /// Explicit database path.
-    pub db: Option<PathBuf>,
+    pub db: Option<std::path::PathBuf>,
     /// Command and arguments to launch.
     pub command: Vec<String>,
 }
@@ -130,58 +127,62 @@ impl DriverHooks for RunHooks {
 
 /// Execute `procscope run`, returning the target's exit code.
 pub async fn execute(options: RunOptions) -> Result<i32> {
-    let interval_ms = u64::try_from(options.interval.as_millis())
-        .context("sampling interval does not fit in milliseconds")?;
-    let store = storage::open(options.db.as_deref())?;
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let git_info = git::detect(&cwd);
-    let app = app_name(&options.command);
-    let started_at_ms = storage::unix_now_ms();
-    let start = Instant::now();
-    let meta = RunMeta {
-        id: None,
-        app,
+    let session = LiveSession::start(SessionRequest {
+        app: app_name(&options.command),
         command: options.command.clone(),
         tag: options.tag,
-        git_branch: git_info.branch,
-        git_commit: git_info.commit,
         mode: RunMode::Run,
-        interval_ms,
-        started_at_ms,
-        ended_at_ms: None,
-        exit_code: None,
-    };
+        interval: options.interval,
+        db: options.db,
+    })
+    .await?;
 
     let mut command = Command::new(&options.command[0]);
     command.args(&options.command[1..]);
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
     command.process_group(0);
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("failed to spawn {}", options.command[0]))?;
-    let root_pid = i32::try_from(child.id()).context("target pid does not fit in i32")?;
-    let stdout = child.stdout.take().context("target stdout pipe missing")?;
-    let stderr = child.stderr.take().context("target stderr pipe missing")?;
-    let run_id = store.create_run(&meta)?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let message = format!("failed to spawn {}", options.command[0]);
+            session.finalize_error(&message);
+            return Err(anyhow::Error::new(error).context(message));
+        }
+    };
+    let root_pid = match i32::try_from(child.id()) {
+        Ok(pid) => pid,
+        Err(error) => {
+            stop_child(&mut child);
+            session.finalize_error("target pid does not fit in i32");
+            return Err(anyhow::Error::new(error).context("target pid does not fit in i32"));
+        }
+    };
+    let stdout = match child.stdout.take() {
+        Some(pipe) => pipe,
+        None => {
+            stop_child(&mut child);
+            session.finalize_error("target stdout pipe missing");
+            anyhow::bail!("target stdout pipe missing");
+        }
+    };
+    let stderr = match child.stderr.take() {
+        Some(pipe) => pipe,
+        None => {
+            stop_child(&mut child);
+            session.finalize_error("target stderr pipe missing");
+            anyhow::bail!("target stderr pipe missing");
+        }
+    };
 
+    let start = session.start_instant();
     let (log_tx, log_rx) = mpsc::channel::<LogMessage>();
     let stdout_handle = logs::spawn_reader(stdout, LogStream::Stdout, start, log_tx.clone());
     let stderr_handle = logs::spawn_reader(stderr, LogStream::Stderr, start, log_tx.clone());
     drop(log_tx);
 
-    let writer = BatchWriter::new(&store);
-    let sampler = Sampler::new(
-        ProcSource::default(),
-        detect_gpu_collector(),
-        writer,
-        Box::new(SystemClock),
-        root_pid,
-        Some(root_pid),
-        start,
-    );
     let mut hooks = RunHooks {
-        run_id,
+        run_id: 0,
         child,
         exit_status: None,
         log_rx,
@@ -190,7 +191,24 @@ pub async fn execute(options: RunOptions) -> Result<i32> {
         stderr_handle: Some(stderr_handle),
         error: None,
     };
-    drive_sampler(sampler, &store, run_id, options.interval, &mut hooks).await
+    // The hook receives the run id lazily through the driver below.
+    session_with_hooks(session, root_pid, &mut hooks).await
+}
+
+async fn session_with_hooks(
+    session: LiveSession,
+    root_pid: i32,
+    hooks: &mut RunHooks,
+) -> Result<i32> {
+    hooks.run_id = session.run_id();
+    session
+        .drive(ProcSource::default(), root_pid, Some(root_pid), hooks)
+        .await
+}
+
+fn stop_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn status_exit_code(status: ExitStatus) -> i32 {

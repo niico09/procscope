@@ -23,7 +23,7 @@ use nvml_wrapper::error::NvmlError;
 use nvml_wrapper::struct_wrappers::device::{ProcessInfo, ProcessUtilizationSample};
 use nvml_wrapper::Nvml;
 
-use super::{sum_opt_f64, sum_opt_u64, GpuCollector, GpuSnapshot};
+use super::{max_opt_u64, mean_opt_f64, sum_opt_f64, sum_opt_u64, GpuCollector, GpuSnapshot};
 
 /// NVIDIA backend backed by a runtime-loaded NVML library.
 pub struct NvmlGpuCollector {
@@ -75,6 +75,7 @@ impl GpuCollector for NvmlGpuCollector {
         };
 
         let mut snapshot = GpuSnapshot::default();
+        let mut device_gpu_values: Vec<f64> = Vec::new();
 
         for index in 0..device_count {
             let last_timestamp = self.last_timestamps.get(&index).copied().unwrap_or(0);
@@ -164,7 +165,9 @@ impl GpuCollector for NvmlGpuCollector {
                 }
             };
 
-            snapshot.device_gpu_pct = sum_opt_f64(snapshot.device_gpu_pct, device_gpu_pct);
+            if let Some(value) = device_gpu_pct {
+                device_gpu_values.push(value);
+            }
             snapshot.device_vram_bytes = sum_opt_u64(snapshot.device_vram_bytes, device_vram_bytes);
 
             for (pid, vram_bytes) in process_vram {
@@ -180,6 +183,7 @@ impl GpuCollector for NvmlGpuCollector {
             }
         }
 
+        snapshot.device_gpu_pct = mean_opt_f64(device_gpu_values);
         snapshot
             .processes
             .retain(|_, metrics| metrics.gpu_pct.is_some() || metrics.vram_bytes.is_some());
@@ -234,15 +238,6 @@ fn merge_process_memory_into(
             .entry(pid)
             .and_modify(|existing| *existing = max_opt_u64(*existing, vram_bytes))
             .or_insert(vram_bytes);
-    }
-}
-
-fn max_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
     }
 }
 

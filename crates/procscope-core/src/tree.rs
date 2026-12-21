@@ -10,7 +10,7 @@ use crate::model::ProcessEvent;
 use crate::procfs::{ProcError, ProcSource, ProcStat};
 
 #[derive(Debug, Clone)]
-struct TrackedProc {
+struct SnapshotProc {
     ppid: i32,
     pgrp: i32,
     name: String,
@@ -21,7 +21,8 @@ struct TrackedProc {
 pub struct ProcessTree {
     root_pid: i32,
     pgid: Option<i32>,
-    tracked: BTreeMap<i32, TrackedProc>,
+    /// Persisted membership only needs each tracked PID's last name.
+    tracked: BTreeMap<i32, String>,
 }
 
 impl ProcessTree {
@@ -61,7 +62,7 @@ impl ProcessTree {
 
     /// Update the tracked tree from an already read `/proc/<pid>/stat` snapshot.
     pub fn refresh_with_stats(&mut self, stats: &BTreeMap<i32, ProcStat>) -> Vec<ProcessEvent> {
-        let mut current: BTreeMap<i32, TrackedProc> = BTreeMap::new();
+        let mut current: BTreeMap<i32, SnapshotProc> = BTreeMap::new();
         for (&pid, stat) in stats {
             // Zombies no longer run or own resources; treating them as gone
             // lets `attach` finish when the root exits and is not immediately
@@ -71,7 +72,7 @@ impl ProcessTree {
             }
             current.insert(
                 pid,
-                TrackedProc {
+                SnapshotProc {
                     ppid: stat.ppid,
                     pgrp: stat.pgrp,
                     name: stat.comm.clone(),
@@ -125,11 +126,11 @@ impl ProcessTree {
                 });
             }
         }
-        for (&pid, info) in &self.tracked {
+        for (&pid, name) in &self.tracked {
             if !alive.contains(&pid) {
                 events.push(ProcessEvent::Exit {
                     pid,
-                    name: info.name.clone(),
+                    name: name.clone(),
                 });
             }
         }
@@ -140,7 +141,7 @@ impl ProcessTree {
                 let info = current
                     .get(&pid)
                     .expect("alive pid is always present in current snapshot");
-                (pid, info.clone())
+                (pid, info.name.clone())
             })
             .collect();
 
