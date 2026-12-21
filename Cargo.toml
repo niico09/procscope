@@ -1,8 +1,55 @@
-[package]
-name = "procscope-bootstrap"
+[workspace]
+resolver = "2"
+members = [
+    "crates/procscope-core",
+    "crates/procscope-cli",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
-publish = false
 
-[lib]
-path = "src/lib.rs"
+[workspace.dependencies]
+# Phase 1a intentionally pre-declares the full MVP dependency set so later
+# storage, GPU, anomaly and CLI tasks can work in parallel without editing
+# manifests or Cargo.lock. Each entry documents its planned use.
+# JSON serialization for domain models, run export and API payloads.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Typed core errors (thiserror) and CLI application errors (anyhow).
+thiserror = "2"
+anyhow = "1"
+# Embedded SQLite storage in WAL mode; bundled SQLite avoids a system dependency.
+rusqlite = { version = "0.32", features = ["bundled"] }
+# Runtime NVML bindings (dlopen of libnvidia-ml.so.1) for NVIDIA GPU/VRAM metrics.
+nvml-wrapper = "0.10"
+# POSIX helpers: setpgid for launch isolation and getuid for the socket fallback path.
+libc = "0.2"
+# CLI argument parsing with derive macros.
+clap = { version = "4", features = ["derive"] }
+# Async runtime for the sampling loop, signal handling and local HTTP server.
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "signal",
+    "process",
+    "io-util",
+    "sync",
+    "time",
+] }
+# Local HTTP server for the dashboard API, bound to 127.0.0.1.
+axum = "0.8"
+# Embed the built Vite dashboard assets into the single binary.
+rust-embed = "8"
+# MIME type detection when serving embedded dashboard assets.
+mime_guess = "2"
+# Structured diagnostics and warning logs.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Human-friendly duration parsing for the --interval flag (e.g. 250ms).
+humantime = "2"
+# Default data directory (~/.local/share/procscope) for the SQLite database.
+dirs = "6"
+# Temporary directories and databases for deterministic tests.
+tempfile = "3"
