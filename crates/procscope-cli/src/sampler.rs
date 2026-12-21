@@ -364,6 +364,51 @@ mod tests {
         write_file(&root.join("stat"), &contents);
     }
 
+    #[test]
+    fn transient_flush_error_keeps_buffer_and_retries() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("sessions.db");
+        let proc_root = dir.path().join("proc");
+        write_cpu_stat(&proc_root, 100);
+        write_proc(&proc_root, 910, "root", 1, 910, "root\0");
+
+        let store = Store::open(&db_path).unwrap();
+        let run_id = store.create_run(&run_meta()).unwrap();
+        let base = Instant::now();
+        let clock = FakeClock::new(base);
+        let writer = BatchWriter::with_interval_at(&store, Duration::from_secs(1), base);
+        let mut sampler = Sampler::new(
+            ProcSource::new(&proc_root),
+            Box::new(NoopGpuCollector),
+            writer,
+            Box::new(clock.clone()),
+            910,
+            Some(910),
+            base,
+        );
+
+        let blocker = rusqlite::Connection::open(&db_path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        clock.advance(Duration::from_secs(1));
+        let outcome = sampler
+            .tick(run_id)
+            .expect("a transient flush error must not abort the tick");
+        assert!(!outcome.tree_empty);
+        assert!(
+            store.tree_series(run_id).unwrap().t_ms.is_empty(),
+            "buffered rows must not be persisted while the database is locked"
+        );
+        blocker.execute_batch("ROLLBACK;").unwrap();
+        drop(blocker);
+
+        clock.advance(Duration::from_secs(1));
+        sampler.tick(run_id).unwrap();
+        sampler.finish().unwrap();
+
+        let series = store.tree_series(run_id).unwrap();
+        assert_eq!(series.t_ms, vec![1000, 2000]);
+    }
+
     fn run_meta() -> RunMeta {
         RunMeta {
             id: None,
