@@ -3,9 +3,13 @@
 //! The NVIDIA (NVML) and AMD (`amdgpu` DRM fdinfo/sysfs) backends arrive in a
 //! later task and live under this module only.
 
+pub mod nvml;
+
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
+
+pub use nvml::NvmlGpuCollector;
 
 /// Per-process GPU metrics reported by a backend.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -25,6 +29,28 @@ pub struct GpuSnapshot {
     pub device_gpu_pct: Option<f64>,
     /// Device-wide VRAM used in bytes, when available.
     pub device_vram_bytes: Option<u64>,
+}
+
+/// Add two optional percentages: both present values are summed, one present
+/// value is preserved, and two absent values stay absent.
+pub(crate) fn sum_opt_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a + b),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Add two optional byte counts: both present values are summed, one present
+/// value is preserved, and two absent values stay absent.
+pub(crate) fn sum_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 /// Backend that samples GPU utilization and VRAM for a set of processes.
