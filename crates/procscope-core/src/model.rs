@@ -107,6 +107,328 @@ pub struct RunMeta {
     pub exit_code: Option<i32>,
 }
 
+impl RunMode {
+    /// Every supported run mode.
+    pub const ALL: [RunMode; 2] = [RunMode::Run, RunMode::Attach];
+
+    /// String stored in SQLite and exposed by the JSON API.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunMode::Run => "run",
+            RunMode::Attach => "attach",
+        }
+    }
+
+    /// Parse the database representation of a run mode.
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.as_str() == value)
+    }
+}
+
+/// Summary row returned by the run list and detail endpoints.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunSummary {
+    /// Database identifier.
+    pub id: i64,
+    /// Application name (executable basename or attached process name).
+    pub app: String,
+    /// Command and arguments used to launch or identify the target.
+    pub command: Vec<String>,
+    /// Optional user-provided label.
+    pub tag: Option<String>,
+    /// Git branch at run start, when available.
+    pub git_branch: Option<String>,
+    /// Git commit at run start, when available.
+    pub git_commit: Option<String>,
+    /// Launch or attach mode.
+    pub mode: RunMode,
+    /// Sampling interval in milliseconds.
+    pub interval_ms: u64,
+    /// Unix epoch milliseconds when the run started.
+    pub started_at_ms: u64,
+    /// Unix epoch milliseconds when the run ended.
+    pub ended_at_ms: Option<u64>,
+    /// Target exit code, when available.
+    pub exit_code: Option<i32>,
+    /// Maximum tree RSS in bytes across all samples.
+    pub max_rss_bytes: Option<u64>,
+    /// Maximum tree PSS in bytes across all samples.
+    pub max_pss_bytes: Option<u64>,
+    /// Maximum tree CPU percentage across all samples.
+    pub max_cpu_pct: Option<f64>,
+    /// Maximum tree GPU percentage across all samples.
+    pub max_gpu_pct: Option<f64>,
+    /// Maximum tree VRAM in bytes across all samples.
+    pub max_vram_bytes: Option<u64>,
+    /// Number of events of kind `spike_*` or `*_leak`.
+    pub alert_count: u64,
+}
+
+/// Aggregated metadata for a process observed during a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    /// Process identifier.
+    pub pid: i32,
+    /// Parent process identifier last observed.
+    pub ppid: i32,
+    /// Short process name last observed.
+    pub name: String,
+    /// Command line last observed.
+    pub cmdline: String,
+    /// First sample timestamp relative to run start.
+    pub first_seen_ms: u64,
+    /// Last sample timestamp relative to run start.
+    pub last_seen_ms: u64,
+    /// Whether an `exit` event was recorded for this process.
+    pub exited: bool,
+}
+
+/// Time series with one value per observed tick; unavailable metrics are `None`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Series {
+    /// Milliseconds relative to run start.
+    pub t_ms: Vec<u64>,
+    /// Resident set size in bytes.
+    pub rss_bytes: Vec<Option<u64>>,
+    /// Proportional set size in bytes.
+    pub pss_bytes: Vec<Option<u64>>,
+    /// CPU percentage.
+    pub cpu_pct: Vec<Option<f64>>,
+    /// GPU utilization percentage.
+    pub gpu_pct: Vec<Option<f64>>,
+    /// VRAM used in bytes.
+    pub vram_bytes: Vec<Option<u64>>,
+    /// Thread count.
+    pub threads: Vec<Option<u64>>,
+    /// Open file descriptor count.
+    pub fds: Vec<Option<u64>>,
+}
+
+impl Series {
+    /// Append one observed row to every column of the series.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_row(
+        &mut self,
+        t_ms: u64,
+        rss_bytes: u64,
+        pss_bytes: u64,
+        cpu_pct: f64,
+        gpu_pct: Option<f64>,
+        vram_bytes: Option<u64>,
+        threads: u64,
+        fds: u64,
+    ) {
+        self.t_ms.push(t_ms);
+        self.rss_bytes.push(Some(rss_bytes));
+        self.pss_bytes.push(Some(pss_bytes));
+        self.cpu_pct.push(Some(cpu_pct));
+        self.gpu_pct.push(gpu_pct);
+        self.vram_bytes.push(vram_bytes);
+        self.threads.push(Some(threads));
+        self.fds.push(Some(fds));
+    }
+}
+
+/// Time series for one process of a run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcessSeries {
+    /// Process identifier.
+    pub pid: i32,
+    /// Process name last observed.
+    pub name: String,
+    /// Per-process metrics.
+    pub series: Series,
+}
+
+/// Kinds of events stored for a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    /// RAM spike.
+    SpikeRam,
+    /// CPU spike.
+    SpikeCpu,
+    /// GPU spike.
+    SpikeGpu,
+    /// Suspected memory leak.
+    MemoryLeak,
+    /// Suspected file descriptor leak.
+    FdLeak,
+    /// Suspected thread leak.
+    ThreadLeak,
+    /// Manual marker.
+    Mark,
+    /// Process entered the tracked tree.
+    Spawn,
+    /// Process exited or disappeared.
+    Exit,
+}
+
+impl EventKind {
+    /// Every event kind.
+    pub const ALL: [EventKind; 9] = [
+        EventKind::SpikeRam,
+        EventKind::SpikeCpu,
+        EventKind::SpikeGpu,
+        EventKind::MemoryLeak,
+        EventKind::FdLeak,
+        EventKind::ThreadLeak,
+        EventKind::Mark,
+        EventKind::Spawn,
+        EventKind::Exit,
+    ];
+
+    /// String stored in SQLite and exposed by the JSON API.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EventKind::SpikeRam => "spike_ram",
+            EventKind::SpikeCpu => "spike_cpu",
+            EventKind::SpikeGpu => "spike_gpu",
+            EventKind::MemoryLeak => "memory_leak",
+            EventKind::FdLeak => "fd_leak",
+            EventKind::ThreadLeak => "thread_leak",
+            EventKind::Mark => "mark",
+            EventKind::Spawn => "spawn",
+            EventKind::Exit => "exit",
+        }
+    }
+
+    /// Parse the database/API representation of an event kind.
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == value)
+    }
+
+    /// Whether this event contributes to `RunSummary::alert_count`.
+    pub fn is_alert(self) -> bool {
+        matches!(
+            self,
+            EventKind::SpikeRam
+                | EventKind::SpikeCpu
+                | EventKind::SpikeGpu
+                | EventKind::MemoryLeak
+                | EventKind::FdLeak
+                | EventKind::ThreadLeak
+        )
+    }
+}
+
+/// Stored event belonging to a run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    /// Database identifier.
+    pub id: i64,
+    /// Event kind.
+    pub kind: EventKind,
+    /// Milliseconds relative to run start.
+    pub t_ms: u64,
+    /// Related process identifier, when applicable.
+    pub pid: Option<i32>,
+    /// Related process name, when applicable.
+    pub process_name: Option<String>,
+    /// Human-readable description.
+    pub message: String,
+    /// Optional numeric value (for example a slope or peak).
+    pub value: Option<f64>,
+    /// Arbitrary structured details stored as a JSON object.
+    pub details: serde_json::Value,
+}
+
+/// Event to insert; the database assigns its identifier.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewEvent {
+    /// Event kind.
+    pub kind: EventKind,
+    /// Milliseconds relative to run start.
+    pub t_ms: u64,
+    /// Related process identifier, when applicable.
+    pub pid: Option<i32>,
+    /// Related process name, when applicable.
+    pub process_name: Option<String>,
+    /// Human-readable description.
+    pub message: String,
+    /// Optional numeric value (for example a slope or peak).
+    pub value: Option<f64>,
+    /// Arbitrary structured details stored as a JSON object.
+    pub details: serde_json::Value,
+}
+
+impl NewEvent {
+    /// Create an event with an empty `details` object and no process/value.
+    pub fn new(kind: EventKind, t_ms: u64, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            t_ms,
+            pid: None,
+            process_name: None,
+            message: message.into(),
+            value: None,
+            details: serde_json::json!({}),
+        }
+    }
+
+    /// Attach the process responsible for the event.
+    pub fn with_pid(mut self, pid: i32, process_name: Option<String>) -> Self {
+        self.pid = Some(pid);
+        self.process_name = process_name;
+        self
+    }
+
+    /// Attach the numeric value of the event.
+    pub fn with_value(mut self, value: Option<f64>) -> Self {
+        self.value = value;
+        self
+    }
+
+    /// Attach structured JSON details.
+    pub fn with_details(mut self, details: serde_json::Value) -> Self {
+        self.details = details;
+        self
+    }
+}
+
+/// Output stream of a captured log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogStream {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+}
+
+impl LogStream {
+    /// Every supported log stream.
+    pub const ALL: [LogStream; 2] = [LogStream::Stdout, LogStream::Stderr];
+
+    /// String stored in SQLite and exposed by the JSON API.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LogStream::Stdout => "stdout",
+            LogStream::Stderr => "stderr",
+        }
+    }
+
+    /// Parse the database/API representation of a log stream.
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|stream| stream.as_str() == value)
+    }
+}
+
+/// Captured log line with its timestamp relative to run start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogLine {
+    /// Milliseconds relative to run start.
+    pub t_ms: u64,
+    /// Output stream.
+    pub stream: LogStream,
+    /// Process that wrote the line, when known.
+    pub pid: Option<i32>,
+    /// Line text without the trailing newline.
+    pub line: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +510,52 @@ mod tests {
         let json = serde_json::to_string(&meta).unwrap();
         assert!(json.contains("\"mode\":\"run\""));
         assert_eq!(serde_json::from_str::<RunMeta>(&json).unwrap(), meta);
+    }
+
+    #[test]
+    fn enum_string_helpers_match_serde_representation() {
+        for mode in RunMode::ALL {
+            let serialized = serde_json::to_value(mode).unwrap();
+            assert_eq!(serialized, serde_json::json!(mode.as_str()));
+            assert_eq!(RunMode::parse(mode.as_str()), Some(mode));
+        }
+        assert_eq!(RunMode::parse("unknown"), None);
+
+        for stream in LogStream::ALL {
+            let serialized = serde_json::to_value(stream).unwrap();
+            assert_eq!(serialized, serde_json::json!(stream.as_str()));
+            assert_eq!(LogStream::parse(stream.as_str()), Some(stream));
+        }
+        assert_eq!(LogStream::parse("unknown"), None);
+
+        for kind in EventKind::ALL {
+            let serialized = serde_json::to_value(kind).unwrap();
+            assert_eq!(serialized, serde_json::json!(kind.as_str()));
+            assert_eq!(EventKind::parse(kind.as_str()), Some(kind));
+            assert_eq!(
+                serde_json::from_value::<EventKind>(serialized).unwrap(),
+                kind
+            );
+        }
+        assert_eq!(EventKind::parse("unknown"), None);
+    }
+
+    #[test]
+    fn event_kind_alert_predicate_matches_contract() {
+        let alerts = [
+            EventKind::SpikeRam,
+            EventKind::SpikeCpu,
+            EventKind::SpikeGpu,
+            EventKind::MemoryLeak,
+            EventKind::FdLeak,
+            EventKind::ThreadLeak,
+        ];
+        for kind in EventKind::ALL {
+            assert_eq!(kind.is_alert(), alerts.contains(&kind), "{kind:?}");
+        }
+        assert_eq!(
+            EventKind::ALL.iter().filter(|kind| kind.is_alert()).count(),
+            6
+        );
     }
 }
