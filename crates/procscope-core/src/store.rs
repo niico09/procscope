@@ -33,6 +33,8 @@ use crate::model::{
 };
 
 /// Default interval between batched flushes.
+pub const EXPORT_SCHEMA_VERSION: u32 = 1;
+
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const MIGRATION_V1: &str = r#"
@@ -109,6 +111,10 @@ CREATE INDEX idx_logs_run_t_ms ON logs (run_id, t_ms);
 "#;
 
 const MIGRATIONS: &[&str] = &[MIGRATION_V1];
+
+const INSERT_EVENT_SQL: &str = "INSERT INTO events \
+    (run_id, kind, t_ms, pid, process_name, message, value, details) \
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
 
 const RUN_SUMMARY_COLUMNS: &str = r#"
 SELECT r.id, r.app, r.command, r.tag, r.mode, r.interval_ms,
@@ -208,6 +214,20 @@ pub struct RunFilter {
     pub limit: Option<u32>,
 }
 
+/// Filters for [`Store::logs`]. Every field is optional.
+#[derive(Debug, Clone, Default)]
+pub struct LogFilter {
+    /// Inclusive lower bound on `t_ms`.
+    pub from_ms: Option<u64>,
+    /// Inclusive upper bound on `t_ms`.
+    pub to_ms: Option<u64>,
+    /// Only lines from this stream.
+    pub stream: Option<LogStream>,
+    /// Literal, case-insensitive substring match (Unicode-aware).
+    pub q: Option<String>,
+    /// Maximum number of lines returned; `None` returns every match.
+    pub limit: Option<usize>,
+}
 
 /// SQLite-backed storage for recorded runs.
 ///
@@ -384,13 +404,87 @@ impl Store {
         run_processes_conn(&conn, run_id)
     }
 
+    /// Tree-total time series for a run.
+    pub fn tree_series(&self, run_id: i64) -> StoreResult<Series> {
+        let conn = self.lock();
+        ensure_run(&conn, run_id)?;
+        tree_series_conn(&conn, run_id)
+    }
+
+    /// Per-process time series for a run, optionally restricted to one pid.
+    pub fn process_series(&self, run_id: i64, pid: Option<i32>) -> StoreResult<Vec<ProcessSeries>> {
+        let conn = self.lock();
+        ensure_run(&conn, run_id)?;
+        process_series_conn(&conn, run_id, pid)
+    }
+
+    /// Events for a run sorted by `t_ms`, optionally filtered to the given kinds.
+    /// An empty `kinds` slice returns every event.
+    pub fn events(&self, run_id: i64, kinds: &[EventKind]) -> StoreResult<Vec<Event>> {
+        let conn = self.lock();
+        ensure_run(&conn, run_id)?;
+        events_conn(&conn, run_id, kinds)
+    }
+
+    /// Log lines for a run, sorted by `t_ms`.
+    ///
+    /// `from_ms`/`to_ms` are inclusive. `q` is a literal case-insensitive
+    /// substring match (Unicode-aware). `None` for `limit` returns every
+    /// matching line.
+    pub fn logs(&self, run_id: i64, filter: &LogFilter) -> StoreResult<Vec<LogLine>> {
+        let conn = self.lock();
+        ensure_run(&conn, run_id)?;
+        logs_conn(&conn, run_id, filter)
+    }
+
+    /// Insert events atomically and return their assigned ids.
+    pub fn insert_events(&self, run_id: i64, events: &[NewEvent]) -> StoreResult<Vec<i64>> {
+        self.in_transaction(|conn| {
+            ensure_run(conn, run_id)?;
+            let mut stmt = conn.prepare_cached(INSERT_EVENT_SQL)?;
+            let mut ids = Vec::with_capacity(events.len());
+            for event in events {
+                ids.push(insert_event_row(&mut stmt, conn, run_id, event)?);
+            }
+            Ok(ids)
+        })
+    }
+
+    /// Export a complete run document: run summary, processes, tree samples,
+    /// per-process samples, events and logs, plus `schema_version`.
+    pub fn export_run_json(&self, run_id: i64) -> StoreResult<serde_json::Value> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let result = export_locked(&tx, run_id);
+        tx.commit()?;
+        result
+    }
+
     fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn in_transaction<T>(
+        &self,
+        action: impl FnOnce(&Connection) -> StoreResult<T>,
+    ) -> StoreResult<T> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let result = action(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
 }
+
+#[derive(Debug, Serialize)]
+struct TimedProcessSample {
+    t_ms: u64,
+    #[serde(flatten)]
+    sample: ProcessSample,
+}
+
 fn migrate(conn: &mut Connection) -> StoreResult<()> {
     let current: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let supported = MIGRATIONS.len() as u32;
@@ -526,6 +620,259 @@ fn run_processes_conn(conn: &Connection, run_id: i64) -> StoreResult<Vec<Process
     Ok(processes)
 }
 
+fn read_tree_samples(conn: &Connection, run_id: i64) -> StoreResult<Vec<TreeSample>> {
+    let mut stmt = conn.prepare(
+        "SELECT t_ms, rss, pss, cpu_pct, gpu_pct, vram, threads, fds \
+         FROM samples WHERE run_id = ?1 ORDER BY t_ms ASC",
+    )?;
+    let rows = stmt.query_map([run_id], |row| {
+        Ok(TreeSample {
+            t_ms: i64_to_u64(row.get::<_, i64>(0)?),
+            rss_bytes: i64_to_u64(row.get::<_, i64>(1)?),
+            pss_bytes: i64_to_u64(row.get::<_, i64>(2)?),
+            cpu_pct: row.get(3)?,
+            gpu_pct: row.get(4)?,
+            vram_bytes: row.get::<_, Option<i64>>(5)?.map(i64_to_u64),
+            threads: i64_to_u64(row.get::<_, i64>(6)?),
+            fds: i64_to_u64(row.get::<_, i64>(7)?),
+        })
+    })?;
+    let mut samples = Vec::new();
+    for row in rows {
+        samples.push(row?);
+    }
+    Ok(samples)
+}
+
+fn tree_series_conn(conn: &Connection, run_id: i64) -> StoreResult<Series> {
+    let mut series = Series::default();
+    for sample in read_tree_samples(conn, run_id)? {
+        series.push_row(
+            sample.t_ms,
+            sample.rss_bytes,
+            sample.pss_bytes,
+            sample.cpu_pct,
+            sample.gpu_pct,
+            sample.vram_bytes,
+            sample.threads,
+            sample.fds,
+        );
+    }
+    Ok(series)
+}
+
+fn read_timed_process_samples(
+    conn: &Connection,
+    run_id: i64,
+    pid: Option<i32>,
+) -> StoreResult<Vec<TimedProcessSample>> {
+    let mut stmt = conn.prepare(
+        "SELECT t_ms, pid, ppid, name, cmdline, rss, pss, cpu_pct, gpu_pct, vram, threads, fds \
+         FROM process_samples \
+         WHERE run_id = ?1 AND (?2 IS NULL OR pid = ?2) \
+         ORDER BY t_ms ASC, pid ASC",
+    )?;
+    let rows = stmt.query_map(params![run_id, pid], |row| {
+        Ok(TimedProcessSample {
+            t_ms: i64_to_u64(row.get::<_, i64>(0)?),
+            sample: ProcessSample {
+                pid: row.get(1)?,
+                ppid: row.get(2)?,
+                name: row.get(3)?,
+                cmdline: row.get(4)?,
+                rss_bytes: i64_to_u64(row.get::<_, i64>(5)?),
+                pss_bytes: i64_to_u64(row.get::<_, i64>(6)?),
+                cpu_pct: row.get(7)?,
+                gpu_pct: row.get(8)?,
+                vram_bytes: row.get::<_, Option<i64>>(9)?.map(i64_to_u64),
+                threads: i64_to_u32(row.get::<_, i64>(10)?),
+                fds: i64_to_u32(row.get::<_, i64>(11)?),
+            },
+        })
+    })?;
+    let mut samples = Vec::new();
+    for row in rows {
+        samples.push(row?);
+    }
+    Ok(samples)
+}
+
+fn process_series_conn(
+    conn: &Connection,
+    run_id: i64,
+    pid: Option<i32>,
+) -> StoreResult<Vec<ProcessSeries>> {
+    let mut grouped: BTreeMap<i32, ProcessSeries> = BTreeMap::new();
+    for timed in read_timed_process_samples(conn, run_id, pid)? {
+        let sample = timed.sample;
+        let entry = grouped.entry(sample.pid).or_insert_with(|| ProcessSeries {
+            pid: sample.pid,
+            name: sample.name.clone(),
+            series: Series::default(),
+        });
+        entry.name = sample.name;
+        entry.series.push_row(
+            timed.t_ms,
+            sample.rss_bytes,
+            sample.pss_bytes,
+            sample.cpu_pct,
+            sample.gpu_pct,
+            sample.vram_bytes,
+            u64::from(sample.threads),
+            u64::from(sample.fds),
+        );
+    }
+    Ok(grouped.into_values().collect())
+}
+
+fn events_conn(conn: &Connection, run_id: i64, kinds: &[EventKind]) -> StoreResult<Vec<Event>> {
+    let mut sql = String::from(
+        "SELECT id, kind, t_ms, pid, process_name, message, value, details \
+         FROM events WHERE run_id = ?1",
+    );
+    let mut values = vec![Value::Integer(run_id)];
+    if !kinds.is_empty() {
+        sql.push_str(" AND kind IN (");
+        for (index, kind) in kinds.iter().enumerate() {
+            if index > 0 {
+                sql.push_str(", ");
+            }
+            sql.push('?');
+            values.push(Value::Text(kind.as_str().to_string()));
+        }
+        sql.push(')');
+    }
+    sql.push_str(" ORDER BY t_ms ASC, id ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(values.iter()), map_event)?;
+    let mut events = Vec::new();
+    for row in rows {
+        events.push(row?);
+    }
+    Ok(events)
+}
+
+fn map_event(row: &Row<'_>) -> rusqlite::Result<Event> {
+    let kind_text: String = row.get(1)?;
+    let kind = EventKind::parse(&kind_text)
+        .ok_or_else(|| conversion_message(1, format!("unknown event kind: {kind_text}")))?;
+    let details_json: String = row.get(7)?;
+    let details: serde_json::Value =
+        serde_json::from_str(&details_json).map_err(|err| conversion_error(7, err))?;
+    Ok(Event {
+        id: row.get(0)?,
+        kind,
+        t_ms: i64_to_u64(row.get::<_, i64>(2)?),
+        pid: row.get(3)?,
+        process_name: row.get(4)?,
+        message: row.get(5)?,
+        value: row.get(6)?,
+        details,
+    })
+}
+
+fn logs_conn(conn: &Connection, run_id: i64, filter: &LogFilter) -> StoreResult<Vec<LogLine>> {
+    if filter.limit == Some(0) {
+        return Ok(Vec::new());
+    }
+
+    let mut sql = String::from("SELECT t_ms, stream, pid, line FROM logs WHERE run_id = ?1");
+    let mut values = vec![Value::Integer(run_id)];
+    if let Some(from_ms) = filter.from_ms {
+        sql.push_str(" AND t_ms >= ?");
+        values.push(Value::Integer(u64_to_i64(from_ms)));
+    }
+    if let Some(to_ms) = filter.to_ms {
+        sql.push_str(" AND t_ms <= ?");
+        values.push(Value::Integer(u64_to_i64(to_ms)));
+    }
+    if let Some(stream) = filter.stream {
+        sql.push_str(" AND stream = ?");
+        values.push(Value::Text(stream.as_str().to_string()));
+    }
+    sql.push_str(" ORDER BY t_ms ASC, rowid ASC");
+
+    // Apply the substring match in Rust so Unicode case folding is consistent
+    // with the other filters (SQLite's lower() only folds ASCII).
+    let query_lower = filter.q.as_deref().map(str::to_lowercase);
+    if query_lower.is_none() {
+        if let Some(limit) = filter.limit {
+            sql.push_str(" LIMIT ?");
+            values.push(Value::Integer(usize_to_i64(limit)));
+        }
+    }
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(values.iter()), map_log_line)?;
+    let mut lines = Vec::new();
+    for row in rows {
+        let log = row?;
+        if let Some(query) = &query_lower {
+            if !contains_case_insensitive(&log.line, query) {
+                continue;
+            }
+        }
+        lines.push(log);
+        if let Some(limit) = filter.limit {
+            if lines.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(lines)
+}
+
+fn map_log_line(row: &Row<'_>) -> rusqlite::Result<LogLine> {
+    let stream_text: String = row.get(1)?;
+    let stream = LogStream::parse(&stream_text)
+        .ok_or_else(|| conversion_message(1, format!("unknown log stream: {stream_text}")))?;
+    Ok(LogLine {
+        t_ms: i64_to_u64(row.get::<_, i64>(0)?),
+        stream,
+        pid: row.get(2)?,
+        line: row.get(3)?,
+    })
+}
+
+fn insert_event_row(
+    stmt: &mut Statement<'_>,
+    conn: &Connection,
+    run_id: i64,
+    event: &NewEvent,
+) -> StoreResult<i64> {
+    let details = serde_json::to_string(&event.details)?;
+    stmt.execute(params![
+        run_id,
+        event.kind.as_str(),
+        u64_to_i64(event.t_ms),
+        event.pid,
+        event.process_name.as_deref(),
+        event.message.as_str(),
+        event.value,
+        details,
+    ])?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn export_locked(conn: &Connection, run_id: i64) -> StoreResult<serde_json::Value> {
+    ensure_run(conn, run_id)?;
+    let run = serde_json::to_value(get_run_conn(conn, run_id)?)?;
+    let processes = serde_json::to_value(run_processes_conn(conn, run_id)?)?;
+    let samples = serde_json::to_value(read_tree_samples(conn, run_id)?)?;
+    let process_samples = serde_json::to_value(read_timed_process_samples(conn, run_id, None)?)?;
+    let events = serde_json::to_value(events_conn(conn, run_id, &[])?)?;
+    let logs = serde_json::to_value(logs_conn(conn, run_id, &LogFilter::default())?)?;
+    Ok(serde_json::json!({
+        "schema_version": EXPORT_SCHEMA_VERSION,
+        "run": run,
+        "processes": processes,
+        "samples": samples,
+        "process_samples": process_samples,
+        "events": events,
+        "logs": logs,
+    }))
+}
+
 fn conversion_error(
     column: usize,
     error: impl std::error::Error + Send + Sync + 'static,
@@ -557,6 +904,14 @@ fn u64_to_i64(value: u64) -> i64 {
 
 fn i64_to_u64(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
+}
+
+fn i64_to_u32(value: i64) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+fn usize_to_i64(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
@@ -594,6 +949,44 @@ mod tests {
             started_at_ms,
             ended_at_ms: None,
             exit_code: None,
+        }
+    }
+
+    fn tree_sample(t_ms: u64) -> TreeSample {
+        TreeSample {
+            t_ms,
+            rss_bytes: 1_000 + t_ms,
+            pss_bytes: 800 + t_ms,
+            cpu_pct: 12.5,
+            gpu_pct: None,
+            vram_bytes: None,
+            threads: 4,
+            fds: 10,
+        }
+    }
+
+    fn process_sample(pid: i32, ppid: i32, name: &str) -> ProcessSample {
+        ProcessSample {
+            pid,
+            ppid,
+            name: name.to_string(),
+            cmdline: format!("{name} --run"),
+            cpu_pct: 5.0,
+            rss_bytes: 512,
+            pss_bytes: 256,
+            threads: 2,
+            fds: 3,
+            gpu_pct: None,
+            vram_bytes: None,
+        }
+    }
+
+    fn log_line(t_ms: u64, stream: LogStream, pid: Option<i32>, line: &str) -> LogLine {
+        LogLine {
+            t_ms,
+            stream,
+            pid,
+            line: line.to_string(),
         }
     }
 
