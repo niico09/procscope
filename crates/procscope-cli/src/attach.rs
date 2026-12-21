@@ -5,17 +5,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use procscope_core::gpu::detect_gpu_collector;
-use procscope_core::model::{RunMeta, RunMode};
+use procscope_core::model::RunMode;
 use procscope_core::procfs::ProcSource;
-use procscope_core::store::BatchWriter;
 
-use crate::git;
-use crate::sampler::{drive_sampler, DriverHooks, Sampler, SystemClock, TickOutcome};
-use crate::storage;
+use crate::sampler::{DriverHooks, Sampler, TickOutcome};
+use crate::session::{LiveSession, SessionRequest};
 
 /// Options for `procscope attach`.
 pub struct AttachOptions {
@@ -56,15 +53,8 @@ impl DriverHooks for AttachHooks {
 
 /// Execute `procscope attach`, returning zero when the run finishes cleanly.
 pub async fn execute(options: AttachOptions) -> Result<i32> {
-    let interval_ms = u64::try_from(options.interval.as_millis())
-        .context("sampling interval does not fit in milliseconds")?;
     let proc_source = ProcSource::default();
     let target = resolve_target(&proc_source, options.pid, options.name.as_deref())?;
-    let store = storage::open(options.db.as_deref())?;
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let git_info = git::detect(&cwd);
-    let started_at_ms = storage::unix_now_ms();
-    let start = Instant::now();
     let command = match options.pid {
         Some(pid) => vec!["attach".to_string(), "--pid".to_string(), pid.to_string()],
         None => vec![
@@ -73,33 +63,19 @@ pub async fn execute(options: AttachOptions) -> Result<i32> {
             options.name.clone().unwrap_or_default(),
         ],
     };
-    let meta = RunMeta {
-        id: None,
+    let session = LiveSession::start(SessionRequest {
         app: target.name.clone(),
         command,
         tag: options.tag,
-        git_branch: git_info.branch,
-        git_commit: git_info.commit,
         mode: RunMode::Attach,
-        interval_ms,
-        started_at_ms,
-        ended_at_ms: None,
-        exit_code: None,
-    };
-    let run_id = store.create_run(&meta)?;
-
-    let writer = BatchWriter::new(&store);
-    let sampler = Sampler::new(
-        proc_source,
-        detect_gpu_collector(),
-        writer,
-        Box::new(SystemClock),
-        target.pid,
-        None,
-        start,
-    );
+        interval: options.interval,
+        db: options.db,
+    })
+    .await?;
     let mut hooks = AttachHooks;
-    drive_sampler(sampler, &store, run_id, options.interval, &mut hooks).await
+    session
+        .drive(proc_source, target.pid, None, &mut hooks)
+        .await
 }
 
 /// Resolve an attach target from `--pid` or `--name`.

@@ -43,22 +43,30 @@ pub struct GpuProcessMetrics {
 pub struct GpuSnapshot {
     /// Per-process metrics, keyed by PID. Absent PIDs have no GPU data.
     pub processes: HashMap<i32, GpuProcessMetrics>,
-    /// Device-wide GPU utilization percentage, when available.
+    /// Device-wide GPU utilization percentage, when available. Backends and
+    /// the composite collector average available device reports, so this
+    /// stays in `0..=100` on multi-GPU and hybrid systems.
     pub device_gpu_pct: Option<f64>,
-    /// Device-wide VRAM used in bytes, when available.
+    /// Total device-wide VRAM used in bytes across available GPUs.
     pub device_vram_bytes: Option<u64>,
 }
 
 impl GpuSnapshot {
-    /// Merge another snapshot into this one, adding values reported for the
-    /// same PID or device. Unavailable (`None`) values never erase known ones.
+    /// Merge another snapshot into this one. Per-PID utilization and VRAM are
+    /// summed across backends; device utilization is the unweighted mean of
+    /// available backend reports (see [`mean_opt_f64`]); device VRAM is summed.
+    /// Unavailable (`None`) values never erase known ones.
     pub(crate) fn merge(&mut self, other: GpuSnapshot) {
         for (pid, metrics) in other.processes {
             let entry = self.processes.entry(pid).or_default();
             entry.gpu_pct = sum_opt_f64(entry.gpu_pct, metrics.gpu_pct);
             entry.vram_bytes = sum_opt_u64(entry.vram_bytes, metrics.vram_bytes);
         }
-        self.device_gpu_pct = sum_opt_f64(self.device_gpu_pct, other.device_gpu_pct);
+        self.device_gpu_pct = mean_opt_f64(
+            [self.device_gpu_pct, other.device_gpu_pct]
+                .into_iter()
+                .flatten(),
+        );
         self.device_vram_bytes = sum_opt_u64(self.device_vram_bytes, other.device_vram_bytes);
         self.processes
             .retain(|_, metrics| metrics.gpu_pct.is_some() || metrics.vram_bytes.is_some());
@@ -81,6 +89,32 @@ pub(crate) fn sum_opt_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 pub(crate) fn sum_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Shared device GPU utilization policy: unweighted mean of the available
+/// finite device/backend percentages. Values remain within `0..=100` on
+/// multi-GPU and hybrid systems instead of summing past 100.
+pub(crate) fn mean_opt_f64(values: impl IntoIterator<Item = f64>) -> Option<f64> {
+    let mut sum = 0.0_f64;
+    let mut count = 0usize;
+    for value in values {
+        if value.is_finite() {
+            sum += value;
+            count += 1;
+        }
+    }
+    (count > 0).then(|| sum / count as f64)
+}
+
+/// Maximum of two optional byte counts, preserving a known value when only
+/// one side is present.
+pub(crate) fn max_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
         (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
         (None, None) => None,
@@ -319,8 +353,16 @@ mod tests {
             })
         );
         assert!(!snapshot.processes.contains_key(&40));
-        assert_eq!(snapshot.device_gpu_pct, Some(30.0));
+        assert_eq!(snapshot.device_gpu_pct, Some(15.0));
         assert_eq!(snapshot.device_vram_bytes, Some(1500));
+    }
+
+    #[test]
+    fn mean_policy_averages_available_device_percentages() {
+        assert_eq!(mean_opt_f64([40.0, 60.0]), Some(50.0));
+        assert_eq!(mean_opt_f64([25.0]), Some(25.0));
+        assert_eq!(mean_opt_f64([]), None);
+        assert_eq!(mean_opt_f64([f64::NAN, f64::INFINITY]), None);
     }
 
     #[test]

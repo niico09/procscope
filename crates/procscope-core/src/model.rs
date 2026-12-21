@@ -241,7 +241,7 @@ pub struct ProcessSeries {
 }
 
 /// Kinds of events stored for a run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
     /// RAM spike.
@@ -427,6 +427,80 @@ pub struct LogLine {
     pub pid: Option<i32>,
     /// Line text without the trailing newline.
     pub line: String,
+}
+
+/// Metric row key in the `p50_p95_max` comparison table returned by
+/// `procscope diff` and `/api/compare`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatMetric {
+    /// Resident set size in bytes.
+    RssBytes,
+    /// Proportional set size in bytes.
+    PssBytes,
+    /// CPU percentage.
+    CpuPct,
+    /// GPU utilization percentage.
+    GpuPct,
+    /// VRAM used in bytes.
+    VramBytes,
+    /// Number of detected anomaly peaks.
+    PeakCount,
+}
+
+impl StatMetric {
+    /// Every metric row, in the stable table order.
+    pub const ALL: [StatMetric; 6] = [
+        StatMetric::RssBytes,
+        StatMetric::PssBytes,
+        StatMetric::CpuPct,
+        StatMetric::GpuPct,
+        StatMetric::VramBytes,
+        StatMetric::PeakCount,
+    ];
+
+    /// String stored in JSON payloads and API responses.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StatMetric::RssBytes => "rss_bytes",
+            StatMetric::PssBytes => "pss_bytes",
+            StatMetric::CpuPct => "cpu_pct",
+            StatMetric::GpuPct => "gpu_pct",
+            StatMetric::VramBytes => "vram_bytes",
+            StatMetric::PeakCount => "peak_count",
+        }
+    }
+
+    /// Parse the JSON/API representation of a metric row key.
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|metric| metric.as_str() == value)
+    }
+}
+
+/// Summary statistics (`p50`, `p95`, `max`) for one column of a run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct SeriesStats {
+    /// Median (50th percentile), or `None` when the series has no values.
+    pub p50: Option<f64>,
+    /// 95th percentile, or `None` when the series has no values.
+    pub p95: Option<f64>,
+    /// Maximum observed value, or `None` when the series has no values.
+    pub max: Option<f64>,
+}
+
+/// One row of the run A vs. run B comparison table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatRow {
+    /// Metric represented by this row.
+    pub metric: StatMetric,
+    /// Run A statistics.
+    pub a: SeriesStats,
+    /// Run B statistics.
+    pub b: SeriesStats,
+    /// Percentage change `(b - a) / a * 100` for each statistic.
+    pub delta_pct: SeriesStats,
 }
 
 #[cfg(test)]

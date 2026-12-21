@@ -23,14 +23,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use rusqlite::types::{Type, Value};
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Statement};
-use serde::Serialize;
-
+use crate::anomaly::{AnalysisInput, TimedProcessSample};
 use crate::model::{
     Event, EventKind, LogLine, LogStream, NewEvent, ProcessInfo, ProcessSample, ProcessSeries,
     RunMeta, RunMode, RunSummary, Series, TreeSample,
 };
+use rusqlite::types::{Type, Value};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Statement};
 
 /// Default interval between batched flushes.
 pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
@@ -270,7 +269,19 @@ impl Store {
         Self::default_path_from(xdg_data_home.as_deref(), home_dir.as_deref())
     }
 
-    fn default_path_from(
+    /// Resolve the default database path without creating any directories.
+    ///
+    /// Used by read-only resolution paths such as `procscope mark` when the
+    /// caller did not pass `--db`: failing to create an unwritable home
+    /// directory must not prevent matching an existing control socket or
+    /// reporting that no live run exists.
+    pub fn default_path_without_create() -> StoreResult<PathBuf> {
+        let xdg_data_home = std::env::var_os("XDG_DATA_HOME");
+        let home_dir = dirs::home_dir();
+        Self::default_path_from_without_create(xdg_data_home.as_deref(), home_dir.as_deref())
+    }
+
+    fn default_path_from_without_create(
         xdg_data_home: Option<&std::ffi::OsStr>,
         home_dir: Option<&Path>,
     ) -> StoreResult<PathBuf> {
@@ -280,9 +291,18 @@ impl Store {
             .filter(|path| path.is_absolute())
             .or_else(|| home_dir.map(|home| home.join(".local").join("share")))
             .ok_or(StoreError::NoDataDir)?;
-        let dir = data_home.join("procscope");
-        fs::create_dir_all(&dir)?;
-        Ok(dir.join("sessions.db"))
+        Ok(data_home.join("procscope").join("sessions.db"))
+    }
+
+    fn default_path_from(
+        xdg_data_home: Option<&std::ffi::OsStr>,
+        home_dir: Option<&Path>,
+    ) -> StoreResult<PathBuf> {
+        let path = Self::default_path_from_without_create(xdg_data_home, home_dir)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        Ok(path)
     }
 
     /// Insert run metadata and return the assigned run id.
@@ -463,6 +483,24 @@ impl Store {
         result
     }
 
+    /// Build the anomaly-engine input for a run from its persisted tree
+    /// samples, process samples and logs.
+    ///
+    /// All rows are sorted by `t_ms` (and pid for process samples) by the
+    /// underlying queries, and an unknown run returns [`StoreError::RunNotFound`].
+    pub fn analysis_input(&self, run_id: i64) -> StoreResult<AnalysisInput> {
+        let conn = self.lock();
+        ensure_run(&conn, run_id)?;
+        let tree = read_tree_samples(&conn, run_id)?;
+        let processes = read_timed_process_samples(&conn, run_id, None)?;
+        let logs = logs_conn(&conn, run_id, &LogFilter::default())?;
+        Ok(AnalysisInput {
+            tree,
+            processes,
+            logs,
+        })
+    }
+
     fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn
             .lock()
@@ -625,13 +663,6 @@ impl BatchBuffer {
         self.events.clear();
         self.logs.clear();
     }
-}
-
-#[derive(Debug, Serialize)]
-struct TimedProcessSample {
-    t_ms: u64,
-    #[serde(flatten)]
-    sample: ProcessSample,
 }
 
 fn migrate(conn: &mut Connection) -> StoreResult<()> {
@@ -1289,6 +1320,11 @@ mod tests {
     fn default_path_resolves_xdg_data_home_and_home_fallback() {
         let tmp = tempfile::tempdir().unwrap();
         let xdg = tmp.path().join("xdg");
+        let no_create =
+            Store::default_path_from_without_create(Some(xdg.as_os_str()), None).unwrap();
+        assert_eq!(no_create, xdg.join("procscope/sessions.db"));
+        assert!(!no_create.parent().unwrap().exists());
+
         let path = Store::default_path_from(Some(xdg.as_os_str()), None).unwrap();
         assert_eq!(path, xdg.join("procscope/sessions.db"));
         assert!(path.parent().unwrap().is_dir());
