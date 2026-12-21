@@ -1,0 +1,28 @@
+[package]
+name = "procscope-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "procscope"
+path = "src/main.rs"
+
+# Phase 1a pre-declares the full CLI dependency set so later run/attach/ui/diff
+# tasks do not need to edit this manifest or Cargo.lock.
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+humantime.workspace = true
+libc.workspace = true
+mime_guess.workspace = true
+procscope-core = { path = "../procscope-core" }
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

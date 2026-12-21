@@ -1,0 +1,18 @@
+[package]
+name = "procscope-core"
+version.workspace = true
+edition.workspace = true
+
+# Phase 1a pre-declares the full MVP dependency set so later storage, GPU and
+# anomaly tasks do not need to edit this manifest or Cargo.lock.
+[dependencies]
+dirs.workspace = true
+nvml-wrapper.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -2,7 +2,7 @@
 target/
 **/*.rs.bk
 
-# Node
+# Node / dashboard
 node_modules/
 dist/
 .vite/
@@ -20,7 +20,7 @@ npm-debug.log*
 *.log
 logs/
 
-# Recorded sessions / local data
+# Recorded sessions and session exports
 sessions/
 *.procscope.json
 

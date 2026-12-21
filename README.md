@@ -2,7 +2,7 @@
 
 `procscope` is a low-overhead Linux profiler for desktop applications in development (Tauri/WebKitGTK, Electron, Godot, native binaries). It records the resource usage of an application's **whole process tree** (RAM RSS/PSS, CPU %, GPU/VRAM, threads, open file descriptors), detects spikes and leaks, correlates them with the application's `stdout`/`stderr` logs, and ships an embedded local web dashboard to explore sessions and compare two runs (`Run A vs. Run B`).
 
-**Status: bootstrap.** The repository currently contains only documentation. The MVP is planned and implemented through `herdr-orq`.
+**Status: early development.** The Cargo workspace and the collector core foundation (read-only `/proc` readers, process tree discovery and the `GpuCollector` trait) are implemented. The remaining MVP is planned and implemented through `herdr-orq`.
 
 ## Features (MVP)
 
@@ -27,6 +27,23 @@
 - Rust toolchain
 - Node.js and `pnpm` (to build the dashboard)
 - Optional: NVIDIA driver with NVML, or an AMD `amdgpu` GPU
+
+## Build
+
+```sh
+# Build the workspace and run the deterministic test suite
+cargo build --workspace
+cargo test --workspace
+
+# Show CLI help
+cargo run -p procscope-cli -- --help
+```
+
+Workspace layout:
+
+- `crates/procscope-core`: read-only `/proc` readers, process tree discovery and the `GpuCollector` trait today; storage, anomaly engine and diff statistics are documented stubs planned for later phases.
+- `crates/procscope-cli`: the `procscope` binary (subcommands are added in later phases).
+- `ui/`: Vite + TypeScript + uPlot dashboard (later phase).
 
 ## Phases
 
