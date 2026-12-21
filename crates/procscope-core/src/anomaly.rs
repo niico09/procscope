@@ -329,3 +329,284 @@ impl AnomalyConfig {
             .clamp(MIN_MEMORY_LEAK_WARMUP_MS, MAX_MEMORY_LEAK_WARMUP_MS)
     }
 }
+
+/// Returns the preferred RAM metric for a sample: PSS when available
+/// (non-zero), otherwise RSS.
+fn ram_bytes_u64(pss_bytes: u64, rss_bytes: u64) -> u64 {
+    if pss_bytes > 0 {
+        pss_bytes
+    } else {
+        rss_bytes
+    }
+}
+
+/// Floating-point variant of [`ram_bytes_u64`].
+fn ram_bytes(pss_bytes: u64, rss_bytes: u64) -> f64 {
+    ram_bytes_u64(pss_bytes, rss_bytes) as f64
+}
+
+/// Sorted per-pid process series used for responsibility and leak checks.
+struct ProcessIndex {
+    by_pid: BTreeMap<i32, Vec<TimedProcessSample>>,
+}
+
+impl ProcessIndex {
+    fn new(processes: Vec<TimedProcessSample>) -> Self {
+        let mut by_pid: BTreeMap<i32, Vec<TimedProcessSample>> = BTreeMap::new();
+        for sample in processes {
+            by_pid.entry(sample.sample.pid).or_default().push(sample);
+        }
+        Self { by_pid }
+    }
+
+    /// Finds the pid with the largest positive increase of `metric` at
+    /// `tick_ms` compared with that process's previous sample.
+    fn responsible(&self, tick_ms: u64, metric: SpikeMetric) -> Option<(i32, String, f64)> {
+        let mut best: Option<(i32, String, f64)> = None;
+        for (&pid, series) in &self.by_pid {
+            let idx = series.partition_point(|s| s.t_ms < tick_ms);
+            let Some(current) = series.get(idx) else {
+                continue;
+            };
+            if current.t_ms != tick_ms {
+                continue;
+            }
+            let previous = idx.checked_sub(1).and_then(|i| series.get(i));
+            let Some((current_value, previous_value)) = metric.process_values(current, previous)
+            else {
+                continue;
+            };
+            let increase = current_value - previous_value;
+            if !increase.is_finite() || increase <= 0.0 {
+                continue;
+            }
+            match &best {
+                Some((_, _, best_increase)) if increase <= *best_increase => {}
+                _ => best = Some((pid, current.sample.name.clone(), increase)),
+            }
+        }
+        best
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpikeMetric {
+    Ram,
+    Cpu,
+    Gpu,
+}
+
+impl SpikeMetric {
+    fn event_kind(self) -> EventKind {
+        match self {
+            Self::Ram => EventKind::SpikeRam,
+            Self::Cpu => EventKind::SpikeCpu,
+            Self::Gpu => EventKind::SpikeGpu,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ram => "ram_bytes",
+            Self::Cpu => "cpu_pct",
+            Self::Gpu => "gpu_pct",
+        }
+    }
+
+    fn min_delta_abs(self, config: &AnomalyConfig) -> f64 {
+        match self {
+            Self::Ram => config.ram_spike_min_delta_bytes as f64,
+            Self::Cpu => config.cpu_spike_min_delta_pct_points,
+            Self::Gpu => config.gpu_spike_min_delta_pct_points,
+        }
+    }
+
+    fn absolute_threshold(self, config: &AnomalyConfig) -> f64 {
+        match self {
+            Self::Ram => config.ram_spike_absolute_bytes as f64,
+            Self::Cpu => config.cpu_spike_absolute_pct,
+            Self::Gpu => config.gpu_spike_absolute_pct,
+        }
+    }
+
+    fn format_message(self, value: f64, baseline: f64, delta: f64) -> String {
+        match self {
+            Self::Ram => format!(
+                "RAM spike: {:.1} MB (baseline {:.1} MB, delta +{:.1} MB)",
+                value / BYTES_PER_MB,
+                baseline / BYTES_PER_MB,
+                delta / BYTES_PER_MB
+            ),
+            Self::Cpu => format!(
+                "CPU spike: {:.1}% (baseline {:.1}%, delta +{:.1} pp)",
+                value, baseline, delta
+            ),
+            Self::Gpu => format!(
+                "GPU spike: {:.1}% (baseline {:.1}%, delta +{:.1} pp)",
+                value, baseline, delta
+            ),
+        }
+    }
+
+    /// Returns `(current, previous)` for a process on `metric`.
+    fn process_values(
+        self,
+        current: &TimedProcessSample,
+        previous: Option<&TimedProcessSample>,
+    ) -> Option<(f64, f64)> {
+        match self {
+            Self::Ram => Some((
+                ram_bytes(current.sample.pss_bytes, current.sample.rss_bytes),
+                previous
+                    .map(|p| ram_bytes(p.sample.pss_bytes, p.sample.rss_bytes))
+                    .unwrap_or(0.0),
+            )),
+            Self::Cpu => Some((
+                current.sample.cpu_pct,
+                previous.map(|p| p.sample.cpu_pct).unwrap_or(0.0),
+            )),
+            Self::Gpu => {
+                let current_value = current.sample.gpu_pct?;
+                let previous_value = previous.and_then(|p| p.sample.gpu_pct).unwrap_or(0.0);
+                Some((current_value, previous_value))
+            }
+        }
+    }
+}
+
+fn detect_spikes(
+    series: &[(u64, f64)],
+    metric: SpikeMetric,
+    process_index: &ProcessIndex,
+    logs: &[LogLine],
+    config: &AnomalyConfig,
+    events: &mut Vec<DetectedEvent>,
+) {
+    let min_delta_abs = metric.min_delta_abs(config);
+    let absolute_threshold = metric.absolute_threshold(config);
+    let kind = metric.event_kind();
+    let mut last_emitted: Option<u64> = None;
+
+    for (index, &(t_ms, value)) in series.iter().enumerate() {
+        if !value.is_finite() {
+            continue;
+        }
+        let window_start = t_ms.saturating_sub(config.spike_window_ms);
+        let baseline: Vec<f64> = series[..index]
+            .iter()
+            .rev()
+            .take_while(|(t, _)| *t >= window_start)
+            .map(|(_, v)| *v)
+            .filter(|v| v.is_finite())
+            .collect();
+        if baseline.is_empty() {
+            continue;
+        }
+
+        let baseline_median = median(&baseline);
+        let mad = median_absolute_deviation(&baseline, baseline_median);
+        let delta = value - baseline_median;
+        if delta <= 0.0 {
+            continue;
+        }
+
+        let relative = baseline.len() >= config.spike_min_samples
+            && delta >= config.spike_mad_k * mad
+            && delta >= min_delta_abs
+            && relative_pct_passes(baseline_median, delta, config.spike_min_delta_pct);
+        let absolute = value >= absolute_threshold;
+        if !relative && !absolute {
+            continue;
+        }
+
+        if let Some(previous_t) = last_emitted {
+            if t_ms < previous_t.saturating_add(config.spike_cooldown_ms) {
+                continue;
+            }
+        }
+
+        let responsible = process_index.responsible(t_ms, metric);
+        let (pid, process_name, responsible_increase) = match responsible {
+            Some((pid, name, increase)) => (Some(pid), Some(name), Some(increase)),
+            None => (None, None, None),
+        };
+        let window_logs =
+            logs_in_window(logs, t_ms, config.log_window_ms, config.max_logs_per_event);
+        let delta_pct = if baseline_median > 0.0 {
+            Some(delta / baseline_median * 100.0)
+        } else {
+            None
+        };
+        let trigger = match (relative, absolute) {
+            (true, true) => "relative_and_absolute",
+            (true, false) => "relative",
+            (false, true) => "absolute",
+            (false, false) => unreachable!("at least one spike condition holds"),
+        };
+
+        let details = json!({
+            "metric": metric.name(),
+            "baseline": baseline_median,
+            "mad": mad,
+            "delta": delta,
+            "delta_pct": delta_pct,
+            "absolute_threshold": absolute_threshold,
+            "trigger": trigger,
+            "responsible_pid": pid,
+            "responsible_increase": responsible_increase,
+            "log_window_ms": config.log_window_ms,
+            "logs": window_logs,
+        });
+
+        events.push(DetectedEvent {
+            kind,
+            t_ms,
+            pid,
+            process_name,
+            message: metric.format_message(value, baseline_median, delta),
+            value: Some(value),
+            details,
+        });
+        last_emitted = Some(t_ms);
+    }
+}
+
+fn relative_pct_passes(median: f64, delta: f64, min_delta_pct: f64) -> bool {
+    if median > 0.0 {
+        delta / median * 100.0 >= min_delta_pct
+    } else {
+        delta > 0.0
+    }
+}
+
+fn median(values: &[f64]) -> f64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let mid = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        (sorted[mid - 1] + sorted[mid]) / 2.0
+    } else {
+        sorted[mid]
+    }
+}
+
+fn median_absolute_deviation(values: &[f64], median_value: f64) -> f64 {
+    let deviations: Vec<f64> = values.iter().map(|v| (v - median_value).abs()).collect();
+    median(&deviations)
+}
+
+fn logs_in_window(
+    logs: &[LogLine],
+    center_ms: u64,
+    half_window_ms: u64,
+    max_lines: usize,
+) -> Vec<LogLine> {
+    let mut matched: Vec<LogLine> = logs
+        .iter()
+        .filter(|line| line.t_ms.abs_diff(center_ms) <= half_window_ms)
+        .cloned()
+        .collect();
+    // `logs` is already sorted chronologically, so truncation is deterministic.
+    matched.truncate(max_lines);
+    matched
+}
