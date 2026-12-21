@@ -323,4 +323,15 @@ mod tests {
         assert!(warned.contains("memory_info"));
     }
 
+    #[test]
+    fn failing_nvml_loader_degrades_to_none_without_panicking() {
+        let mut collector = super::super::detect_gpu_collector_with(
+            "/nonexistent-proc",
+            "/nonexistent-sys",
+            || Err(NvmlError::LibraryNotFound),
+        );
+        assert_eq!(collector.name(), "noop");
+        let snapshot = collector.sample(&[42]);
+        assert_eq!(snapshot, GpuSnapshot::default());
+    }
 }
