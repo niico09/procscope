@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use crate::model::ProcessEvent;
-use crate::procfs::{ProcError, ProcSource};
+use crate::procfs::{ProcError, ProcSource, ProcStat};
 
 #[derive(Debug, Clone)]
 struct TrackedProc {
@@ -55,24 +55,28 @@ impl ProcessTree {
     ///
     /// Unreadable or vanished pid entries are skipped with a warning.
     pub fn refresh(&mut self, source: &ProcSource) -> Result<Vec<ProcessEvent>, ProcError> {
-        let all_pids = source.pids()?;
+        let stats = source.stat_snapshot()?;
+        Ok(self.refresh_with_stats(&stats))
+    }
+
+    /// Update the tracked tree from an already read `/proc/<pid>/stat` snapshot.
+    pub fn refresh_with_stats(&mut self, stats: &BTreeMap<i32, ProcStat>) -> Vec<ProcessEvent> {
         let mut current: BTreeMap<i32, TrackedProc> = BTreeMap::new();
-        for pid in all_pids {
-            match source.stat(pid) {
-                Ok(stat) => {
-                    current.insert(
-                        pid,
-                        TrackedProc {
-                            ppid: stat.ppid,
-                            pgrp: stat.pgrp,
-                            name: stat.comm,
-                        },
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(pid, error = %error, "skipping unreadable /proc entry while scanning process tree");
-                }
+        for (&pid, stat) in stats {
+            // Zombies no longer run or own resources; treating them as gone
+            // lets `attach` finish when the root exits and is not immediately
+            // reaped by its parent.
+            if stat.state == 'Z' {
+                continue;
             }
+            current.insert(
+                pid,
+                TrackedProc {
+                    ppid: stat.ppid,
+                    pgrp: stat.pgrp,
+                    name: stat.comm.clone(),
+                },
+            );
         }
 
         let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
@@ -140,7 +144,7 @@ impl ProcessTree {
             })
             .collect();
 
-        Ok(events)
+        events
     }
 }
 
