@@ -2,7 +2,7 @@
 
 `procscope` is a low-overhead Linux profiler for desktop applications in development (Tauri/WebKitGTK, Electron, Godot, native binaries). It records the resource usage of an application's **whole process tree** (RAM RSS/PSS, CPU %, GPU/VRAM, threads, open file descriptors), detects spikes and leaks, correlates them with the application's `stdout`/`stderr` logs, and ships an embedded local web dashboard to explore sessions and compare two runs (`Run A vs. Run B`).
 
-**Status: early development.** The collector core (`/proc` readers, process tree discovery, SQLite storage) and the `run`/`attach`/`export` CLI are implemented, including timestamped `stdout`/`stderr` capture and git detection. GPU backends, anomaly detection, `mark`, `diff` and the dashboard remain planned.
+**Status: early development.** The collector core (`/proc` readers, process tree discovery, SQLite storage, the deterministic anomaly engine and the GPU backends), the `run`/`attach`/`export` CLI and the embedded `ui` dashboard are implemented, including timestamped `stdout`/`stderr` capture and git detection. `mark` and `diff` remain planned.
 
 ## Features (MVP)
 
@@ -41,9 +41,9 @@ cargo run -p procscope-cli -- --help
 
 Workspace layout:
 
-- `crates/procscope-core`: read-only `/proc` readers, process tree discovery, the `GpuCollector` trait, SQLite storage, and later the anomaly engine and diff statistics.
-- `crates/procscope-cli`: the `procscope` binary (`run`, `attach`, `export` today; `mark`, `diff` and `ui` in later phases).
-- `ui/`: Vite + TypeScript + uPlot dashboard (later phase).
+- `crates/procscope-core`: read-only `/proc` readers, process tree discovery, the `GpuCollector` trait (NVML and AMD backends), SQLite storage and the deterministic anomaly engine; diff statistics are documented stubs planned for later phases.
+- `crates/procscope-cli`: the `procscope` binary (`run`, `attach` and `export` today; `mark` and `diff` in later phases).
+- `ui/`: Vite + TypeScript + uPlot dashboard.
 
 ## Usage
 
