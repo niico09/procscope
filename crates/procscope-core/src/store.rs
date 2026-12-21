@@ -1673,6 +1673,174 @@ mod tests {
     }
 
     #[test]
+    fn logs_filter_by_time_window_stream_substring_and_limit() {
+        let (_dir, store, _) = open_temp();
+        let run = store
+            .create_run(&run_meta("demo", None, None, None, 1_000))
+            .unwrap();
+        let other = store
+            .create_run(&run_meta("other", None, None, None, 1_000))
+            .unwrap();
+
+        let logs = [
+            log_line(100, LogStream::Stdout, Some(1), "starting up"),
+            log_line(200, LogStream::Stderr, Some(1), "Error: 100% failure"),
+            log_line(300, LogStream::Stdout, None, "ready"),
+            log_line(400, LogStream::Stderr, Some(2), "error: connection reset"),
+            log_line(500, LogStream::Stdout, Some(3), "Conexión establecida"),
+        ];
+        let mut writer = BatchWriter::new(&store);
+        for log in &logs {
+            writer.push_log(run, log);
+        }
+        writer.push_log(
+            other,
+            &log_line(150, LogStream::Stderr, Some(9), "Error: other run"),
+        );
+        writer.finish().unwrap();
+
+        let all = store.logs(run, &LogFilter::default()).unwrap();
+        assert_eq!(
+            all.iter().map(|l| l.t_ms).collect::<Vec<_>>(),
+            vec![100, 200, 300, 400, 500]
+        );
+        assert_eq!(all[1].line, "Error: 100% failure");
+        assert_eq!(all[1].stream, LogStream::Stderr);
+        assert_eq!(all[2].pid, None);
+
+        let window = store
+            .logs(
+                run,
+                &LogFilter {
+                    from_ms: Some(150),
+                    to_ms: Some(300),
+                    ..LogFilter::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            window.iter().map(|l| l.t_ms).collect::<Vec<_>>(),
+            vec![200, 300]
+        );
+
+        let exact = store
+            .logs(
+                run,
+                &LogFilter {
+                    from_ms: Some(200),
+                    to_ms: Some(200),
+                    ..LogFilter::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].t_ms, 200);
+
+        let stderr = store
+            .logs(
+                run,
+                &LogFilter {
+                    stream: Some(LogStream::Stderr),
+                    ..LogFilter::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            stderr.iter().map(|l| l.t_ms).collect::<Vec<_>>(),
+            vec![200, 400]
+        );
+
+        let by_query = store
+            .logs(
+                run,
+                &LogFilter {
+                    q: Some("ERROR".to_string()),
+                    ..LogFilter::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            by_query.iter().map(|l| l.t_ms).collect::<Vec<_>>(),
+            vec![200, 400]
+        );
+
+        // The query is a literal substring, not a LIKE pattern.
+        let percent = store
+            .logs(
+                run,
+                &LogFilter {
+                    q: Some("100%".to_string()),
+                    ..LogFilter::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(percent.len(), 1);
+        assert_eq!(percent[0].t_ms, 200);
+
+        let unicode = store
+            .logs(
+                run,
+                &LogFilter {
+                    q: Some("CONEXIÓN".to_string()),
+                    ..LogFilter::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(unicode.len(), 1);
+        assert_eq!(unicode[0].t_ms, 500);
+
+        let limited = store
+            .logs(
+                run,
+                &LogFilter {
+                    limit: Some(2),
+                    ..LogFilter::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            limited.iter().map(|l| l.t_ms).collect::<Vec<_>>(),
+            vec![100, 200]
+        );
+
+        let combined = store
+            .logs(
+                run,
+                &LogFilter {
+                    from_ms: Some(150),
+                    to_ms: Some(450),
+                    stream: Some(LogStream::Stderr),
+                    q: Some("reset".to_string()),
+                    limit: Some(10),
+                },
+            )
+            .unwrap();
+        assert_eq!(combined.len(), 1);
+        assert_eq!(combined[0].t_ms, 400);
+
+        assert!(store
+            .logs(
+                run,
+                &LogFilter {
+                    q: Some("no such text".to_string()),
+                    ..LogFilter::default()
+                },
+            )
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .logs(
+                run,
+                &LogFilter {
+                    limit: Some(0),
+                    ..LogFilter::default()
+                },
+            )
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn processes_series_and_event_filters_are_exposed() {
         let (_dir, store, _) = open_temp();
         let run = store
@@ -1796,6 +1964,198 @@ mod tests {
     }
 
     #[test]
+    fn export_run_json_roundtrips_a_complete_run_document() {
+        let (_dir, store, _) = open_temp();
+        let run = store
+            .create_run(&run_meta(
+                "demo",
+                Some("baseline"),
+                Some("main"),
+                Some("abc123"),
+                1_000,
+            ))
+            .unwrap();
+
+        let mut writer = BatchWriter::new(&store);
+        writer.push_sample(
+            run,
+            &TreeSample {
+                t_ms: 0,
+                rss_bytes: 1_024,
+                pss_bytes: 900,
+                cpu_pct: 10.5,
+                gpu_pct: None,
+                vram_bytes: None,
+                threads: 4,
+                fds: 6,
+            },
+        );
+        writer.push_sample(
+            run,
+            &TreeSample {
+                t_ms: 250,
+                rss_bytes: 2_048,
+                pss_bytes: 1_800,
+                cpu_pct: 25.0,
+                gpu_pct: Some(40.0),
+                vram_bytes: Some(2_048),
+                threads: 5,
+                fds: 8,
+            },
+        );
+        writer.push_process_sample(run, 0, &process_sample(10, 1, "demo"));
+        writer.push_process_sample(run, 250, &process_sample(10, 1, "demo"));
+        writer.push_process_sample(run, 250, &process_sample(11, 10, "worker"));
+        writer.push_log(run, &log_line(0, LogStream::Stdout, Some(10), "started"));
+        writer.push_log(
+            run,
+            &log_line(250, LogStream::Stderr, Some(11), "worker warning"),
+        );
+        writer.finish().unwrap();
+
+        store
+            .insert_events(
+                run,
+                &[
+                    NewEvent::new(EventKind::Mark, 100, "opened home")
+                        .with_details(json!({"screen": "home"})),
+                    NewEvent::new(EventKind::SpikeRam, 200, "ram spike")
+                        .with_pid(11, Some("worker".to_string()))
+                        .with_value(Some(512.5)),
+                    NewEvent::new(EventKind::Exit, 300, "worker exit")
+                        .with_pid(11, Some("worker".to_string())),
+                ],
+            )
+            .unwrap();
+        store
+            .finish_run(run, 1_300, Some(0), Some(&json!({"note": "ok"})))
+            .unwrap();
+
+        let doc = store.export_run_json(run).unwrap();
+        assert_eq!(doc["schema_version"], json!(1));
+        assert_eq!(doc["run"]["id"], json!(run));
+        assert_eq!(doc["run"]["app"], json!("demo"));
+        assert_eq!(doc["run"]["command"], json!(["demo", "--dev"]));
+        assert_eq!(doc["run"]["tag"], json!("baseline"));
+        assert_eq!(doc["run"]["git_branch"], json!("main"));
+        assert_eq!(doc["run"]["git_commit"], json!("abc123"));
+        assert_eq!(doc["run"]["mode"], json!("run"));
+        assert_eq!(doc["run"]["interval_ms"], json!(250));
+        assert_eq!(doc["run"]["started_at_ms"], json!(1_000));
+        assert_eq!(doc["run"]["ended_at_ms"], json!(1_300));
+        assert_eq!(doc["run"]["exit_code"], json!(0));
+        assert_eq!(doc["run"]["max_rss_bytes"], json!(2_048));
+        assert_eq!(doc["run"]["max_pss_bytes"], json!(1_800));
+        assert_eq!(doc["run"]["max_cpu_pct"], json!(25.0));
+        assert_eq!(doc["run"]["max_gpu_pct"], json!(40.0));
+        assert_eq!(doc["run"]["max_vram_bytes"], json!(2_048));
+        assert_eq!(doc["run"]["alert_count"], json!(1));
+
+        let processes = doc["processes"].as_array().unwrap();
+        assert_eq!(processes.len(), 2);
+        assert_eq!(processes[0]["pid"], json!(10));
+        assert_eq!(processes[0]["name"], json!("demo"));
+        assert_eq!(processes[0]["first_seen_ms"], json!(0));
+        assert_eq!(processes[0]["last_seen_ms"], json!(250));
+        assert_eq!(processes[1]["pid"], json!(11));
+        assert_eq!(processes[1]["exited"], json!(true));
+
+        let samples = doc["samples"].as_array().unwrap();
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0]["t_ms"], json!(0));
+        assert_eq!(samples[0]["rss_bytes"], json!(1_024));
+        assert_eq!(samples[0]["pss_bytes"], json!(900));
+        assert_eq!(samples[0]["cpu_pct"], json!(10.5));
+        assert_eq!(samples[0]["gpu_pct"], json!(null));
+        assert_eq!(samples[0]["vram_bytes"], json!(null));
+        assert_eq!(samples[0]["threads"], json!(4));
+        assert_eq!(samples[0]["fds"], json!(6));
+        assert_eq!(samples[1]["t_ms"], json!(250));
+        assert_eq!(samples[1]["gpu_pct"], json!(40.0));
+        assert_eq!(samples[1]["vram_bytes"], json!(2_048));
+
+        let process_samples = doc["process_samples"].as_array().unwrap();
+        assert_eq!(process_samples.len(), 3);
+        assert_eq!(process_samples[0]["t_ms"], json!(0));
+        assert_eq!(process_samples[0]["pid"], json!(10));
+        assert_eq!(process_samples[0]["ppid"], json!(1));
+        assert_eq!(process_samples[0]["name"], json!("demo"));
+        assert_eq!(process_samples[0]["cmdline"], json!("demo --run"));
+        assert_eq!(process_samples[0]["rss_bytes"], json!(512));
+        assert_eq!(process_samples[1]["t_ms"], json!(250));
+        assert_eq!(process_samples[2]["pid"], json!(11));
+        assert_eq!(process_samples[2]["threads"], json!(2));
+
+        let events = doc["events"].as_array().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["id"], json!(1));
+        assert_eq!(events[0]["kind"], json!("mark"));
+        assert_eq!(events[0]["t_ms"], json!(100));
+        assert_eq!(events[0]["message"], json!("opened home"));
+        assert_eq!(events[0]["details"], json!({"screen": "home"}));
+        assert_eq!(events[1]["kind"], json!("spike_ram"));
+        assert_eq!(events[1]["pid"], json!(11));
+        assert_eq!(events[1]["process_name"], json!("worker"));
+        assert_eq!(events[1]["value"], json!(512.5));
+        assert_eq!(events[2]["kind"], json!("exit"));
+
+        let logs = doc["logs"].as_array().unwrap();
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0]["t_ms"], json!(0));
+        assert_eq!(logs[0]["stream"], json!("stdout"));
+        assert_eq!(logs[0]["pid"], json!(10));
+        assert_eq!(logs[0]["line"], json!("started"));
+        assert_eq!(logs[1]["stream"], json!("stderr"));
+
+        let serialized = serde_json::to_string(&doc).unwrap();
+        let roundtrip: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip, doc);
+
+        assert!(matches!(
+            store.export_run_json(9_999),
+            Err(StoreError::RunNotFound(9_999))
+        ));
+        assert!(matches!(
+            store.get_run(9_999),
+            Err(StoreError::RunNotFound(9_999))
+        ));
+    }
+
+    #[test]
+    fn run_scoped_operations_report_missing_run() {
+        let (_dir, store, _) = open_temp();
+        let missing = 9_999;
+        assert!(matches!(
+            store.finish_run(missing, 2_000, None, None),
+            Err(StoreError::RunNotFound(9_999))
+        ));
+        assert!(matches!(
+            store.insert_events(missing, &[NewEvent::new(EventKind::Mark, 0, "x")]),
+            Err(StoreError::RunNotFound(9_999))
+        ));
+        assert!(matches!(
+            store.run_processes(missing),
+            Err(StoreError::RunNotFound(9_999))
+        ));
+        assert!(matches!(
+            store.tree_series(missing),
+            Err(StoreError::RunNotFound(9_999))
+        ));
+        assert!(matches!(
+            store.process_series(missing, None),
+            Err(StoreError::RunNotFound(9_999))
+        ));
+        assert!(matches!(
+            store.events(missing, &[]),
+            Err(StoreError::RunNotFound(9_999))
+        ));
+        assert!(matches!(
+            store.logs(missing, &LogFilter::default()),
+            Err(StoreError::RunNotFound(9_999))
+        ));
+    }
+
+    #[test]
     fn text_filters_apply_before_limit() {
         let (_dir, store, _) = open_temp();
         let old = store
@@ -1818,6 +2178,35 @@ mod tests {
         assert_eq!(event_ids(&runs), vec![newest_match]);
         assert_ne!(newest_match, newest_other);
         assert_ne!(newest_match, old);
+    }
+
+    #[test]
+    fn log_text_filter_applies_before_limit() {
+        let (_dir, store, _) = open_temp();
+        let run = store
+            .create_run(&run_meta("demo", None, None, None, 1_000))
+            .unwrap();
+        let mut writer = BatchWriter::new(&store);
+        writer.push_log(run, &log_line(10, LogStream::Stdout, None, "needle one"));
+        writer.push_log(run, &log_line(20, LogStream::Stdout, None, "other"));
+        writer.push_log(run, &log_line(30, LogStream::Stdout, None, "NEEDLE two"));
+        writer.push_log(run, &log_line(40, LogStream::Stdout, None, "needle three"));
+        writer.finish().unwrap();
+
+        let lines = store
+            .logs(
+                run,
+                &LogFilter {
+                    q: Some("needle".to_string()),
+                    limit: Some(2),
+                    ..LogFilter::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            lines.iter().map(|line| line.t_ms).collect::<Vec<_>>(),
+            vec![10, 30]
+        );
     }
 
     #[test]
