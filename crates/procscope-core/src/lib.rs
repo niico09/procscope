@@ -9,3 +9,4 @@ pub mod model;
 pub mod procfs;
 pub mod stats;
 pub mod store;
+pub mod tree;
