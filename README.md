@@ -41,7 +41,7 @@ cargo run -p procscope-cli -- --help
 
 Workspace layout:
 
-- `crates/procscope-core`: read-only `/proc` readers, process tree discovery and the `GpuCollector` trait today; storage, anomaly engine and diff statistics are documented stubs planned for later phases.
+- `crates/procscope-core`: read-only `/proc` readers, process tree discovery, the `GpuCollector` trait and the deterministic anomaly engine today; storage and diff statistics are documented stubs planned for later phases.
 - `crates/procscope-cli`: the `procscope` binary (subcommands are added in later phases).
 - `ui/`: Vite + TypeScript + uPlot dashboard (later phase).
 
