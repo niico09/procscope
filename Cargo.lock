@@ -740,6 +740,7 @@ dependencies = [
  "libc",
  "mime_guess",
  "procscope-core",
+ "rusqlite",
  "rust-embed",
  "serde",
  "serde_json",
