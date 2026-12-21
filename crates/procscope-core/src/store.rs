@@ -1427,6 +1427,375 @@ mod tests {
     }
 
     #[test]
+    fn list_runs_applies_every_filter_and_computes_summary_fields() {
+        let (_dir, store, _) = open_temp();
+
+        let run1 = store
+            .create_run(&run_meta(
+                "Alpha App",
+                Some("Baseline"),
+                Some("main"),
+                Some("abc123"),
+                1_000,
+            ))
+            .unwrap();
+        let run2_meta = RunMeta {
+            mode: RunMode::Attach,
+            ..run_meta(
+                "Beta App",
+                Some("Optimized"),
+                Some("feature/login"),
+                Some("def456"),
+                2_000,
+            )
+        };
+        let run2 = store.create_run(&run2_meta).unwrap();
+        let run3 = store
+            .create_run(&run_meta(
+                "Gamma App",
+                None,
+                Some("Main"),
+                Some("abc123"),
+                3_000,
+            ))
+            .unwrap();
+        let run4 = store
+            .create_run(&run_meta(
+                "Delta Aplicación",
+                Some("baseline"),
+                None,
+                None,
+                4_000,
+            ))
+            .unwrap();
+
+        // run1: two samples and three alerts plus non-alert events.
+        let mut writer = BatchWriter::new(&store);
+        writer.push_sample(
+            run1,
+            &TreeSample {
+                t_ms: 0,
+                rss_bytes: 100,
+                pss_bytes: 80,
+                cpu_pct: 10.0,
+                gpu_pct: None,
+                vram_bytes: None,
+                threads: 5,
+                fds: 7,
+            },
+        );
+        writer.push_sample(
+            run1,
+            &TreeSample {
+                t_ms: 250,
+                rss_bytes: 200,
+                pss_bytes: 150,
+                cpu_pct: 25.5,
+                gpu_pct: None,
+                vram_bytes: None,
+                threads: 6,
+                fds: 8,
+            },
+        );
+        // run2: GPU metrics available, two alerts plus a mark.
+        writer.push_sample(
+            run2,
+            &TreeSample {
+                t_ms: 0,
+                rss_bytes: 500,
+                pss_bytes: 400,
+                cpu_pct: 90.0,
+                gpu_pct: Some(55.5),
+                vram_bytes: Some(1_024),
+                threads: 10,
+                fds: 20,
+            },
+        );
+        writer.finish().unwrap();
+
+        store
+            .insert_events(
+                run1,
+                &[
+                    NewEvent::new(EventKind::SpikeRam, 10, "ram spike"),
+                    NewEvent::new(EventKind::MemoryLeak, 20, "memory leak"),
+                    NewEvent::new(EventKind::FdLeak, 30, "fd leak"),
+                    NewEvent::new(EventKind::Mark, 40, "mark"),
+                    NewEvent::new(EventKind::Spawn, 50, "spawn"),
+                    NewEvent::new(EventKind::Exit, 60, "exit"),
+                ],
+            )
+            .unwrap();
+        store
+            .insert_events(
+                run2,
+                &[
+                    NewEvent::new(EventKind::SpikeGpu, 10, "gpu spike"),
+                    NewEvent::new(EventKind::ThreadLeak, 20, "thread leak"),
+                    NewEvent::new(EventKind::Mark, 30, "mark"),
+                ],
+            )
+            .unwrap();
+
+        store
+            .finish_run(run1, 2_000, Some(0), Some(&json!({"anomalies": 3})))
+            .unwrap();
+        store.finish_run(run2, 4_000, None, None).unwrap();
+        store.finish_run(run3, 5_000, None, None).unwrap();
+        store.finish_run(run4, 6_000, Some(1), None).unwrap();
+
+        // Default order is newest first.
+        let all = store.list_runs(&RunFilter::default()).unwrap();
+        assert_eq!(event_ids(&all), vec![run4, run3, run2, run1]);
+
+        let by_app = store
+            .list_runs(&RunFilter {
+                app: Some("APP".to_string()),
+                ..RunFilter::default()
+            })
+            .unwrap();
+        assert_eq!(event_ids(&by_app), vec![run3, run2, run1]);
+
+        // Substring filters fold case for non-ASCII text as well.
+        let by_unicode_app = store
+            .list_runs(&RunFilter {
+                app: Some("APLICACIÓN".to_string()),
+                ..RunFilter::default()
+            })
+            .unwrap();
+        assert_eq!(event_ids(&by_unicode_app), vec![run4]);
+
+        let by_tag = store
+            .list_runs(&RunFilter {
+                tag: Some("BASE".to_string()),
+                ..RunFilter::default()
+            })
+            .unwrap();
+        assert_eq!(event_ids(&by_tag), vec![run4, run1]);
+
+        let by_branch = store
+            .list_runs(&RunFilter {
+                branch: Some("main".to_string()),
+                ..RunFilter::default()
+            })
+            .unwrap();
+        assert_eq!(event_ids(&by_branch), vec![run3, run1]);
+
+        let by_commit = store
+            .list_runs(&RunFilter {
+                commit: Some("ABC".to_string()),
+                ..RunFilter::default()
+            })
+            .unwrap();
+        assert_eq!(event_ids(&by_commit), vec![run3, run1]);
+
+        let by_date = store
+            .list_runs(&RunFilter {
+                from_ms: Some(2_000),
+                to_ms: Some(3_000),
+                ..RunFilter::default()
+            })
+            .unwrap();
+        assert_eq!(event_ids(&by_date), vec![run3, run2]);
+
+        let limited = store
+            .list_runs(&RunFilter {
+                limit: Some(2),
+                ..RunFilter::default()
+            })
+            .unwrap();
+        assert_eq!(event_ids(&limited), vec![run4, run3]);
+
+        let combined = store
+            .list_runs(&RunFilter {
+                app: Some("app".to_string()),
+                branch: Some("main".to_string()),
+                ..RunFilter::default()
+            })
+            .unwrap();
+        assert_eq!(event_ids(&combined), vec![run3, run1]);
+
+        let summary = store.get_run(run1).unwrap();
+        assert_eq!(summary.id, run1);
+        assert_eq!(summary.app, "Alpha App");
+        assert_eq!(summary.command, vec!["Alpha App", "--dev"]);
+        assert_eq!(summary.tag.as_deref(), Some("Baseline"));
+        assert_eq!(summary.git_branch.as_deref(), Some("main"));
+        assert_eq!(summary.git_commit.as_deref(), Some("abc123"));
+        assert_eq!(summary.mode, RunMode::Run);
+        assert_eq!(summary.interval_ms, 250);
+        assert_eq!(summary.started_at_ms, 1_000);
+        assert_eq!(summary.ended_at_ms, Some(2_000));
+        assert_eq!(summary.exit_code, Some(0));
+        assert_eq!(summary.max_rss_bytes, Some(200));
+        assert_eq!(summary.max_pss_bytes, Some(150));
+        assert_eq!(summary.max_cpu_pct, Some(25.5));
+        assert_eq!(summary.max_gpu_pct, None);
+        assert_eq!(summary.max_vram_bytes, None);
+        assert_eq!(summary.alert_count, 3);
+
+        let summary2 = store.get_run(run2).unwrap();
+        assert_eq!(summary2.mode, RunMode::Attach);
+        assert_eq!(summary2.max_rss_bytes, Some(500));
+        assert_eq!(summary2.max_pss_bytes, Some(400));
+        assert_eq!(summary2.max_cpu_pct, Some(90.0));
+        assert_eq!(summary2.max_gpu_pct, Some(55.5));
+        assert_eq!(summary2.max_vram_bytes, Some(1_024));
+        assert_eq!(summary2.alert_count, 2);
+        assert_eq!(summary2.ended_at_ms, Some(4_000));
+        assert_eq!(summary2.exit_code, None);
+
+        let empty = store.get_run(run3).unwrap();
+        assert_eq!(empty.max_rss_bytes, None);
+        assert_eq!(empty.max_pss_bytes, None);
+        assert_eq!(empty.max_cpu_pct, None);
+        assert_eq!(empty.max_gpu_pct, None);
+        assert_eq!(empty.max_vram_bytes, None);
+        assert_eq!(empty.alert_count, 0);
+
+        assert_eq!(
+            store
+                .list_runs(&RunFilter {
+                    tag: Some("missing".into()),
+                    ..RunFilter::default()
+                })
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(store
+            .list_runs(&RunFilter {
+                limit: Some(0),
+                ..RunFilter::default()
+            })
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn processes_series_and_event_filters_are_exposed() {
+        let (_dir, store, _) = open_temp();
+        let run = store
+            .create_run(&run_meta("demo", None, None, None, 1_000))
+            .unwrap();
+
+        let mut writer = BatchWriter::new(&store);
+        writer.push_sample(
+            run,
+            &TreeSample {
+                t_ms: 0,
+                rss_bytes: 100,
+                pss_bytes: 80,
+                cpu_pct: 10.0,
+                gpu_pct: None,
+                vram_bytes: None,
+                threads: 5,
+                fds: 7,
+            },
+        );
+        writer.push_sample(
+            run,
+            &TreeSample {
+                t_ms: 250,
+                rss_bytes: 300,
+                pss_bytes: 200,
+                cpu_pct: 20.0,
+                gpu_pct: Some(33.0),
+                vram_bytes: Some(512),
+                threads: 7,
+                fds: 9,
+            },
+        );
+        writer.push_process_sample(run, 0, &process_sample(10, 1, "demo"));
+        writer.push_process_sample(run, 250, &process_sample(10, 1, "demo"));
+
+        let mut worker = process_sample(11, 10, "worker");
+        worker.gpu_pct = Some(4.5);
+        worker.vram_bytes = Some(128);
+        writer.push_process_sample(run, 250, &worker);
+        writer.finish().unwrap();
+
+        store
+            .insert_events(
+                run,
+                &[
+                    NewEvent::new(EventKind::Mark, 50, "mark"),
+                    NewEvent::new(EventKind::Exit, 300, "exit")
+                        .with_pid(11, Some("worker".to_string())),
+                    NewEvent::new(EventKind::SpikeCpu, 200, "cpu spike"),
+                ],
+            )
+            .unwrap();
+
+        let processes = store.run_processes(run).unwrap();
+        assert_eq!(processes.len(), 2);
+        assert_eq!(processes[0].pid, 10);
+        assert_eq!(processes[0].ppid, 1);
+        assert_eq!(processes[0].name, "demo");
+        assert_eq!(processes[0].cmdline, "demo --run");
+        assert_eq!(processes[0].first_seen_ms, 0);
+        assert_eq!(processes[0].last_seen_ms, 250);
+        assert!(!processes[0].exited);
+        assert_eq!(processes[1].pid, 11);
+        assert_eq!(processes[1].ppid, 10);
+        assert_eq!(processes[1].name, "worker");
+        assert_eq!(processes[1].cmdline, "worker --run");
+        assert_eq!(processes[1].first_seen_ms, 250);
+        assert_eq!(processes[1].last_seen_ms, 250);
+        assert!(processes[1].exited);
+
+        let series = store.tree_series(run).unwrap();
+        assert_eq!(series.t_ms, vec![0, 250]);
+        assert_eq!(series.rss_bytes, vec![Some(100), Some(300)]);
+        assert_eq!(series.pss_bytes, vec![Some(80), Some(200)]);
+        assert_eq!(series.cpu_pct, vec![Some(10.0), Some(20.0)]);
+        assert_eq!(series.gpu_pct, vec![None, Some(33.0)]);
+        assert_eq!(series.vram_bytes, vec![None, Some(512)]);
+        assert_eq!(series.threads, vec![Some(5), Some(7)]);
+        assert_eq!(series.fds, vec![Some(7), Some(9)]);
+
+        let process_series = store.process_series(run, None).unwrap();
+        assert_eq!(process_series.len(), 2);
+        assert_eq!(process_series[0].pid, 10);
+        assert_eq!(process_series[0].name, "demo");
+        assert_eq!(process_series[0].series.t_ms, vec![0, 250]);
+        assert_eq!(
+            process_series[0].series.rss_bytes,
+            vec![Some(512), Some(512)]
+        );
+        assert_eq!(process_series[0].series.gpu_pct, vec![None, None]);
+        assert_eq!(process_series[1].pid, 11);
+        assert_eq!(process_series[1].series.t_ms, vec![250]);
+        assert_eq!(process_series[1].series.gpu_pct, vec![Some(4.5)]);
+        assert_eq!(process_series[1].series.vram_bytes, vec![Some(128)]);
+
+        let only_worker = store.process_series(run, Some(11)).unwrap();
+        assert_eq!(only_worker.len(), 1);
+        assert_eq!(only_worker[0].pid, 11);
+        assert!(store.process_series(run, Some(99)).unwrap().is_empty());
+
+        let all_events = store.events(run, &[]).unwrap();
+        assert_eq!(
+            all_events.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            vec![EventKind::Mark, EventKind::SpikeCpu, EventKind::Exit]
+        );
+        let marks = store.events(run, &[EventKind::Mark]).unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].t_ms, 50);
+        assert_eq!(marks[0].value, None);
+        assert_eq!(marks[0].details, json!({}));
+        let exit = store.events(run, &[EventKind::Exit]).unwrap();
+        assert_eq!(exit.len(), 1);
+        assert_eq!(exit[0].pid, Some(11));
+        assert_eq!(exit[0].process_name.as_deref(), Some("worker"));
+        let alerts = store
+            .events(run, &[EventKind::SpikeCpu, EventKind::MemoryLeak])
+            .unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].message, "cpu spike");
+    }
+
+    #[test]
     fn text_filters_apply_before_limit() {
         let (_dir, store, _) = open_temp();
         let old = store
@@ -1470,4 +1839,22 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn alert_count_matches_event_kind_predicate() {
+        let (_dir, store, _) = open_temp();
+        let run = store
+            .create_run(&run_meta("demo", None, None, None, 1_000))
+            .unwrap();
+        let events: Vec<NewEvent> = EventKind::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| NewEvent::new(kind, index as u64, kind.as_str()))
+            .collect();
+        store.insert_events(run, &events).unwrap();
+
+        let expected = EventKind::ALL.iter().filter(|kind| kind.is_alert()).count() as u64;
+        assert_eq!(expected, 6);
+        assert_eq!(store.get_run(run).unwrap().alert_count, expected);
+        assert_eq!(store.events(run, &[]).unwrap().len(), EventKind::ALL.len());
+    }
 }
