@@ -3,12 +3,14 @@
 //! The NVIDIA (NVML) and AMD (`amdgpu` DRM fdinfo/sysfs) backends arrive in a
 //! later task and live under this module only.
 
+pub mod amd;
 pub mod nvml;
 
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+pub use amd::AmdDrmGpuCollector;
 pub use nvml::NvmlGpuCollector;
 
 /// Per-process GPU metrics reported by a backend.
