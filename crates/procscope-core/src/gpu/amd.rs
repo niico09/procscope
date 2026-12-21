@@ -64,6 +64,12 @@ impl AmdDrmGpuCollector {
         }
     }
 
+    /// Return `true` when some `/sys/class/drm/card*/device/driver` points to
+    /// the `amdgpu` driver.
+    pub fn is_available(sys_root: impl AsRef<Path>) -> bool {
+        has_amdgpu_driver(sys_root.as_ref())
+    }
+
     /// Sample using an explicit monotonic timestamp in nanoseconds.
     ///
     /// Kept separate from the clock closure so all parsing and delta logic is
@@ -95,10 +101,19 @@ impl AmdDrmGpuCollector {
             }
         }
 
+        let (device_gpu_pct, device_vram_bytes) = read_sysfs_device_metrics(&self.sys_root);
+        snapshot.device_gpu_pct = device_gpu_pct;
+        snapshot.device_vram_bytes = device_vram_bytes;
 
         self.previous_engine_ns = next_engine_ns;
         self.last_time_ns = Some(now_ns);
         snapshot
+    }
+}
+
+impl Default for AmdDrmGpuCollector {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -271,6 +286,77 @@ fn max_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
+fn has_amdgpu_driver(sys_root: &Path) -> bool {
+    card_devices(sys_root).into_iter().any(|card| {
+        let driver = card.join("device").join("driver");
+        match fs::read_link(&driver) {
+            Ok(target) => {
+                let name_matches = target
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name == "amdgpu");
+                name_matches || target.to_string_lossy().contains("amdgpu")
+            }
+            Err(_) => false,
+        }
+    })
+}
+
+fn card_devices(sys_root: &Path) -> Vec<PathBuf> {
+    let drm_dir = sys_root.join("class").join("drm");
+    let Ok(entries) = fs::read_dir(drm_dir) else {
+        return Vec::new();
+    };
+    let mut cards: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_card_name)
+        })
+        .collect();
+    cards.sort();
+    cards
+}
+
+fn is_card_name(name: &str) -> bool {
+    name.strip_prefix("card")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn read_sysfs_device_metrics(sys_root: &Path) -> (Option<f64>, Option<u64>) {
+    let mut gpu_sum = 0.0_f64;
+    let mut gpu_count = 0usize;
+    let mut vram_bytes: Option<u64> = None;
+
+    for card in card_devices(sys_root) {
+        let device = card.join("device");
+
+        if let Some(pct) = fs::read_to_string(device.join("gpu_busy_percent"))
+            .ok()
+            .and_then(|text| text.trim().parse::<f64>().ok())
+            .filter(|pct| pct.is_finite())
+        {
+            gpu_sum += pct;
+            gpu_count += 1;
+        }
+
+        if let Some(bytes) = fs::read_to_string(device.join("mem_info_vram_used"))
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+        {
+            vram_bytes = sum_opt_u64(vram_bytes, Some(bytes));
+        }
+    }
+
+    let gpu_pct = if gpu_count > 0 {
+        Some(gpu_sum / gpu_count as f64)
+    } else {
+        None
+    };
+    (gpu_pct, vram_bytes)
+}
 
 #[cfg(test)]
 mod tests {
@@ -395,4 +481,58 @@ mod tests {
         assert!(!second.processes.contains_key(&101));
     }
 
+    #[test]
+    fn sysfs_device_values_are_read_and_missing_files_are_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys_root = dir.path().join("sys");
+        let device = sys_root.join("class/drm/card0/device");
+        fs::create_dir_all(&device).unwrap();
+        fs::write(device.join("gpu_busy_percent"), "37\n").unwrap();
+        fs::write(device.join("mem_info_vram_used"), "123456789\n").unwrap();
+        // Connector directories must not be treated as cards.
+        let connector = sys_root.join("class/drm/card0-DP-1/device");
+        fs::create_dir_all(&connector).unwrap();
+        fs::write(connector.join("gpu_busy_percent"), "99\n").unwrap();
+        fs::write(connector.join("mem_info_vram_used"), "999\n").unwrap();
+
+        let mut collector = AmdDrmGpuCollector::with_roots(dir.path().join("proc"), &sys_root);
+        let snapshot = collector.sample(&[1, 2, 3]);
+        assert_eq!(snapshot.device_gpu_pct, Some(37.0));
+        assert_eq!(snapshot.device_vram_bytes, Some(123456789));
+        assert!(snapshot.processes.is_empty());
+
+        let missing_dir = tempfile::tempdir().unwrap();
+        let missing_sys = missing_dir.path().join("sys");
+        let empty_card = missing_sys.join("class/drm/card0/device");
+        fs::create_dir_all(&empty_card).unwrap();
+        let mut collector =
+            AmdDrmGpuCollector::with_roots(missing_dir.path().join("proc"), &missing_sys);
+        let snapshot = collector.sample(&[]);
+        assert_eq!(snapshot.device_gpu_pct, None);
+        assert_eq!(snapshot.device_vram_bytes, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn driver_detection_follows_amdgpu_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sys_root = dir.path().join("sys");
+        let device = sys_root.join("class/drm/card0/device");
+        fs::create_dir_all(&device).unwrap();
+        let amd_driver = dir.path().join("drivers/amdgpu");
+        fs::create_dir_all(&amd_driver).unwrap();
+        symlink(&amd_driver, device.join("driver")).unwrap();
+        assert!(AmdDrmGpuCollector::is_available(&sys_root));
+
+        let intel_driver = dir.path().join("drivers/i915");
+        fs::create_dir_all(&intel_driver).unwrap();
+        fs::remove_file(device.join("driver")).unwrap();
+        symlink(&intel_driver, device.join("driver")).unwrap();
+        assert!(!AmdDrmGpuCollector::is_available(&sys_root));
+        assert!(!AmdDrmGpuCollector::is_available(
+            dir.path().join("missing-sys")
+        ));
+    }
 }
