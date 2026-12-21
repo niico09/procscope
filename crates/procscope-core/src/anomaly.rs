@@ -330,6 +330,102 @@ impl AnomalyConfig {
     }
 }
 
+/// Analyzes `input` with the default [`AnomalyConfig`].
+pub fn analyze_with_defaults(input: &AnalysisInput) -> Vec<DetectedEvent> {
+    analyze(input, &AnomalyConfig::default())
+}
+
+/// Runs spike, memory leak and FD/thread leak detection over `input`.
+///
+/// The function is pure and deterministic. It sorts its own copies of the
+/// input series, so unsorted tree/process samples are normalized before
+/// analysis. Output events are sorted by `t_ms` with deterministic tie-breaks.
+pub fn analyze(input: &AnalysisInput, config: &AnomalyConfig) -> Vec<DetectedEvent> {
+    let mut tree = input.tree.clone();
+    tree.sort_by_key(|s| s.t_ms);
+
+    let mut processes = input.processes.clone();
+    processes.sort_by(|a, b| {
+        a.t_ms
+            .cmp(&b.t_ms)
+            .then_with(|| a.sample.pid.cmp(&b.sample.pid))
+    });
+    let process_index = ProcessIndex::new(processes);
+
+    let mut logs = input.logs.clone();
+    logs.sort_by_key(|l| l.t_ms);
+
+    let mut events = Vec::new();
+
+    let ram_series: Vec<(u64, f64)> = tree
+        .iter()
+        .map(|s| (s.t_ms, ram_bytes(s.pss_bytes, s.rss_bytes)))
+        .collect();
+    detect_spikes(
+        &ram_series,
+        SpikeMetric::Ram,
+        &process_index,
+        &logs,
+        config,
+        &mut events,
+    );
+
+    let cpu_series: Vec<(u64, f64)> = tree.iter().map(|s| (s.t_ms, s.cpu_pct)).collect();
+    detect_spikes(
+        &cpu_series,
+        SpikeMetric::Cpu,
+        &process_index,
+        &logs,
+        config,
+        &mut events,
+    );
+
+    let gpu_series: Vec<(u64, f64)> = tree
+        .iter()
+        .filter_map(|s| s.gpu_pct.map(|v| (s.t_ms, v)))
+        .collect();
+    detect_spikes(
+        &gpu_series,
+        SpikeMetric::Gpu,
+        &process_index,
+        &logs,
+        config,
+        &mut events,
+    );
+
+    let tree_ram: Vec<(u64, u64)> = tree
+        .iter()
+        .map(|s| (s.t_ms, ram_bytes_u64(s.pss_bytes, s.rss_bytes)))
+        .collect();
+    detect_memory_leak(&tree_ram, None, None, config, &mut events);
+
+    for (&pid, series) in &process_index.by_pid {
+        let process_ram: Vec<(u64, u64)> = series
+            .iter()
+            .map(|s| {
+                (
+                    s.t_ms,
+                    ram_bytes_u64(s.sample.pss_bytes, s.sample.rss_bytes),
+                )
+            })
+            .collect();
+        let process_name = series.last().map(|s| s.sample.name.clone());
+        detect_memory_leak(&process_ram, Some(pid), process_name, config, &mut events);
+        detect_count_leak(series, CountMetric::Fds, config, &mut events);
+        detect_count_leak(series, CountMetric::Threads, config, &mut events);
+    }
+
+    events.sort_by(|a, b| {
+        a.t_ms
+            .cmp(&b.t_ms)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.pid.cmp(&b.pid))
+            .then_with(|| a.process_name.cmp(&b.process_name))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+    events
+}
+
 /// Returns the preferred RAM metric for a sample: PSS when available
 /// (non-zero), otherwise RSS.
 fn ram_bytes_u64(pss_bytes: u64, rss_bytes: u64) -> u64 {
@@ -609,4 +705,221 @@ fn logs_in_window(
     // `logs` is already sorted chronologically, so truncation is deterministic.
     matched.truncate(max_lines);
     matched
+}
+
+fn detect_memory_leak(
+    series: &[(u64, u64)],
+    pid: Option<i32>,
+    process_name: Option<String>,
+    config: &AnomalyConfig,
+    events: &mut Vec<DetectedEvent>,
+) {
+    let warmup_ms = config.effective_memory_leak_warmup_ms();
+    let post_warmup: Vec<(u64, u64)> = series
+        .iter()
+        .copied()
+        .filter(|(t_ms, _)| *t_ms >= warmup_ms)
+        .collect();
+    if post_warmup.len() < 2 {
+        return;
+    }
+
+    let first_t_ms = post_warmup[0].0;
+    let last_t_ms = post_warmup[post_warmup.len() - 1].0;
+    let duration_ms = last_t_ms.saturating_sub(first_t_ms);
+    if duration_ms < config.memory_leak_min_duration_ms {
+        return;
+    }
+
+    let initial_bytes = post_warmup[0].1;
+    let final_bytes = post_warmup[post_warmup.len() - 1].1;
+    if final_bytes as f64 <= initial_bytes as f64 + config.memory_leak_baseline_margin_bytes as f64
+    {
+        return;
+    }
+
+    let xs: Vec<f64> = post_warmup
+        .iter()
+        .map(|(t_ms, _)| (*t_ms - first_t_ms) as f64 / MS_PER_MINUTE)
+        .collect();
+    let ys: Vec<f64> = post_warmup
+        .iter()
+        .map(|(_, bytes)| *bytes as f64 / BYTES_PER_MB)
+        .collect();
+    let (slope, r2) = linear_regression_fit(&xs, &ys);
+    if slope < config.memory_leak_min_slope_mb_per_min || r2 < config.memory_leak_min_r2 {
+        return;
+    }
+
+    let details = json!({
+        "scope": if pid.is_some() { "process" } else { "tree" },
+        "pid": pid,
+        "process_name": &process_name,
+        "metric": "pss_or_rss",
+        "slope_mb_per_min": slope,
+        "r2": r2,
+        "duration_ms": duration_ms,
+        "warmup_ms": warmup_ms,
+        "sample_count": post_warmup.len(),
+        "start_ms": first_t_ms,
+        "end_ms": last_t_ms,
+        "start_bytes": initial_bytes,
+        "end_bytes": final_bytes,
+        "baseline_margin_bytes": config.memory_leak_baseline_margin_bytes,
+    });
+
+    events.push(DetectedEvent {
+        kind: EventKind::MemoryLeak,
+        t_ms: last_t_ms,
+        pid,
+        process_name,
+        message: format!(
+            "Suspected memory leak: {:.2} MB/min (R² {:.2}, {:.1} s)",
+            slope,
+            r2,
+            duration_ms as f64 / 1000.0
+        ),
+        value: Some(slope),
+        details,
+    });
+}
+
+/// Returns the least-squares `(slope, r2)` for `ys` against `xs`.
+fn linear_regression_fit(xs: &[f64], ys: &[f64]) -> (f64, f64) {
+    let count = xs.len() as f64;
+    if count < 2.0 {
+        return (0.0, 0.0);
+    }
+    let mean_x = xs.iter().sum::<f64>() / count;
+    let mean_y = ys.iter().sum::<f64>() / count;
+    let sxx: f64 = xs.iter().map(|x| (x - mean_x).powi(2)).sum();
+    if sxx <= f64::EPSILON {
+        return (0.0, 0.0);
+    }
+    let sxy: f64 = xs
+        .iter()
+        .zip(ys)
+        .map(|(x, y)| (x - mean_x) * (y - mean_y))
+        .sum();
+    let slope = sxy / sxx;
+    let intercept = mean_y - slope * mean_x;
+    let mut ss_res = 0.0;
+    let mut ss_tot = 0.0;
+    for (x, y) in xs.iter().zip(ys) {
+        let predicted = intercept + slope * x;
+        ss_res += (y - predicted).powi(2);
+        ss_tot += (y - mean_y).powi(2);
+    }
+    let r2 = if ss_tot > f64::EPSILON {
+        1.0 - ss_res / ss_tot
+    } else {
+        0.0
+    };
+    (slope, r2)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CountMetric {
+    Fds,
+    Threads,
+}
+
+impl CountMetric {
+    fn event_kind(self) -> EventKind {
+        match self {
+            Self::Fds => EventKind::FdLeak,
+            Self::Threads => EventKind::ThreadLeak,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Fds => "fds",
+            Self::Threads => "threads",
+        }
+    }
+
+    fn value(self, sample: &TimedProcessSample) -> u32 {
+        match self {
+            Self::Fds => sample.sample.fds,
+            Self::Threads => sample.sample.threads,
+        }
+    }
+
+    fn limits(self, config: &AnomalyConfig) -> (u64, u32, u32) {
+        match self {
+            Self::Fds => (
+                config.fd_leak_min_duration_ms,
+                config.fd_leak_min_increase,
+                config.fd_leak_max_drop,
+            ),
+            Self::Threads => (
+                config.thread_leak_min_duration_ms,
+                config.thread_leak_min_increase,
+                config.thread_leak_max_drop,
+            ),
+        }
+    }
+}
+
+fn detect_count_leak(
+    series: &[TimedProcessSample],
+    metric: CountMetric,
+    config: &AnomalyConfig,
+    events: &mut Vec<DetectedEvent>,
+) {
+    if series.len() < 2 {
+        return;
+    }
+    let (min_duration_ms, min_increase, max_drop) = metric.limits(config);
+
+    for window in series.windows(2) {
+        let previous = metric.value(&window[0]);
+        let current = metric.value(&window[1]);
+        if current < previous && previous - current > max_drop {
+            return;
+        }
+    }
+
+    let first = &series[0];
+    let last = &series[series.len() - 1];
+    let start = metric.value(first);
+    let end = metric.value(last);
+    let increase = end.saturating_sub(start);
+    let duration_ms = last.t_ms.saturating_sub(first.t_ms);
+    if duration_ms < min_duration_ms || increase < min_increase {
+        return;
+    }
+
+    let pid = last.sample.pid;
+    let process_name = Some(last.sample.name.clone());
+    let details = json!({
+        "metric": metric.name(),
+        "start": start,
+        "end": end,
+        "increase": increase,
+        "duration_ms": duration_ms,
+        "sample_count": series.len(),
+        "max_drop": max_drop,
+    });
+    let label = match metric {
+        CountMetric::Fds => "FD",
+        CountMetric::Threads => "thread",
+    };
+    events.push(DetectedEvent {
+        kind: metric.event_kind(),
+        t_ms: last.t_ms,
+        pid: Some(pid),
+        process_name,
+        message: format!(
+            "Suspected {} leak: {} -> {} (+{}) over {:.1} s",
+            label,
+            start,
+            end,
+            increase,
+            duration_ms as f64 / 1000.0
+        ),
+        value: Some(f64::from(end)),
+        details,
+    });
 }
