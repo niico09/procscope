@@ -1,0 +1,42 @@
+/// `procscope export`: writes a recorded run as JSON.
+namespace procscope.cli
+
+/// Permissions of a new export before the process's umask applies.
+priv const EXPORT_FILE_MODE: u32 = 0o666
+
+/// Writes run `run_id` as indented JSON to the file `out`, or to standard output.
+priv fn export_run(db: Option<str>, run_id: i64, out: Option<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failure }
+{
+    let document = read_export(resolve_database(db)?, run_id)?
+    match out {
+        .Some(path) => {
+            try { write_in_place(path, document)? } catch { error => fail io_failure(error) }
+        }
+        .None => print(document)?,
+    }
+}
+
+priv fn read_export(path: str, run_id: i64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let store = open_database(path)?
+    defer procscope.store.Store.close(move store)
+    let compact = store.export_run_json(run_id) catch { error => fail store_failure(error) }
+    let pretty = std.json.format_pretty(compact) catch { error => fail Failure.new("$error") }
+    "$pretty\n"
+}
+
+/// Replaces the contents of `path`, creating its parent directories. `Fs.write` would rename a
+/// temporary file over `path`, which breaks targets such as symbolic links and `/dev/stdout`.
+priv fn write_in_place(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, EXPORT_FILE_MODE)?
+    let written = try std.sys.Fs.write_all(file, text)
+    std.sys.Fs.close(move file)?
+    if written is .Err(error) { fail error }
+}
+
+/// Writes `text` to standard output.
+priv fn print(text: str) needs { std.sys.Stdio } fails { Failure } {
+    std.sys.Stdio.write_out(text) catch { error => fail io_context(error, "failed printing to stdout") }
+}

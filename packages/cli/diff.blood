@@ -1,0 +1,126 @@
+/// `procscope diff`: terminal comparison of two recorded runs.
+namespace procscope.cli
+
+priv const TABLE_HEADERS: [str; 10] = [
+    "Metric", "A p50", "A p95", "A max", "B p50", "B p95", "B max", "delta% p50", "delta% p95", "delta% max",
+]
+
+/// What `diff` needs from one run.
+priv struct ComparedRun {
+    id: i64,
+    app: str,
+    series: procscope.core.model.Series,
+    /// Detected peaks for each alert kind, in the order of `alert_kinds`.
+    peaks: Vec<u64>,
+}
+
+/// Prints the comparison of run `run_a` (the baseline) with run `run_b`.
+priv fn diff_runs(db: Option<str>, run_a: i64, run_b: i64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failure }
+{
+    let store = open_database(resolve_database(db)?)?
+    let loaded = try load_compared(mut store, run_a, run_b)
+    procscope.store.Store.close(move store)
+    match loaded {
+        .Ok((a, b)) => print(render_diff(a, b))?,
+        .Err(error) => fail store_failure(error),
+    }
+}
+
+priv fn load_compared(mut store: procscope.store.Store, run_a: i64, run_b: i64) -> (ComparedRun, ComparedRun)
+    needs { std.sys.Fs, std.sys.Clock } fails { procscope.store.StoreError }
+{
+    // Both runs are looked up first, so a missing one is reported before any series is read.
+    let a = store.get_run(run_a)?
+    let b = store.get_run(run_b)?
+    (compared_run(mut store, a)?, compared_run(mut store, b)?)
+}
+
+priv fn compared_run(mut store: procscope.store.Store, run: procscope.core.model.RunSummary) -> ComparedRun
+    needs { std.sys.Fs, std.sys.Clock } fails { procscope.store.StoreError }
+{
+    let series = store.tree_series(run.id)?
+    let peaks = peaks_by_kind(store.events(run.id, [])?)
+    ComparedRun { id: run.id, app: run.app.clone(), series, peaks }
+}
+
+priv fn alert_kinds() -> Vec<procscope.core.model.EventKind> {
+    [kind for kind in procscope.core.model.EVENT_KINDS if kind.is_alert()]
+}
+
+priv fn peaks_by_kind(events: Vec<procscope.core.model.Event>) -> Vec<u64> {
+    [[event.id for event in events if event.kind == kind].len() for kind in alert_kinds()]
+}
+
+priv fn render_diff(a: ComparedRun, b: ComparedRun) -> str {
+    let table = render_table(procscope.core.stats.compare_runs(a.series, b.series, a.peaks, b.peaks))
+    let text: str = "Diff run #${a.id} (${a.app}) vs run #${b.id} (${b.app})\n\n$table\n\nDetected peaks by kind (A / B):\n"
+    let kinds = alert_kinds()
+    for index in 0..kinds.len() {
+        text.push("  ${pad_end(kinds[index].as_str(), 12)} ${a.peaks[index]} / ${b.peaks[index]}\n")
+    }
+    text
+}
+
+priv fn metric_label(metric: procscope.core.model.StatMetric) -> str {
+    match metric {
+        .RssBytes => "RAM RSS",
+        .PssBytes => "RAM PSS",
+        .CpuPct => "CPU %",
+        .GpuPct => "GPU %",
+        .VramBytes => "VRAM",
+        .PeakCount => "Peaks",
+    }
+}
+
+priv fn format_stat(metric: procscope.core.model.StatMetric, value: Option<f64>) -> str {
+    let number = value ?? std.f64.NAN
+    if !number.is_finite() { return "n/a" }
+    match metric {
+        .RssBytes | .PssBytes | .VramBytes => "${std.text.fmt_f64_fixed_ties_even(number / 1_048_576.0, 1)} MB",
+        .CpuPct | .GpuPct => "${std.text.fmt_f64_fixed_ties_even(number, 1)}%",
+        .PeakCount => std.text.fmt_f64_fixed_ties_even(number.round(), 0),
+    }
+}
+
+priv fn format_delta(value: Option<f64>) -> str {
+    let number = value ?? std.f64.NAN
+    if !number.is_finite() { return "n/a" }
+    let rounded = (number * 10.0).round() / 10.0
+    if rounded == 0.0 { return "0.0%" }
+    let sign = if rounded > 0.0 { "+" } else { "" }
+    "$sign${std.text.fmt_f64_fixed_ties_even(rounded, 1)}%"
+}
+
+priv fn row_cells(row: procscope.core.model.StatRow) -> Vec<str> {
+    [
+        metric_label(row.metric),
+        format_stat(row.metric, row.a.p50), format_stat(row.metric, row.a.p95), format_stat(row.metric, row.a.max),
+        format_stat(row.metric, row.b.p50), format_stat(row.metric, row.b.p95), format_stat(row.metric, row.b.max),
+        format_delta(row.delta_pct.p50), format_delta(row.delta_pct.p95), format_delta(row.delta_pct.max),
+    ]
+}
+
+/// The rows in metric order, whatever order they come in, as aligned columns.
+priv fn render_table(rows: Vec<procscope.core.model.StatRow>) -> str {
+    let table: Vec<Vec<str>> = [[header.clone() for header in TABLE_HEADERS]]
+    for metric in procscope.core.model.STAT_METRICS {
+        for row in rows { if row.metric == metric { table.push(row_cells(row)) } }
+    }
+    let widths: Vec<u64> = [0 for _ in TABLE_HEADERS]
+    for cells in table {
+        for index in 0..cells.len() { widths[index] = std.num.max(widths[index], cells[index].len) }
+    }
+    let rule = std.text.join([std.text.repeat("-", width) for width in widths], "-+-")
+    // The header is aligned to the left; in the body only the metric name is.
+    let header = std.text.join([pad_end(table[0][index], widths[index]) for index in 0..widths.len()], " | ")
+    let lines: Vec<str> = [header, rule]
+    for at in 1..table.len() {
+        let cells = [
+            if index == 0 { pad_end(table[at][index], widths[index]) } else { pad_start(table[at][index], widths[index]) }
+            for index in 0..widths.len()
+        ]
+        lines.push(std.text.join(cells, " | "))
+    }
+    std.text.join(lines, "\n")
+}

@@ -1,0 +1,58 @@
+/// Suggestions for mistyped options and commands.
+namespace procscope.cli
+
+/// Names scoring at or below this are not worth suggesting.
+priv const MIN_SIMILARITY: f64 = 0.7
+
+/// The `candidates` that resemble `typed`, the most similar last.
+priv fn similar_names(typed: str, candidates: Vec<str>) -> Vec<str> {
+    let ranked: Vec<(f64, str)> = []
+    for candidate in candidates {
+        let score = jaro(typed, candidate)
+        if score > MIN_SIMILARITY {
+            ranked.push((score, candidate.clone()))
+        }
+    }
+    // Scores are finite and not negative, so their bits order like their values.
+    ranked.sort_by { a, b => a.0.to_bits().cmp(b.0.to_bits()) }
+    let names: Vec<str> = []
+    for (_, name) in ranked { names.push(name.clone()) }
+    names
+}
+
+/// The most similar candidate, if any resembles `typed`.
+priv fn most_similar(typed: str, candidates: Vec<str>) -> Option<str> {
+    let names = similar_names(typed, candidates)
+    if names.is_empty() { .None } else { .Some(names[names.len() - 1].clone()) }
+}
+
+/// Jaro similarity between 0 (nothing in common) and 1 (equal).
+priv fn jaro(left: str, right: str) -> f64 {
+    let a = [c for c in left.chars()]
+    let b = [c for c in right.chars()]
+    if a.is_empty() && b.is_empty() { return 1.0 }
+    if a.is_empty() || b.is_empty() { return 0.0 }
+    let reach = (std.num.max(a.len(), b.len()) / 2).saturating_sub(1)
+    let matched: Vec<std.text.Char> = []
+    let taken: Vec<bool> = [false for _ in 0..b.len()]
+    for i in 0..a.len() {
+        for j in i.saturating_sub(reach)..std.num.min(b.len(), i + reach + 1) {
+            if !taken[j] && a[i] == b[j] {
+                taken[j] = true
+                matched.push(a[i])
+                break
+            }
+        }
+    }
+    if matched.is_empty() { return 0.0 }
+    let crossed: u64 = 0
+    let order: u64 = 0
+    for j in 0..b.len() {
+        if !taken[j] { continue }
+        if matched[order] != b[j] { crossed += 1 }
+        order += 1
+    }
+    let matches = matched.len().to_f64()
+    let ordered = (matched.len() - crossed / 2).to_f64()
+    (matches / a.len().to_f64() + matches / b.len().to_f64() + ordered / matches) / 3.0
+}

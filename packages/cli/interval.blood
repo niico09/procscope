@@ -1,0 +1,260 @@
+/// Sampling intervals: human-readable durations such as `250ms` or `0.3 sec`.
+///
+/// The grammar and the messages are those of the Rust `humantime` crate, so every spelling the
+/// recorded scripts use keeps working: one or more `number unit` pairs, whitespace anywhere between
+/// them, and a decimal fraction that must be exact in nanoseconds.
+namespace procscope.cli
+
+priv const MIN_INTERVAL_NS: u64 = 200_000_000
+priv const MAX_INTERVAL_NS: u64 = 500_000_000
+priv const NS_PER_SECOND: u64 = 1_000_000_000
+
+/// Default sampling interval, in nanoseconds.
+priv const DEFAULT_INTERVAL_NS: u64 = 250_000_000
+
+/// Why a duration was refused.
+priv struct BadDuration {
+    message: str,
+}
+
+/// Parses `value` and refuses anything outside 200ms-500ms.
+priv fn parse_interval(value: str) -> u64 fails { BadDuration } {
+    let duration = try { parse_duration(value)? } catch {
+        error => fail BadDuration {
+            message: "invalid interval ${rust_debug(value)}: ${error.message}; expected a duration between 200ms and 500ms",
+        }
+    }
+    if !(duration is .Some(ns) && ns >= MIN_INTERVAL_NS && ns <= MAX_INTERVAL_NS) {
+        fail BadDuration { message: "interval must be between 200ms and 500ms, got $value" }
+    }
+    duration ?? DEFAULT_INTERVAL_NS
+}
+
+/// One character of the input: its scalar and the byte offsets around it.
+@derive(Copy)
+priv struct Glyph {
+    scalar: u32,
+    start: u64,
+    end: u64,
+}
+
+/// `value`'s characters, read one at a time like an iterator.
+pub struct DurationReader {
+    source: str,
+    glyphs: Vec<Glyph>,
+    next: u64 = 0,
+}
+
+@derive(Copy)
+priv struct Fraction {
+    numerator: u64,
+    denominator: u64,
+}
+
+pub fn DurationReader.new(move source: str) -> DurationReader {
+    let glyphs: Vec<Glyph> = []
+    let offset: u64 = 0
+    for scalar in source.chars() {
+        let width = utf8_width(scalar)
+        glyphs.push(Glyph { scalar, start: offset, end: offset + width })
+        offset += width
+    }
+    DurationReader { source, glyphs }
+}
+
+pub fn DurationReader.take(mut reader: DurationReader) -> Option<Glyph> {
+    if reader.next >= reader.glyphs.len() { return .None }
+    reader.next += 1
+    .Some(reader.glyphs[reader.next - 1])
+}
+
+/// Byte offset of the next unread character.
+pub fn DurationReader.offset(reader: DurationReader) -> u64 {
+    if reader.next < reader.glyphs.len() { reader.glyphs[reader.next].start } else { reader.source.len }
+}
+
+priv fn utf8_width(scalar: u32) -> u64 {
+    if scalar < 0x80 { 1 } else if scalar < 0x800 { 2 } else if scalar < 0x10000 { 3 } else { 4 }
+}
+
+priv fn digit_of(glyph: Glyph) -> Option<u64> {
+    if glyph.scalar >= 0x30 && glyph.scalar <= 0x39 { .Some((glyph.scalar - 0x30).to_u64()) } else { .None }
+}
+
+priv fn is_unit_letter(glyph: Glyph) -> bool {
+    let c = glyph.scalar
+    (c >= 0x61 && c <= 0x7a) || (c >= 0x41 && c <= 0x5a) || c == 0xb5
+}
+
+/// Unicode `White_Space`.
+priv fn is_space(scalar: u32) -> bool {
+    (scalar >= 0x09 && scalar <= 0x0d) || scalar == 0x20 || scalar == 0x85 || scalar == 0xa0 || scalar == 0x1680
+        || (scalar >= 0x2000 && scalar <= 0x200a) || scalar == 0x2028 || scalar == 0x2029 || scalar == 0x202f
+        || scalar == 0x205f || scalar == 0x3000
+}
+
+priv fn too_large() -> BadDuration {
+    BadDuration { message: "number is too large or cannot be represented without a lack of precision (values below 1ns are not supported)" }
+}
+
+priv fn invalid_character(offset: u64) -> BadDuration { BadDuration { message: "invalid character at $offset" } }
+
+priv fn multiply(a: u64, b: u64) -> u64 fails { BadDuration } {
+    a.checked_mul(b) catch { _ => fail too_large() }
+}
+
+priv fn append_digit(number: u64, digit: u64) -> u64 fails { BadDuration } {
+    let shifted = multiply(number, 10)?
+    shifted.checked_add(digit) catch { _ => fail too_large() }
+}
+
+/// `value` in nanoseconds, or `.None` when it is a valid duration that no `u64` can hold, which is
+/// far above every accepted interval.
+priv fn parse_duration(value: str) -> Option<u64> fails { BadDuration } {
+    let reader = DurationReader.new(value.clone())
+    let total: Option<u64> = .Some(0)
+    let first = next_number(mut reader)?
+    let .Some(start_digit) = first else { fail BadDuration { message: "value was empty" } }
+    loop (number: u64 = start_digit) {
+        let (whole, fraction, unit_start) = read_number(mut reader, number)?
+        let (unit_end, following) = read_unit(mut reader)?
+        let unit = value[unit_start..unit_end]
+        let part = duration_part(whole, fraction, unit)?
+        total = match (total, part) {
+            (.Some(sum), .Some(ns)) => (try sum.checked_add(ns)).ok(),
+            _ => .None,
+        }
+        if following is .Some(digit) { continue(digit) }
+        match next_number(mut reader)? {
+            .Some(digit) => continue(digit),
+            .None => break total,
+        }
+    }
+}
+
+/// The first digit of the next number, or `.None` at the end of the text.
+priv fn next_number(mut reader: DurationReader) -> Option<u64> fails { BadDuration } {
+    loop {
+        let offset = reader.offset()
+        let .Some(glyph) = reader.take() else { break .None }
+        if digit_of(glyph) is .Some(digit) { break .Some(digit) }
+        if !is_space(glyph.scalar) { fail BadDuration { message: "expected number at $offset" } }
+    }
+}
+
+/// The rest of a number, its fraction, and where its unit starts. The unit's first letter is read.
+priv fn read_number(mut reader: DurationReader, first: u64) -> (u64, Option<Fraction>, u64) fails { BadDuration } {
+    let number = first
+    let offset = reader.offset()
+    loop {
+        let .Some(glyph) = reader.take() else { break (number, .None, offset) }
+        if digit_of(glyph) is .Some(digit) {
+            number = append_digit(number, digit)?
+        } else if is_unit_letter(glyph) {
+            break (number, .None, offset)
+        } else if glyph.scalar == 0x2e {
+            let fraction = read_fraction(mut reader, mut offset)?
+            break (number, .Some(fraction), offset)
+        } else if !is_space(glyph.scalar) {
+            fail invalid_character(offset)
+        }
+        offset = reader.offset()
+    }
+}
+
+priv fn read_fraction(mut reader: DurationReader, mut offset: u64) -> Fraction fails { BadDuration } {
+    let numerator: u64 = 0
+    let denominator: u64 = 1
+    loop {
+        let .Some(glyph) = reader.take() else { break }
+        if digit_of(glyph) is .Some(digit) {
+            denominator = multiply(denominator, 10)?
+            numerator = append_digit(numerator, digit)?
+        } else if is_unit_letter(glyph) {
+            break
+        } else if !is_space(glyph.scalar) {
+            fail invalid_character(offset)
+        }
+        offset = reader.offset()
+    }
+    // No digits followed the separator, for example `1.`.
+    if denominator == 1 { fail invalid_character(offset) }
+    Fraction { numerator, denominator }
+}
+
+/// Where the unit ends, and the digit that ended it when the next number follows at once.
+priv fn read_unit(mut reader: DurationReader) -> (u64, Option<u64>) fails { BadDuration } {
+    let offset = reader.offset()
+    loop {
+        let .Some(glyph) = reader.take() else { break (offset, .None) }
+        if digit_of(glyph) is .Some(digit) { break (offset, .Some(digit)) }
+        if is_space(glyph.scalar) { break (offset, .None) }
+        if !is_unit_letter(glyph) { fail invalid_character(offset) }
+        offset = reader.offset()
+    }
+}
+
+/// A unit's length: below one second in nanoseconds, otherwise in seconds.
+@derive(Copy)
+priv enum UnitLength { Nanos { count: u64 }, Seconds { count: u64 } }
+
+priv fn unit_length(unit: str) -> Option<UnitLength> {
+    match unit {
+        "nanos" | "nsec" | "ns" => .Some(.Nanos(1)),
+        "usec" | "us" | "µs" => .Some(.Nanos(1_000)),
+        "millis" | "msec" | "ms" => .Some(.Nanos(1_000_000)),
+        "seconds" | "second" | "secs" | "sec" | "s" => .Some(.Seconds(1)),
+        "minutes" | "minute" | "min" | "mins" | "m" => .Some(.Seconds(60)),
+        "hours" | "hour" | "hr" | "hrs" | "h" => .Some(.Seconds(3_600)),
+        "days" | "day" | "d" => .Some(.Seconds(86_400)),
+        "weeks" | "week" | "wk" | "wks" | "w" => .Some(.Seconds(604_800)),
+        "months" | "month" | "M" => .Some(.Seconds(2_630_016)),
+        "years" | "year" | "yr" | "yrs" | "y" => .Some(.Seconds(31_557_600)),
+        _ => .None,
+    }
+}
+
+/// `whole.fraction unit` in nanoseconds; `.None` when it is valid but overflows.
+priv fn duration_part(whole: u64, fraction: Option<Fraction>, unit: str) -> Option<u64> fails { BadDuration } {
+    let .Some(length) = unit_length(unit) else { fail unknown_unit(whole, unit) }
+    match length {
+        .Nanos(count) => {
+            let ns = multiply(whole, count)?
+            let .Some(part) = fraction else { return .Some(ns) }
+            if count == 1 { fail too_large() }
+            let extra = exact_part(part, count)?
+            (try ns.checked_add(extra)).ok()
+        }
+        .Seconds(count) => {
+            let seconds = multiply(whole, count)?
+            let ns = (try seconds.checked_mul(NS_PER_SECOND)).ok()
+            let .Some(part) = fraction else { return ns }
+            // Seconds and minutes keep a fraction in nanoseconds, longer units in whole seconds.
+            let extra: Option<u64> = if count <= 60 {
+                .Some(exact_part(part, count * NS_PER_SECOND)?)
+            } else {
+                let seconds_more = exact_part(part, count)?
+                (try seconds_more.checked_mul(NS_PER_SECOND)).ok()
+            }
+            match (ns, extra) {
+                (.Some(base), .Some(more)) => (try base.checked_add(more)).ok(),
+                _ => .None,
+            }
+        }
+    }
+}
+
+priv fn exact_part(part: Fraction, count: u64) -> u64 fails { BadDuration } {
+    let scaled = multiply(part.numerator, count)?
+    if scaled % part.denominator != 0 { fail too_large() }
+    scaled / part.denominator
+}
+
+priv fn unknown_unit(number: u64, unit: str) -> BadDuration {
+    let message = if unit.is_empty() {
+        "time unit needed, for example ${number}sec or ${number}ms"
+    } else {
+        "unknown time unit ${rust_debug(unit)}, supported units: ns, us/µs, ms, sec, min, hours, days, weeks, months, years (and few variations)"
+    }
+    BadDuration { message }
+}

@@ -1,0 +1,30 @@
+/// Filtering and layout of diagnostics.
+namespace procscope.cli
+
+test "diagnostics reach standard error when the filter allows them" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        provide { StderrLog(LogFilter.parse("warn")) } {
+            log_warning("disk is slow", "timed out")
+            std.Log.log(.Info, LOG_TARGET, "not shown", [])
+        }
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert text.ends_with("Z  WARN procscope: disk is slow error=timed out\n")
+        assert !text.contains("not shown")
+    }
+}
+
+test "only errors are shown without RUST_LOG" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        let filter = LogFilter.from_env()
+        assert filter.allows(.Error, LOG_TARGET)
+        assert !filter.allows(.Warn, LOG_TARGET)
+    }
+}
+
+test "the most specific target decides" {
+    let filter = LogFilter.parse("warn, procscope.gpu=debug,noisy=off,=,x=loud")
+    assert filter.allows(.Warn, LOG_TARGET)
+    assert !filter.allows(.Info, LOG_TARGET)
+    assert filter.allows(.Debug, "procscope.gpu.amd")
+    assert !filter.allows(.Error, "noisy")
+}

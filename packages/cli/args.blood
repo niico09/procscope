@@ -1,0 +1,578 @@
+/// Command-line parsing.
+///
+/// `procscope run -- cmd args...` must pass every argument through untouched, options included, and
+/// existing scripts depend on the messages and exit codes that `clap` produced. No parser available
+/// to this package offers both, so this one reads the tables in `usage.blood` with clap's rules:
+/// values are checked when the next argument arrives, so the first problem on the line is the one
+/// reported.
+namespace procscope.cli
+
+priv const USAGE_EXIT_CODE: u8 = 2
+
+/// A parsed command line.
+priv enum Invocation {
+    /// Record a new run.
+    Record { options: SamplingOptions, target: RecordTarget },
+    /// Work with runs that exist already. `db` is the explicit database path.
+    Inspect { db: Option<str>, query: Query },
+}
+
+/// What `run` and `attach` have in common.
+priv struct SamplingOptions {
+    /// Explicit database path.
+    db: Option<str>,
+    /// Label stored with the run.
+    tag: Option<str>,
+    interval_ns: u64,
+}
+
+/// What a new run follows.
+priv enum RecordTarget {
+    /// A command to launch.
+    Launch { command: Vec<str> },
+    /// A running process, by id or by name.
+    Attach { pid: Option<i32>, name: Option<str> },
+}
+
+/// A command about existing runs.
+priv enum Query {
+    Mark { text: str, run: Option<i64> },
+    Diff { run_a: i64, run_b: i64 },
+    Export { run_id: i64, out: Option<str> },
+}
+
+/// Why no command runs: a page the user asked for (exit code 0) or a mistake in the arguments.
+priv struct Stop {
+    text: str,
+    code: u8,
+}
+
+/// One argument as the shell passed it.
+priv struct Word {
+    text: str,
+    /// Whether the argument was UTF-8; `text` shows replacement characters otherwise.
+    valid: bool,
+}
+
+/// Which argument of a command a value belongs to.
+@derive(std.Eq, Copy)
+priv enum Slot { Option { index: u64 }, Positional { index: u64 } }
+
+/// An argument whose value is still being read or has not been checked.
+priv struct Pending {
+    slot: Slot,
+    values: Vec<Word>,
+}
+
+/// A checked argument.
+priv struct Given {
+    slot: Slot,
+    value: Value,
+}
+
+/// A value converted to what its argument needs.
+priv enum Value { Texts { items: Vec<str> }, Number { number: i64 }, Nanoseconds { count: u64 } }
+
+/// The arguments of one command, in the order they were given.
+pub struct Arguments {
+    spec: CommandSpec,
+    given: Vec<Given>,
+    pending: Option<Pending>,
+}
+
+/// The process's arguments, keeping track of the ones that are not UTF-8.
+priv fn program_words() -> Vec<Word> needs { std.sys.Env } {
+    let words: Vec<Word> = []
+    for raw in std.os.args_bytes() {
+        let valid = (try std.bytes.to_str(raw.view_of())) is .Ok(_)
+        words.push(Word { text: std.text.from_utf8_lossy(raw.view_of()), valid })
+    }
+    words
+}
+
+/// Reads the command line, or explains why no command runs.
+priv fn parse_arguments(words: Vec<Word>) -> Invocation fails { Stop } {
+    let root = Arguments.new(root_spec())
+    let next: u64 = 0
+    let literal = false
+    let chosen: Option<(str, Arguments)> = .None
+    while next < words.len() {
+        let word = words[next]
+        next += 1
+        if literal { fail unknown_command(word.text, true) }
+        if !root.awaits_value() && command_names().contains(word.text) {
+            if word.text == "help" { fail help_for(words, next) }
+            let arguments = Arguments.new(spec_named(word.text))
+            read_command(mut arguments, words, next)?
+            chosen = .Some((word.text.clone(), move arguments))
+            break
+        }
+        match read_flag(mut root, word, words, next)? {
+            .Taken => {}
+            .Literal => literal = true,
+            .Plain => if !root.take_value(word) { fail unknown_command(word.text, false) },
+        }
+    }
+    root.settle()?
+    let .Some((name, arguments)) = move chosen else {
+        if root.given.is_empty() { fail Stop { text: help_text(root.spec), code: USAGE_EXIT_CODE } }
+        fail missing_command(root.spec)
+    }
+    let own_db = arguments.text("db")
+    invocation_from(name, if own_db.is_some() { own_db } else { root.text("db") }, arguments)
+}
+
+/// Reads everything after the command's name and checks that nothing is missing or in conflict.
+priv fn read_command(mut arguments: Arguments, words: Vec<Word>, from: u64) fails { Stop } {
+    let literal = false
+    for index in from..words.len() {
+        let word = words[index]
+        if !literal && !arguments.in_trailing() {
+            match read_flag(mut arguments, word, words, index + 1)? {
+                .Taken => continue,
+                .Literal => { literal = true; continue }
+                .Plain => if arguments.take_value(word) { continue },
+            }
+        }
+        arguments.take_positional(word, literal)?
+    }
+    arguments.settle()?
+    arguments.check_conflict()?
+    arguments.check_required()?
+}
+
+/// What a word turned out to be.
+@derive(std.Eq, Copy)
+priv enum WordKind {
+    /// An option, already recorded.
+    Taken,
+    /// `--`: everything after it is a value.
+    Literal,
+    /// A value.
+    Plain,
+}
+
+/// Interprets `word` as an option when it looks like one. `next` is the word after it.
+priv fn read_flag(mut arguments: Arguments, word: Word, words: Vec<Word>, next: u64) -> WordKind fails { Stop } {
+    if word.text == "--" { return .Literal }
+    if word.text.starts_with("--") { return read_long(mut arguments, word, words, next)? }
+    if word.text.starts_with("-") && word.text.len > 1 { return read_short(mut arguments, word)? }
+    .Plain
+}
+
+priv fn read_long(mut arguments: Arguments, word: Word, words: Vec<Word>, next: u64) -> WordKind fails { Stop } {
+    let body = word.text[2..word.text.len]
+    let (long, attached): (str, Option<str>) = match (try body.find("=")).ok() {
+        .Some(at) => (body[0..at].clone(), .Some(body[at + 1..body.len].clone())),
+        .None => (body.clone(), .None),
+    }
+    if option_index(arguments.spec, long) is .Some(index) {
+        arguments.settle()?
+        match attached {
+            .Some(value) => {
+                arguments.pending = .Some(Pending { slot: .Option { index }, values: [Word { text: value, valid: word.valid }] })
+                arguments.settle()?
+            }
+            .None => arguments.pending = .Some(Pending { slot: .Option { index }, values: [] }),
+        }
+        return .Taken
+    }
+    if long == "help" || (long == "version" && is_root(arguments.spec)) {
+        if attached is .Some(value) { fail flag_with_value(arguments, long, value) }
+        arguments.settle()?
+        fail if long == "help" { help_page(arguments.spec) } else { version_page() }
+    }
+    if arguments.accepts_hyphens() { return .Plain }
+    fail unknown_long(mut arguments, long, words, next)
+}
+
+priv fn read_short(mut arguments: Arguments, word: Word) -> WordKind fails { Stop } {
+    let is_root = is_root(arguments.spec)
+    if arguments.accepts_hyphens() {
+        for c in word.text[1..word.text.len].chars() {
+            if !is_known_short(c, is_root) { return .Plain }
+        }
+    }
+    for c in word.text[1..word.text.len].chars() {
+        if is_known_short(c, is_root) {
+            arguments.settle()?
+            fail if c == 'h' { help_page(arguments.spec) } else { version_page() }
+        }
+        let flag: str = "-"
+        flag.push_char(c)
+        fail unexpected(flag, value_tip(arguments.spec, flag), usage(arguments.spec))
+    }
+    .Plain
+}
+
+priv fn is_known_short(c: std.text.Char, is_root: bool) -> bool { c == 'h' || (is_root && c == 'V') }
+
+pub fn Arguments.new(move spec: CommandSpec) -> Arguments { Arguments { spec, given: [], pending: .None } }
+
+/// Whether the last option still has no value.
+pub fn Arguments.awaits_value(arguments: Arguments) -> bool {
+    match arguments.pending {
+        .Some(Pending { slot: .Option { .. }, values }) => values.is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether the target command has begun, after which every word belongs to it.
+pub fn Arguments.in_trailing(arguments: Arguments) -> bool {
+    match arguments.pending {
+        .Some(Pending { slot: .Positional { index }, .. }) => arguments.spec.positionals[index].trailing,
+        _ => false,
+    }
+}
+
+/// Whether an unknown option can be the first word of the target command.
+pub fn Arguments.accepts_hyphens(arguments: Arguments) -> bool {
+    !arguments.spec.positionals.is_empty() && arguments.spec.positionals[0].trailing
+}
+
+/// Gives `word` to the option waiting for a value, if there is one.
+pub fn Arguments.take_value(mut arguments: Arguments, word: Word) -> bool {
+    if !arguments.awaits_value() { return false }
+    if arguments.pending is .Some(Pending { slot, .. }) {
+        arguments.pending = .Some(Pending { slot, values: [word.clone()] })
+    }
+    true
+}
+
+pub fn Arguments.take_positional(mut arguments: Arguments, word: Word, literal: bool) fails { Stop } {
+    if arguments.in_trailing() {
+        if arguments.pending is .Some(Pending { slot, values }) {
+            let all = values.clone()
+            all.push(word.clone())
+            arguments.pending = .Some(Pending { slot, values: all })
+        }
+        return
+    }
+    let used: u64 = 0
+    for item in arguments.given { if item.slot is .Positional { .. } { used += 1 } }
+    if arguments.pending is .Some(Pending { slot: .Positional { .. }, .. }) { used += 1 }
+    if used >= arguments.spec.positionals.len() {
+        let _ = try arguments.settle()
+        let tip: Option<str> = if !literal && word.text.starts_with("-") && word.text.len > 1 {
+            value_tip(arguments.spec, word.text)
+        } else {
+            .None
+        }
+        fail unexpected(word.text, tip, usage(arguments.spec))
+    }
+    arguments.settle()?
+    arguments.pending = .Some(Pending { slot: .Positional { index: used }, values: [word.clone()] })
+}
+
+/// Checks and records the argument read last.
+pub fn Arguments.settle(mut arguments: Arguments) fails { Stop } {
+    let .Some(pending) = arguments.pending.clone() else { return }
+    arguments.pending = .None
+    let (shown, kind) = describe(arguments.spec, pending.slot)
+    if pending.values.is_empty() { fail missing_value(shown) }
+    if arguments.position_of(pending.slot).is_some() {
+        fail stop("the argument '$shown' cannot be used multiple times", .None, .Some(usage(arguments.spec)))
+    }
+    // An argument with a bad value still counts as given in the messages about later ones.
+    arguments.given.push(Given { slot: pending.slot, value: .Texts { items: [] } })
+    let value = checked_value(arguments.spec, shown, kind, pending.values)?
+    let last = arguments.given.len() - 1
+    arguments.given[last] = Given { slot: pending.slot, value }
+}
+
+pub fn Arguments.position_of(arguments: Arguments, slot: Slot) -> Option<u64> {
+    for index in 0..arguments.given.len() {
+        if arguments.given[index].slot == slot { return .Some(index) }
+    }
+    .None
+}
+
+/// The options given so far, in order.
+pub fn Arguments.given_longs(arguments: Arguments) -> Vec<str> {
+    let longs: Vec<str> = []
+    for item in arguments.given {
+        if item.slot is .Option { index } { longs.push(arguments.spec.options[index].long.clone()) }
+    }
+    longs
+}
+
+pub fn Arguments.check_conflict(arguments: Arguments) fails { Stop } {
+    let clashing: Vec<str> = []
+    let kept: Vec<str> = []
+    for long in arguments.given_longs() {
+        let exclusive = arguments.spec.one_of.contains(long)
+        if exclusive { clashing.push(argument_shown(arguments.spec, long)) }
+        if !exclusive || clashing.len() == 1 { kept.push(long.clone()) }
+    }
+    if clashing.len() < 2 { return }
+    fail stop(
+        "the argument '${clashing[0]}' cannot be used with '${clashing[1]}'", .None,
+        .Some(usage_with(arguments.spec, kept)),
+    )
+}
+
+pub fn Arguments.check_required(arguments: Arguments) fails { Stop } {
+    let missing: Vec<str> = []
+    let usage_longs = arguments.given_longs()
+    let satisfied = arguments.spec.one_of.is_empty()
+    for long in arguments.spec.one_of { if usage_longs.contains(long) { satisfied = true } }
+    if !satisfied {
+        for long in arguments.spec.one_of {
+            missing.push(argument_shown(arguments.spec, long))
+            usage_longs.push(long.clone())
+        }
+    }
+    for index in 0..arguments.spec.positionals.len() {
+        if arguments.position_of(.Positional { index }) is .None {
+            missing.push(positional_shown(arguments.spec.positionals[index]))
+        }
+    }
+    if missing.is_empty() { return }
+    let list = std.text.join(missing, "\n  ")
+    fail stop(
+        "the following required arguments were not provided:\n  $list", .None,
+        .Some(usage_with(arguments.spec, usage_longs)),
+    )
+}
+
+priv fn option_index(spec: CommandSpec, long: str) -> Option<u64> {
+    for index in 0..spec.options.len() {
+        if spec.options[index].long == long { return .Some(index) }
+    }
+    .None
+}
+
+priv fn describe(spec: CommandSpec, slot: Slot) -> (str, ValueKind) {
+    match slot {
+        .Option { index } => (option_shown(spec.options[index]), spec.options[index].kind),
+        .Positional { index } => (positional_shown(spec.positionals[index]), spec.positionals[index].kind),
+    }
+}
+
+priv fn spec_named(name: str) -> CommandSpec {
+    for spec in command_specs() {
+        if spec.name == name { return spec.clone() }
+    }
+    root_spec()
+}
+
+// Values
+
+priv fn checked_value(spec: CommandSpec, shown: str, kind: ValueKind, words: Vec<Word>) -> Value fails { Stop } {
+    for word in words {
+        if !word.valid { fail stop("invalid UTF-8 was detected in one or more arguments", .None, .Some(usage(spec))) }
+    }
+    let first = words[0].text
+    match kind {
+        .Text => .Texts { items: [word.text.clone() for word in words] },
+        .Path => {
+            if first.is_empty() { fail missing_value(shown) }
+            .Texts { items: [first.clone()] }
+        }
+        .Interval => .Nanoseconds {
+            count: try { parse_interval(first)? } catch { error => fail invalid_value(first, shown, error.message) },
+        },
+        .Int64 => .Number { number: checked_integer(first, shown)? },
+        .Int32 => {
+            let number = checked_integer(first, shown)?
+            if number < std.i32.MIN.to_i64() || number > std.i32.MAX.to_i64() {
+                fail invalid_value(first, shown, "$number is not in ${std.i32.MIN}..=${std.i32.MAX}")
+            }
+            .Number { number }
+        }
+    }
+}
+
+priv fn all_digits(text: str) -> bool {
+    let bytes: [u8] = text
+    for byte in bytes { if !std.text.is_ascii_digit(byte) { return false } }
+    true
+}
+
+/// `text` as an integer, with the messages of Rust's `i64` parser.
+priv fn checked_integer(text: str, shown: str) -> i64 fails { Stop } {
+    if text.is_empty() { fail invalid_value(text, shown, "cannot parse integer from empty string") }
+    let negative = text.starts_with("-")
+    let signed = negative || text.starts_with("+")
+    let digits = if signed { text[1..text.len].clone() } else { text.clone() }
+    let is_number = !digits.is_empty() && all_digits(digits)
+    if !is_number { fail invalid_value(text, shown, "invalid digit found in string") }
+    let total: Option<i64> = .Some(0)
+    let bytes: [u8] = digits
+    for digit in bytes {
+        let step = (digit - '0').to_i64()
+        let signed_step = if negative { 0 - step } else { step }
+        let shifted: Option<i64> = if total is .Some(sum) { (try sum.checked_mul(10)).ok() } else { .None }
+        total = if shifted is .Some(tens) { (try tens.checked_add(signed_step)).ok() } else { .None }
+    }
+    match total {
+        .Some(number) => number,
+        .None => fail invalid_value(text, shown, if negative {
+            "number too small to fit in target type"
+        } else {
+            "number too large to fit in target type"
+        }),
+    }
+}
+
+pub fn Arguments.value(arguments: Arguments, slot: Slot) -> Option<Value> {
+    match arguments.position_of(slot) {
+        .Some(index) => .Some(arguments.given[index].value.clone()),
+        .None => .None,
+    }
+}
+
+pub fn Arguments.option(arguments: Arguments, long: str) -> Option<Value> {
+    match option_index(arguments.spec, long) {
+        .Some(index) => arguments.value(.Option { index }),
+        .None => .None,
+    }
+}
+
+pub fn Arguments.text(arguments: Arguments, long: str) -> Option<str> {
+    if arguments.option(long) is .Some(.Texts { items }) { .Some(items[0].clone()) } else { .None }
+}
+
+pub fn Arguments.number(arguments: Arguments, long: str) -> Option<i64> {
+    if arguments.option(long) is .Some(.Number { number }) { .Some(number) } else { .None }
+}
+
+pub fn Arguments.interval(arguments: Arguments) -> u64 {
+    if arguments.option("interval") is .Some(.Nanoseconds { count }) { count } else { DEFAULT_INTERVAL_NS }
+}
+
+/// The words of a required text argument.
+pub fn Arguments.words(arguments: Arguments, index: u64) -> Vec<str> {
+    if arguments.value(.Positional { index }) is .Some(.Texts { items }) { items } else { [] }
+}
+
+/// The value of a required numeric argument.
+pub fn Arguments.run_id(arguments: Arguments, index: u64) -> i64 {
+    if arguments.value(.Positional { index }) is .Some(.Number { number }) { number } else { 0 }
+}
+
+priv fn invocation_from(name: str, move db: Option<str>, arguments: Arguments) -> Invocation {
+    match name {
+        "run" => .Record { options: sampling_from(move db, arguments), target: .Launch { command: arguments.words(0) } },
+        "attach" => {
+            let pid: Option<i32> = if arguments.number("pid") is .Some(number) { .Some(number.to_i32()) } else { .None }
+            .Record { options: sampling_from(move db, arguments), target: .Attach { pid, name: arguments.text("name") } }
+        }
+        "mark" => .Inspect { db, query: .Mark { text: arguments.words(0)[0].clone(), run: arguments.number("run") } },
+        "diff" => .Inspect { db, query: .Diff { run_a: arguments.run_id(0), run_b: arguments.run_id(1) } },
+        _ => .Inspect { db, query: .Export { run_id: arguments.run_id(0), out: arguments.text("out") } },
+    }
+}
+
+priv fn sampling_from(move db: Option<str>, arguments: Arguments) -> SamplingOptions {
+    SamplingOptions { db, tag: arguments.text("tag"), interval_ns: arguments.interval() }
+}
+
+// Messages
+
+/// A mistake in the arguments. `tip` suggests a correction and `usage` shows the accepted form.
+priv fn stop(message: str, tip: Option<str>, usage: Option<str>) -> Stop {
+    let text: str = "error: $message\n\n"
+    if tip is .Some(advice) { text.push("  tip: $advice\n\n") }
+    if usage is .Some(line) { text.push("$line\n\n") }
+    text.push("$HELP_HINT\n")
+    Stop { text, code: USAGE_EXIT_CODE }
+}
+
+priv fn help_page(spec: CommandSpec) -> Stop { Stop { text: help_text(spec), code: 0 } }
+
+priv fn version_page() -> Stop { Stop { text: "$VERSION_TEXT\n", code: 0 } }
+
+priv fn missing_value(shown: str) -> Stop {
+    stop("a value is required for '$shown' but none was supplied", .None, .None)
+}
+
+priv fn invalid_value(text: str, shown: str, reason: str) -> Stop {
+    stop("invalid value '$text' for '$shown': $reason", .None, .None)
+}
+
+priv fn unexpected(text: str, tip: Option<str>, usage: str) -> Stop {
+    stop("unexpected argument '$text' found", tip, .Some(usage.clone()))
+}
+
+/// How to pass `text` as a value, for commands that take positional values.
+priv fn value_tip(spec: CommandSpec, text: str) -> Option<str> {
+    if spec.positionals.is_empty() { .None } else { .Some("to pass '$text' as a value, use '-- $text'") }
+}
+
+priv fn flag_with_value(arguments: Arguments, long: str, value: str) -> Stop {
+    let longs = arguments.given_longs()
+    longs.push(long.clone())
+    stop("unexpected value '$value' for '--$long' found; no more were expected", .None, .Some(usage_with(arguments.spec, longs)))
+}
+
+/// An option nobody declared, with the closest one the user may have meant.
+priv fn unknown_long(mut arguments: Arguments, long: str, words: Vec<Word>, next: u64) -> Stop {
+    // The unfinished argument before this one is reported only if nothing else is wrong.
+    let _ = try arguments.settle()
+    let longs = arguments.given_longs()
+    let has_positional = longs.len() < arguments.given.len()
+    let tip: Option<str> = match most_similar(long, long_names(arguments.spec)) {
+        .Some(name) => {
+            if !longs.contains(name) { longs.push(name.clone()) }
+            .Some("a similar argument exists: '--$name'")
+        }
+        .None => match command_with_option(arguments.spec, long, words, next) {
+            .Some(place) => .Some("'$place' exists"),
+            .None => value_tip(arguments.spec, "--$long"),
+        },
+    }
+    let usage = if longs.is_empty() && !has_positional { usage(arguments.spec) } else { usage_with(arguments.spec, longs) }
+    unexpected("--$long", tip, usage)
+}
+
+/// `command --option` when the option belongs to a command named later on the line.
+priv fn command_with_option(spec: CommandSpec, long: str, words: Vec<Word>, next: u64) -> Option<str> {
+    if !is_root(spec) { return .None }
+    for index in next..words.len() {
+        if !command_names().contains(words[index].text) { continue }
+        let command = spec_named(words[index].text)
+        if most_similar(long, long_names(command)) is .Some(name) { return .Some("${command.name} --$name") }
+    }
+    .None
+}
+
+priv fn unknown_command(text: str, literal: bool) -> Stop {
+    let usage: Option<str> = .Some(usage(root_spec()))
+    if literal && command_names().contains(text) {
+        return stop(
+            "unexpected argument '$text' found",
+            .Some("subcommand '$text' exists; to use it, remove the '--' before it"), usage,
+        )
+    }
+    let names = ["'$name'" for name in similar_names(text, command_names())]
+    let tip: Option<str> = match names.len() {
+        0 => .None,
+        1 => .Some("a similar subcommand exists: ${names[0]}"),
+        _ => .Some("some similar subcommands exist: ${std.text.join(names, ", ")}"),
+    }
+    stop("unrecognized subcommand '$text'", tip, usage)
+}
+
+priv fn missing_command(spec: CommandSpec) -> Stop {
+    let names = std.text.join(command_names(), ", ")
+    stop(
+        "'$PROGRAM' requires a subcommand but one was not provided\n  [subcommands: $names]", .None, .Some(usage(spec)),
+    )
+}
+
+/// The page `procscope help [COMMAND]...` asks for.
+priv fn help_for(words: Vec<Word>, next: u64) -> Stop {
+    if next >= words.len() { return help_page(root_spec()) }
+    let name = words[next].text
+    if !command_names().contains(name) { return unrecognized(name, usage(root_spec())) }
+    let has_more = next + 1 < words.len()
+    if name == "help" {
+        if !has_more { return Stop { text: help_command_page(), code: 0 } }
+        return Stop { text: "error: unrecognized subcommand '${words[next + 1].text}'\n\n$HELP_USAGE\n", code: USAGE_EXIT_CODE }
+    }
+    let spec = spec_named(name)
+    if has_more { unrecognized(words[next + 1].text, usage(spec)) } else { help_page(spec) }
+}
+
+priv fn unrecognized(name: str, usage: str) -> Stop { stop("unrecognized subcommand '$name'", .None, .Some(usage.clone())) }

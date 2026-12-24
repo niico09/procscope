@@ -1,0 +1,47 @@
+/// `procscope run`: launches a command, samples its tree and captures its logs.
+namespace procscope.cli
+
+/// What a new run takes from the process that starts it.
+priv struct Surroundings {
+    /// Directory whose git branch and commit are recorded.
+    directory: str,
+    /// Descriptors that receive the target's output.
+    stdout: i32 = 1,
+    stderr: i32 = 2,
+}
+
+/// The current directory, or nothing when it was deleted.
+priv fn working_directory() -> str needs { std.sys.FsSys } { (try std.sys.cwd()).ok() ?? "" }
+
+/// Launches `command`, follows it until it ends and answers its exit code.
+priv fn run_command(options: SamplingOptions, command: Vec<str>, surroundings: Surroundings, signals: std.sys.SignalWatcher) -> i32
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Signals,
+        std.sys.ProcSys, std.os.Libc, std.Log, std.tasks.Tasks, procscope.gpu.Nvml,
+    }
+    fails { Failure }
+{
+    let session = LiveSession.start(SessionRequest {
+        app: app_name(command), command: command.clone(), tag: options.tag.clone(), mode: .Run,
+        interval_ns: options.interval_ns, db: options.db.clone(),
+        directory: surroundings.directory.clone(),
+    })?
+    let launched = launch(command) catch {
+        error => {
+            let message = "failed to spawn ${command[0]}"
+            session.abandon(message)
+            fail io_context(error, message)
+        }
+    }
+    let output: Vec<CapturedStream> = [
+        CapturedStream { stream: .Stdout, source: launched.stdout, echo: surroundings.stdout },
+        CapturedStream { stream: .Stderr, source: launched.stderr, echo: surroundings.stderr },
+    ]
+    let target = Followed {
+        root_pid: launched.pid, group: .Some(launched.pid), is_child: true, open_streams: output.len(),
+    }
+    session.follow(procscope.proc.procfs.ProcSource.system(), move target, output, signals)?
+}
+
+/// The application's name: the base name of the program, or the program as given when it has none.
+priv fn app_name(command: Vec<str>) -> str { file_name(command[0]) ?? command[0].clone() }

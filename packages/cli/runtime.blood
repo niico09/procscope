@@ -1,0 +1,227 @@
+/// The runtime directory and the paths of the sockets that control live runs.
+///
+/// Socket names contain an identifier of the database, so sessions with different `--db` files
+/// never collide. `current.sock` and `current-<database>.sock` are links to the newest live run.
+namespace procscope.cli
+
+priv const RUNTIME_SUBDIR: str = "procscope"
+priv const CURRENT_SOCKET: str = "current.sock"
+/// Only the owner may enter the runtime directory.
+priv const PRIVATE_DIR_MODE: u32 = 0o700
+priv const PERMISSION_BITS: u16 = 0o777
+priv const FILE_TYPE_BITS: u16 = 0o170000
+priv const SOCKET_TYPE: u16 = 0o140000
+
+/// The user whose files this process creates. Fails only on systems without user ids.
+priv fn current_uid() -> u32 fails { Failure } {
+    match std.os.current_euid() {
+        .Some(uid) => uid,
+        .None => fail Failure.new("could not determine the current user"),
+    }
+}
+
+/// Directory of the control sockets of the current user and session.
+priv fn runtime_dir(uid: u32) -> str needs { std.sys.Env } {
+    let session_dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if !session_dir.is_empty() { return std.path.join(session_dir, RUNTIME_SUBDIR) }
+    std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "$RUNTIME_SUBDIR-$uid")
+}
+
+/// 64-bit FNV-1a.
+priv fn fnv1a64(bytes: [u8]) -> u64 {
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    for byte in bytes { hash = (hash ^ byte.to_u64()).wrapping_mul(0x0000_0100_0000_01b3) }
+    hash
+}
+
+/// `path` seen from the working directory, folding `.` and `..` without reading any link.
+priv fn absolute_path(path: str) -> str needs { std.sys.FsSys } fails { Failure } {
+    let joined = if path.starts_with("/") {
+        path.clone()
+    } else {
+        let cwd = std.sys.cwd() catch { error => fail io_context(error, "failed to resolve current directory") }
+        std.path.join(cwd, path)
+    }
+    let kept: Vec<str> = []
+    for part in joined.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { let _ = try kept.pop() } else { kept.push(part.clone()) }
+    }
+    "/${std.text.join(kept, "/")}"
+}
+
+/// Stable short identifier of the database at `path`, the same for every path that leads to it.
+priv fn database_id(path: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails { Failure } {
+    let context = "failed to canonicalize database path $path"
+    let canonical = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(_) => std.sys.Fs.resolve(path) catch { error => fail io_context(error, context) },
+        .Err(error) if error.kind is .NotFound => absolute_path(path)?,
+        .Err(error) => fail io_context(error, context),
+    }
+    std.text.fmt_hex_u64(fnv1a64(canonical), 16)
+}
+
+/// Whether `error` says that there is nothing at the path.
+priv fn is_missing(error: std.sys.IoError) -> bool { error.kind is .NotFound }
+
+/// Metadata of `path` itself, not of what it links to.
+priv fn link_metadata(path: str) -> std.sys.CStat needs { std.os.Libc } fails { std.sys.IoError } {
+    std.os.lstat(path) catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+}
+
+/// Refuses a runtime directory that somebody else could have prepared.
+priv fn verify_runtime_dir(dir: str, metadata: std.sys.CStat, uid: u32) fails { Failure } {
+    if !(std.sys.stat_meta(metadata).kind is .Dir) {
+        fail Failure.new("runtime directory $dir must be a real directory (symlinks are rejected)")
+    }
+    let owner = std.sys.stat_uid(metadata)
+    if owner != uid {
+        fail Failure.new("runtime directory $dir is owned by uid $owner, expected current uid $uid")
+    }
+}
+
+/// Makes sure `dir` exists, belongs to `uid` and is closed to everyone else.
+priv fn ensure_runtime_dir(dir: str, uid: u32) needs { std.sys.Fs, std.os.Libc } fails { Failure } {
+    let inspecting = "failed to inspect runtime directory $dir"
+    match (try link_metadata(dir)) {
+        .Ok(metadata) => verify_runtime_dir(dir, metadata, uid)?,
+        .Err(error) if is_missing(error) => {
+            create_private_dirs(dir) catch { cause => fail io_context(cause, "failed to create runtime directory $dir") }
+        }
+        .Err(error) => fail io_context(error, inspecting),
+    }
+    let metadata = link_metadata(dir) catch { error => fail io_context(error, inspecting) }
+    // Permissions change only once the path is known to be a real directory of this user.
+    verify_runtime_dir(dir, metadata, uid)?
+    if std.sys.stat_mode(metadata) & PERMISSION_BITS != PRIVATE_DIR_MODE.to_u16() {
+        make_private(dir) catch { error => fail io_context(error, "failed to set permissions on $dir") }
+    }
+}
+
+/// Creates `dir` and its missing parents, all closed to other users.
+priv fn create_private_dirs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match (try std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR_MODE)) {
+        .Ok(_) => {}
+        .Err(error) if error.kind is .Exists => {}
+        .Err(error) if is_missing(error) => {
+            let parent = std.path.parent(dir) ?? ""
+            if parent.is_empty() { fail error }
+            create_private_dirs(parent)?
+            create_private_dirs(dir)?
+        }
+        .Err(error) => fail error,
+    }
+}
+
+priv fn make_private(dir: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let handle = std.sys.Fs.open(dir, .Read)?
+    let changed = try std.os.fchmod(handle.borrow().raw_fd(), PRIVATE_DIR_MODE)
+    std.sys.Fs.close(move handle)?
+    if changed is .Err(std.os.Errno { code }) { fail std.sys.io_of(code, dir) }
+}
+
+/// Points `link` at `target` in one step, so readers always find a complete link.
+priv fn replace_link(link: str, target: str, tag: str) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let name = file_name(link) ?? CURRENT_SOCKET
+    let temporary = std.path.join(std.path.parent(link) ?? "", ".$name.${std.sys.Process.pid()}.$tag.tmp")
+    // A leftover of a crashed process with the same id may be in the way.
+    let _ = try std.sys.Fs.remove(temporary)
+    std.sys.Fs.symlink(target, temporary) catch { error => fail io_context(error, "failed to create symlink $temporary") }
+    std.sys.Fs.rename(temporary, link) catch {
+        error => {
+            let _ = try std.sys.Fs.remove(temporary)
+            fail io_context(error, "failed to update symlink $link")
+        }
+    }
+}
+
+/// Removes a current-run link only while it still points at `socket_name`.
+priv fn remove_current_link(link: str, socket_name: str) needs { std.sys.Fs } {
+    let target = std.sys.Fs.read_link(link) ?? ""
+    if (file_name(target) ?? "") == socket_name { remove_if_present(link) }
+}
+
+/// Cleanup of a path that another process may remove first; whatever stays behind is harmless,
+/// because stale sockets and links are recognized when they are used.
+priv fn remove_if_present(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+/// Points the global and the per-database links at `socket_name` and answers their paths.
+///
+/// If the second link fails, the first is restored, so it never points at a socket that is about to
+/// be removed.
+priv fn publish_current_links(dir: str, socket_name: str, database: str, tag: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    let global = std.path.join(dir, CURRENT_SOCKET)
+    let per_database = std.path.join(dir, "current-$database.sock")
+    let previous = (try std.sys.Fs.read_link(global)).ok()
+    replace_link(global, socket_name, tag)?
+    replace_link(per_database, socket_name, tag) catch {
+        error => {
+            remove_current_link(global, socket_name)
+            if previous is .Some(target) { let _ = try replace_link(global, target, tag) }
+            fail error
+        }
+    }
+    [global, per_database]
+}
+
+priv fn is_socket(metadata: std.sys.Stat) -> bool { metadata.mode & FILE_TYPE_BITS == SOCKET_TYPE }
+
+/// Makes `path` free for a new socket: removes a socket nobody listens on and refuses anything else.
+priv fn prepare_socket_path(path: str) needs { std.sys.Fs, std.os.Libc } fails { Failure } {
+    match (try std.sys.Fs.stat(path)) {
+        .Err(error) if is_missing(error) => return,
+        .Err(error) => fail io_context(error, "failed to inspect control socket $path"),
+        .Ok(metadata) => if !is_socket(metadata) { fail Failure.new("refusing to replace non-socket path $path") },
+    }
+    match move (try std.os.unix_connect(path)) {
+        .Ok(peer) => {
+            std.os.close_quiet(move peer)
+            fail Failure.new("control socket $path is already in use")
+        }
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT { return }
+            if code != std.os.ECONNREFUSED {
+                fail io_context(std.sys.io_of(code, path), "refusing to replace existing control socket $path")
+            }
+        }
+    }
+    match (try std.sys.Fs.remove(path)) {
+        .Err(error) if !is_missing(error) => fail io_context(error, "failed to remove stale control socket $path"),
+        _ => {}
+    }
+}
+
+/// Whether anything is at `path`, even a link that leads nowhere.
+priv fn is_occupied(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(_) }
+
+/// The socket of run `run_id` whatever its database, if exactly one is live.
+priv fn find_run_socket(dir: str, run_id: i64) -> Option<str> needs { std.sys.Fs } fails { Failure } {
+    let entries = match (try std.sys.Fs.list(dir)) {
+        .Ok(found) => found,
+        .Err(error) if is_missing(error) => return .None,
+        .Err(error) => fail io_context(error, "failed to inspect runtime directory $dir"),
+    }
+    let names = [entry.name.clone() for entry in entries if entry.name.starts_with("$run_id-") && entry.name.ends_with(".sock")]
+    if names.len() > 1 { fail Failure.new("multiple live runs match --run $run_id; specify --db") }
+    if names.is_empty() { .None } else { .Some(std.path.join(dir, names[0])) }
+}
+
+/// The socket a mark goes to.
+///
+/// With an explicit database only its own sockets count. Otherwise a session on another database
+/// is accepted when it is the only candidate.
+priv fn resolve_mark_socket(dir: str, database: str, is_explicit: bool, run_id: Option<i64>) -> str
+    needs { std.sys.Fs } fails { Failure }
+{
+    if run_id is .Some(id) {
+        let primary = std.path.join(dir, "$id-$database.sock")
+        if is_explicit || is_occupied(primary) { return primary }
+        return find_run_socket(dir, id)? ?? primary
+    }
+    let per_database = std.path.join(dir, "current-$database.sock")
+    if is_explicit || is_occupied(per_database) { return per_database }
+    let global = std.path.join(dir, CURRENT_SOCKET)
+    if is_occupied(global) { global } else { per_database }
+}

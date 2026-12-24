@@ -1,0 +1,87 @@
+/// Safety of the runtime directory, its sockets and its links.
+namespace procscope.cli
+
+test "runtime dir rejects symlink and foreign owner" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let uid = current_uid()?
+        let victim = dir.join("victim")?
+        std.sys.Fs.create_dir_mode(victim, 0o755)?
+        let link = dir.join("procscope-link")?
+        std.sys.Fs.symlink(victim, link)?
+
+        let .Err(error) = (try ensure_runtime_dir(link, uid)) else { assert false; return }
+        assert error.message().contains("real directory")
+        // The target of the link must keep its permissions.
+        assert permissions(victim)? == 0o755
+
+        let fresh = dir.join("fresh/runtime")?
+        ensure_runtime_dir(fresh, uid)?
+        assert permissions(fresh)? == 0o700
+
+        // Rust's test only names this case, because it reads the real owner; here the owner is a
+        // parameter.
+        assert (try ensure_runtime_dir(fresh, uid + 1)) is .Err(_)
+    }
+}
+
+test "live sockets are not clobbered and stale sockets are replaced" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let live = dir.join("live.sock")?
+        {
+            let listener = std.os.unix_listen(live, 16)?
+            defer std.os.close_quiet(move listener)
+            let .Err(error) = (try prepare_socket_path(live)) else { assert false; return }
+            assert error.message().contains("already in use")
+            assert exists(live)
+        }
+
+        prepare_socket_path(live)?
+        assert !exists(live)
+
+        let file = dir.join("not-a-socket")?
+        write_file(file, "data")?
+        let .Err(error) = (try prepare_socket_path(file)) else { assert false; return }
+        assert error.message().contains("non-socket")
+        assert exists(file)
+    }
+}
+
+test "database ids differ for distinct paths and match canonical paths" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let first = dir.join("a.db")?
+        let second = dir.join("b.db")?
+        write_file(first, "")?
+        write_file(second, "")?
+        let first_id = database_id(first)?
+        assert first_id != database_id(second)?
+        assert first_id.len == 16
+        let bytes: [u8] = first_id
+        for byte in bytes { assert (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') }
+
+        let alias = dir.join("alias.db")?
+        std.sys.Fs.symlink(first, alias)?
+        assert database_id(alias)? == first_id
+    }
+}
+
+test "second current link failure rolls back the first" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let global = dir.join(CURRENT_SOCKET)?
+        std.sys.Fs.symlink("older.sock", global)?
+        let blocked = dir.join("current-db.sock")?
+        std.sys.Fs.make_dir_all(blocked)?
+
+        let .Err(error) = (try publish_current_links(dir.path(), "1-db.sock", "db", "1")) else { assert false; return }
+        assert error.message().contains("failed to update symlink")
+        assert std.sys.Fs.read_link(global)? == "older.sock"
+        assert std.sys.Fs.stat(blocked)?.kind is .Dir
+    }
+}

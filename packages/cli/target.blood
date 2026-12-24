@@ -1,0 +1,87 @@
+/// Launching the target of `procscope run` and learning how it ended.
+///
+/// `std.sys.Process` captures a child's output or waits for it, but it cannot start one in its own
+/// process group whose output is read while the caller goes on, so this module drives the standard
+/// library's `posix_spawn` calls itself. The target is never signalled: it is launched, watched and
+/// reaped.
+namespace procscope.cli
+
+/// A launched target and the pipes that carry its output.
+@derive(Copy)
+priv struct Launched {
+    /// Process id, which is also its process group.
+    pid: i32,
+    /// Read end of the pipe that is its standard output.
+    stdout: i32,
+    /// Read end of the pipe that is its standard error.
+    stderr: i32,
+}
+
+/// Starts `command` in a new process group, with this process's standard input and environment and
+/// with its output going to pipes. Fails with the system's error when it cannot start.
+priv fn launch(command: Vec<str>) -> Launched needs { std.sys.ProcSys, std.os.Libc } fails { std.sys.IoError } {
+    let (out_read, out_write) = open_pipe()?
+    // Both write ends are closed on every path: once the target holds its own copies, end of file
+    // must mean that the target's side is finished.
+    defer close_raw(out_write)
+    errdefer close_raw(out_read)
+    let (err_read, err_write) = open_pipe()?
+    defer close_raw(err_write)
+    errdefer close_raw(err_read)
+    let pid = spawn_with_output(command, out_write, err_write)?
+    Launched { pid, stdout: out_read, stderr: err_read }
+}
+
+priv fn check(code: i32, what: str) fails { std.sys.IoError } { if code != 0 { fail std.sys.io_of(code, what) } }
+
+priv fn spawn_with_output(command: Vec<str>, stdout: i32, stderr: i32) -> i32
+    needs { std.sys.ProcSys } fails { std.sys.IoError }
+{
+    let program = command[0]
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    check(std.sys.ProcSys.actions_init(mut actions), program)?
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    check(std.sys.ProcSys.actions_dup(mut actions, stdout, 1), program)?
+    check(std.sys.ProcSys.actions_dup(mut actions, stderr, 2), program)?
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    check(std.sys.ProcSys.attrs_init(mut attrs), program)?
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    // The target starts with no blocked signal and the default SIGPIPE action, whatever this
+    // process does with its own.
+    let unblocked = std.sys.SigSet { words: [0; 16] }
+    let defaulted = std.sys.SigSet { words: [0; 16] }
+    defaulted.words[0] = 1u64 << (std.sys.SIGPIPE - 1).to_u64()
+    let flags = std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGMASK | std.sys.SPAWN_SETSIGDEF
+    check(std.sys.ProcSys.attrs_flags(mut attrs, flags), program)?
+    check(std.sys.ProcSys.attrs_pgroup(mut attrs, 0), program)?
+    check(std.sys.ProcSys.attrs_sigmask(mut attrs, mut unblocked), program)?
+    check(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaulted), program)?
+    let pid = std.sys.SpawnPid { value: 0 }
+    let environment = std.sys.inherited_env()
+    let code = std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .Some(attrs), command, environment) catch {
+        std.os.Errno { code } => code
+    }
+    check(code, program)?
+    pid.value
+}
+
+/// The target's exit code once it has ended, or `.None` while it runs. A target killed by a signal
+/// has the code a shell reports, 128 plus the signal. `wait` blocks until the target ends.
+priv fn reap(pid: i32, wait: bool) -> Option<i32> needs { std.sys.ProcSys } fails { std.sys.IoError } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let reaped: i32 = std.sys.ProcSys.wait(pid, mut status, if wait { 0 } else { std.sys.WNOHANG }) catch {
+            std.os.Errno { code } if code == std.os.EINTR => continue,
+            std.os.Errno { code } => fail std.sys.io_of(code, "")
+        }
+        break if reaped == 0 { .None } else { .Some(exit_code_of(status.value)) }
+    }
+}
+
+priv fn exit_code_of(status: i32) -> i32 {
+    match std.sys.wait_exit(status) {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 128 + number.to_i32(),
+        .Unknown => 128,
+    }
+}

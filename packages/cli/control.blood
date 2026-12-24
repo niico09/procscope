@@ -1,0 +1,302 @@
+/// The control socket of a live run: accepts marks from other `procscope` processes.
+///
+/// One task serves every connection. A connection reads a request, stores the mark, writes the
+/// reply and only then reads the next request. Marks go through their own database connection, so
+/// they never hold up sampling.
+namespace procscope.cli
+
+/// Connections served at the same time. Later ones wait in the listen queue.
+priv const MAX_CONNECTIONS: u64 = 32
+/// Longest life of a connection, idle time included.
+priv const CONNECTION_TIMEOUT_NS: u64 = 30_000_000_000
+/// Connections the kernel queues before `accept`.
+priv const LISTEN_BACKLOG: i32 = 1_024
+/// Pause after a failed `accept`, for example when the process is out of descriptors.
+priv const ACCEPT_RETRY_DELAY: std.time.Duration = std.time.Duration { ns: 50_000_000 }
+priv const RECEIVE_CHUNK_BYTES: u64 = 8_192
+
+priv const LISTENER_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// The socket of a live run and the links that lead to it.
+pub linear struct ControlSocket {
+    priv listener: std.os.Fd,
+    priv dir: str,
+    priv name: str,
+    /// Identity of the socket file, to remove only what this run created.
+    priv device: u64,
+    priv inode: u64,
+    priv links: Vec<str>,
+}
+
+/// Binds the socket of run `run_id` on `database` and points the current-run links at it.
+pub fn ControlSocket.open(run_id: i64, database: str) -> ControlSocket
+    needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.os.Libc } fails { Failure }
+{
+    let uid = current_uid()?
+    let dir = runtime_dir(uid)
+    ensure_runtime_dir(dir, uid)?
+    let id = database_id(database)?
+    let name = "$run_id-$id.sock"
+    let path = std.path.join(dir, name)
+    prepare_socket_path(path)?
+    let listener = std.os.unix_listen(path, LISTEN_BACKLOG) catch {
+        std.os.Errno { code } => fail io_context(std.sys.io_of(code, path), "failed to bind control socket $path")
+    }
+    errdefer {
+        remove_if_present(path)
+        std.os.close_quiet(move listener)
+    }
+    let metadata = std.sys.Fs.stat(path) catch { error => fail io_context(error, "failed to inspect control socket $path") }
+    let links = publish_current_links(dir, name, id, "$run_id")?
+    ControlSocket { listener: move listener, dir, name, device: metadata.dev, inode: metadata.inode, links }
+}
+
+/// The listening descriptor, for `ControlServer`.
+pub fn ControlSocket.fd(socket: ControlSocket) -> i32 { socket.listener.borrow().raw_fd() }
+
+/// Stops listening and removes the socket and the links that still belong to this run.
+pub fn ControlSocket.close(move socket: ControlSocket) needs { std.sys.Fs, std.os.Libc } {
+    let ControlSocket { listener, dir, name, device, inode, links } = move socket
+    std.os.close_quiet(move listener)
+    let path = std.path.join(dir, name)
+    if (try std.sys.Fs.stat(path)) is .Ok(metadata) {
+        if is_socket(metadata) && metadata.dev == device && metadata.inode == inode { remove_if_present(path) }
+    }
+    for link in links { remove_current_link(link, name) }
+}
+
+/// Where the marks of a live run are stored.
+pub struct MarkTarget {
+    database: str,
+    run_id: i64,
+    /// Monotonic instant of `t_ms = 0`.
+    start_ns: u64,
+}
+
+/// Stores a mark with the current time and answers that time.
+pub fn MarkTarget.store_mark(target: MarkTarget, text: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let t_ms = elapsed_ms(target.start_ns)
+    let event = procscope.core.model.NewEvent { kind: .Mark, t_ms, message: text.clone() }
+    insert_event(target, move event) catch { error => fail Failure.new("failed to store mark: ${error.message()}") }
+    t_ms
+}
+
+priv fn insert_event(target: MarkTarget, move event: procscope.core.model.NewEvent)
+    needs { std.sys.Fs, std.sys.Clock } fails { procscope.store.StoreError }
+{
+    let store = procscope.store.Store.open(target.database)?
+    defer procscope.store.Store.close(move store)
+    let _ = store.insert_events(target.run_id, [event])?
+}
+
+/// The reply to one request line.
+priv fn answer(target: MarkTarget, line: str) -> ControlReply needs { std.sys.Fs, std.sys.Clock } {
+    try { .Marked(target.store_mark(requested_mark(std.text.trim(line))?)?) } catch {
+        error => .Refused(error.message())
+    }
+}
+
+/// One accepted connection.
+pub struct Connection {
+    fd: i32,
+    token: u64,
+    deadline_ns: u64,
+    requests: LineReader,
+    /// Reply bytes that still have to be written.
+    reply: std.bytes.Bytes,
+    /// Whether the connection ends once the reply is written.
+    is_last_reply: bool = false,
+}
+
+/// What a connection waits for.
+@derive(std.Eq, Copy)
+priv enum Progress { WantsRead, WantsWrite, Finished }
+
+pub fn Connection.new(fd: i32, token: u64, now_ns: u64) -> Connection {
+    Connection {
+        fd, token, deadline_ns: now_ns + CONNECTION_TIMEOUT_NS, requests: LineReader.new(MAX_REQUEST_BYTES),
+        reply: std.bytes.Bytes.new(),
+    }
+}
+
+/// Advances the connection as far as it can go without waiting.
+pub fn Connection.advance(mut connection: Connection, target: MarkTarget) -> Progress
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError }
+{
+    let chunk: Vec<u8> = Vec.filled(RECEIVE_CHUNK_BYTES, 0)
+    loop {
+        if !send_pending(connection.fd, mut connection.reply)? { return .WantsWrite }
+        if connection.is_last_reply { return .Finished }
+        match connection.requests.next() {
+            .Line { text } => connection.reply.push_str(answer(target, text).line()),
+            .TooLong => {
+                let refusal = ControlReply.Refused("control request line exceeds $MAX_REQUEST_BYTES bytes")
+                connection.reply.push_str(refusal.line())
+                connection.is_last_reply = true
+            }
+            .End => return .Finished,
+            .Incomplete => match receive(connection.fd, mut chunk)? {
+                .Some(count) => connection.requests.feed(chunk[0..count]),
+                .None => return .WantsRead,
+            },
+        }
+    }
+}
+
+/// Reads what has arrived, or answers `.None` when the socket is empty.
+priv fn receive(fd: i32, mut buffer: [u8]) -> Option<u64> needs { std.os.Libc } fails { std.sys.IoError } {
+    let socket = std.os.from_raw(fd)
+    let got = try std.os.recv(socket, mut buffer)
+    let _ = std.os.into_raw(move socket)
+    match got {
+        .Ok(count) => .Some(count),
+        .Err(std.os.Errno { code }) if code == std.os.EAGAIN => .None,
+        .Err(std.os.Errno { code }) => fail std.sys.io_of(code, ""),
+    }
+}
+
+/// Writes what the socket accepts and answers whether nothing is left.
+priv fn send_pending(fd: i32, mut pending: std.bytes.Bytes) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    while !pending.is_empty() {
+        let socket = std.os.from_raw(fd)
+        let sent = try std.os.send(socket, pending.view_of())
+        let _ = std.os.into_raw(move socket)
+        match sent {
+            .Ok(count) => pending.consume(count),
+            .Err(std.os.Errno { code }) if code == std.os.EAGAIN => return false,
+            .Err(std.os.Errno { code }) => fail std.sys.io_of(code, ""),
+        }
+    }
+    true
+}
+
+/// Serves the connections of one control socket.
+priv struct ControlServer {
+    priv listener: i32,
+    priv target: MarkTarget,
+    priv poller: std.sys.Poller,
+    priv connections: Vec<Connection>,
+    priv next_token: u64,
+    priv is_accepting: bool,
+}
+
+/// Serves marks for `target` on `listener` until the stop signal behind `stop_fd` is raised.
+priv fn serve_marks(listener: i32, stop_fd: i32, target: MarkTarget)
+    needs { std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Clock, std.Log }
+{
+    run_server(listener, stop_fd, target) catch { error => log_warning("control socket stopped", "$error") }
+}
+
+priv fn run_server(listener: i32, stop_fd: i32, target: MarkTarget)
+    needs { std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Clock, std.Log } fails { std.sys.IoError }
+{
+    let poller = std.sys.Poll.open()?
+    let server = ControlServer {
+        listener, target: target.clone(), poller, connections: [], next_token: LISTENER_TOKEN.raw + 1, is_accepting: false,
+    }
+    let served = try serve_until_stopped(mut server, stop_fd)
+    for connection in server.connections { close_raw(connection.fd) }
+    std.sys.Poll.close(mut server.poller)?
+    served?
+}
+
+priv fn serve_until_stopped(mut server: ControlServer, stop_fd: i32)
+    needs { std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Clock, std.Log } fails { std.sys.IoError }
+{
+    std.sys.Poll.register(mut server.poller, stop_fd, STOP_TOKEN, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        update_accepting(mut server)?
+        let _ = std.sys.Poll.wait(mut server.poller, mut events, time_to_next_deadline(server))?
+        for event in events {
+            if event.token.raw == STOP_TOKEN.raw { return }
+            if event.token.raw == LISTENER_TOKEN.raw { accept_connection(mut server)? } else { serve_connection(mut server, event.token.raw)? }
+        }
+        drop_expired(mut server)?
+    }
+}
+
+/// Watches the listener only while there is room for another connection.
+priv fn update_accepting(mut server: ControlServer) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let has_room = server.connections.len() < MAX_CONNECTIONS
+    if has_room == server.is_accepting { return }
+    if has_room {
+        std.sys.Poll.register(mut server.poller, server.listener, LISTENER_TOKEN, std.sys.Interest.of(.Readable))?
+    } else {
+        std.sys.Poll.deregister(mut server.poller, server.listener)?
+    }
+    server.is_accepting = has_room
+}
+
+priv fn time_to_next_deadline(server: ControlServer) -> Option<u64> needs { std.sys.Clock } {
+    if server.connections.is_empty() { return .None }
+    let nearest = server.connections[0].deadline_ns
+    for connection in server.connections { nearest = std.num.min(nearest, connection.deadline_ns) }
+    .Some(nearest.saturating_sub(std.sys.Clock.now()))
+}
+
+priv fn accept_connection(mut server: ControlServer)
+    needs { std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Clock, std.Log } fails { std.sys.IoError }
+{
+    let listener = std.os.from_raw(server.listener)
+    let accepted = try std.os.accept_nonblocking(listener)
+    let _ = std.os.into_raw(move listener)
+    match move accepted {
+        .Ok(socket) => {
+            let fd = std.os.into_raw(move socket)
+            let token = server.next_token
+            server.next_token += 1
+            server.connections.push(Connection.new(fd, token, std.sys.Clock.now()))
+            std.sys.Poll.register(mut server.poller, fd, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
+            serve_connection(mut server, token)?
+        }
+        .Err(std.os.Errno { code }) => {
+            log_warning("control socket accept failed", os_error_text(std.sys.io_of(code, "").kind))
+            std.sys.Clock.sleep(ACCEPT_RETRY_DELAY)
+        }
+    }
+}
+
+/// Advances the connection with `token` and closes it when it is finished or broken.
+priv fn serve_connection(mut server: ControlServer, token: u64)
+    needs { std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Clock, std.Log } fails { std.sys.IoError }
+{
+    let index: u64 = 0
+    while index < server.connections.len() && server.connections[index].token != token { index += 1 }
+    if index == server.connections.len() { return }
+    let progress = server.connections[index].advance(server.target) catch {
+        error => {
+            log_warning("control socket connection failed", os_error_text(error.kind))
+            .Finished
+        }
+    }
+    let interest = match progress {
+        .WantsRead => std.sys.Interest.of(.Readable),
+        .WantsWrite => std.sys.Interest.of(.Writable),
+        .Finished => { close_connection(mut server, index)?; return }
+    }
+    std.sys.Poll.modify(mut server.poller, server.connections[index].fd, std.sys.Token { raw: token }, interest)?
+}
+
+priv fn close_connection(mut server: ControlServer, index: u64)
+    needs { std.sys.Poll, std.os.Libc } fails { std.sys.IoError }
+{
+    let fd = server.connections[index].fd
+    let deregistered = try std.sys.Poll.deregister(mut server.poller, fd)
+    close_raw(fd)
+    let _ = try server.connections.remove(index)
+    deregistered?
+}
+
+priv fn drop_expired(mut server: ControlServer)
+    needs { std.sys.Poll, std.os.Libc, std.sys.Clock, std.Log } fails { std.sys.IoError }
+{
+    let now_ns = std.sys.Clock.now()
+    let index = server.connections.len()
+    while index > 0 {
+        index -= 1
+        if server.connections[index].deadline_ns > now_ns { continue }
+        log_warning("control socket connection failed", "control socket connection timed out")
+        close_connection(mut server, index)?
+    }
+}

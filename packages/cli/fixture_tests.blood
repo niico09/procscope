@@ -1,0 +1,43 @@
+/// Files, runs and queries shared by the tests of this package.
+namespace procscope.cli
+
+priv const MIB: u64 = 1_048_576
+
+/// A new directory right under `/tmp`: the path of a socket is limited to 107 bytes, and the test
+/// runner's own temporary directory takes most of them.
+priv fn temp_dir() -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.new_in("/tmp", "procscope")?
+}
+
+/// Writes `contents` at `path`, creating its parent directories.
+priv fn write_file(path: str, contents: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.write_text(path, contents)?
+}
+
+/// The nine permission bits of `path`, following links.
+priv fn permissions(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.mode.to_u32() & 0o777
+}
+
+/// Whether anything is at `path`, even a broken link.
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { is_occupied(path) }
+
+priv fn run_meta(app: str) -> procscope.core.model.RunMeta {
+    procscope.core.model.RunMeta {
+        id: .None, app: app.clone(), command: [app.clone()], tag: .None, git_branch: .None, git_commit: .None, mode: .Run,
+        interval_ms: 250, started_at_ms: 1_000, ended_at_ms: .None, exit_code: .None,
+    }
+}
+
+/// Reads the first cell of a query as text on a connection of its own.
+priv fn raw_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    match rows.cell(0, 0) {
+        .Some(.Int(number)) => "$number",
+        .Some(.Text(bytes)) => std.text.from_utf8_lossy(bytes),
+        _ => "",
+    }
+}

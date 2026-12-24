@@ -1,0 +1,26 @@
+/// Database location and opening, shared by the commands.
+namespace procscope.cli
+
+/// The explicit `--db` path, or the default sessions database.
+priv fn resolve_database(db: Option<str>) -> str needs { std.sys.Env } fails { Failure } {
+    if db is .Some(path) { return path.clone() }
+    procscope.store.default_path_without_create() catch {
+        error => fail store_failure(error).context("could not resolve the default database path")
+    }
+}
+
+/// Opens the database at `path`, creating it when it does not exist.
+priv fn open_database(path: str) -> procscope.store.Store needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    procscope.store.Store.open(path) catch {
+        error => fail store_failure(error).context("failed to open database $path")
+    }
+}
+
+/// Current Unix time in milliseconds, 0 for a clock set before 1970.
+priv fn unix_now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { (ns / 1_000_000).to_u64() }
+}
+
+/// Milliseconds of monotonic time since `start_ns`.
+priv fn elapsed_ms(start_ns: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_sub(start_ns) / 1_000_000 }

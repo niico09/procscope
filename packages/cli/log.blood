@@ -1,0 +1,120 @@
+/// Diagnostics on standard error, filtered by `RUST_LOG`.
+///
+/// The variable keeps its name because existing scripts set it. The filter understands a plain
+/// level (`debug`), `off`, and `target=level` pairs separated by commas; a target matches itself
+/// and everything below it. Spans and field filters are not supported, and an unreadable directive
+/// is ignored.
+namespace procscope.cli
+
+priv const LOG_TARGET: str = "procscope"
+
+/// One `target=level` pair. An empty target matches everything.
+priv struct Directive {
+    target: str,
+    /// Least severe level that passes; `.None` silences the target.
+    level: Option<std.log.Level>,
+}
+
+/// Which diagnostics are shown.
+pub struct LogFilter { priv directives: Vec<Directive> }
+
+/// The filter `RUST_LOG` asks for; errors only without it.
+pub fn LogFilter.from_env() -> LogFilter needs { std.sys.Env } {
+    match std.sys.Env.var("RUST_LOG") {
+        .Some(text) => LogFilter.parse(text),
+        .None => LogFilter.parse("error"),
+    }
+}
+
+pub fn LogFilter.parse(text: str) -> LogFilter {
+    let directives: Vec<Directive> = []
+    for raw in text.split(",") {
+        let part = std.text.trim(raw)
+        if part.is_empty() { continue }
+        match (try part.find("=")).ok() {
+            .Some(at) => {
+                if parse_level(part[at + 1..part.len]) is .Some(level) {
+                    directives.push(Directive { target: part[0..at].clone(), level })
+                }
+            }
+            .None => match parse_level(part) {
+                .Some(level) => directives.push(Directive { target: "", level }),
+                // A bare target enables everything below it.
+                .None => directives.push(Directive { target: part.clone(), level: .Some(.Trace) }),
+            },
+        }
+    }
+    LogFilter { directives }
+}
+
+/// A level name, where the inner `.None` is `off`.
+priv fn parse_level(text: str) -> Option<Option<std.log.Level>> {
+    match std.text.ascii_lower_str(text) {
+        "trace" | "5" => .Some(.Some(.Trace)),
+        "debug" | "4" => .Some(.Some(.Debug)),
+        "info" | "3" => .Some(.Some(.Info)),
+        "warn" | "2" => .Some(.Some(.Warn)),
+        "error" | "1" => .Some(.Some(.Error)),
+        "off" | "0" => .Some(.None),
+        _ => .None,
+    }
+}
+
+/// Whether the most specific directive for `target` lets `level` through.
+pub fn LogFilter.allows(filter: LogFilter, level: std.log.Level, target: str) -> bool {
+    let best: Option<u64> = .None
+    let allowed = false
+    for directive in filter.directives {
+        if !target.starts_with(directive.target) { continue }
+        if best is .Some(length) && length > directive.target.len { continue }
+        best = .Some(directive.target.len)
+        allowed = if directive.level is .Some(least) { level.severity() >= least.severity() } else { false }
+    }
+    allowed
+}
+
+/// Writes the diagnostics `filter` allows to standard error, one line each.
+priv layer StderrLog(filter: LogFilter): std.Log needs { std.sys.Stdio, std.sys.Clock } {
+    fn enabled(level: std.log.Level, target: str) -> bool { filter.allows(level, target) }
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        std.sys.Stdio.eprintln(log_line_text(std.sys.Clock.wall(), level, target, msg, fields))
+    }
+    fn begin_span(
+        _level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+/// `2026-01-02T03:04:05.123456Z  WARN target: message key=value`.
+priv fn log_line_text(
+    at: std.time.Timestamp, level: std.log.Level, target: str, message: str, fields: [std.log.Field],
+) -> str {
+    let line: str = "${timestamp_text(at)} ${pad_start(std.text.ascii_upper_str(level.as_str()), 5)} $target: $message"
+    for field in fields {
+        match field {
+            .Str(key, value) => line.push(" $key=$value"),
+            .Int(key, value) => line.push(" $key=$value"),
+            .Uint(key, value) => line.push(" $key=$value"),
+            .Float(key, value) => line.push(" $key=$value"),
+            .Bool(key, value) => line.push(" $key=$value"),
+        }
+    }
+    line
+}
+
+/// RFC 3339 in UTC with microseconds.
+priv fn timestamp_text(at: std.time.Timestamp) -> str {
+    let second: i64 = 1_000_000_000
+    let fraction = ((at.ns % second) + second) % second
+    let whole = std.time.Timestamp { ns: at.ns - fraction }
+    let micros = fraction / 1_000
+    let base = std.time.format_rfc3339(whole)
+    "${base[0..19]}.${std.text.concat(std.text.repeat("0", 6 - "$micros".len), "$micros")}Z"
+}
+
+/// Logs a problem that does not stop the command.
+priv fn log_warning(message: str, error: str) needs { std.Log } {
+    std.Log.log(.Warn, LOG_TARGET, message, [.Str("error", error)])
+}

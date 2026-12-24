@@ -1,0 +1,22 @@
+/// Layout of the comparison table.
+namespace procscope.cli
+
+priv fn stat_row(metric: procscope.core.model.StatMetric) -> procscope.core.model.StatRow {
+    procscope.core.model.StatRow {
+        metric, a: procscope.core.model.SeriesStats { p50: .Some(1.0), p95: .Some(2.0), max: .Some(3.0) },
+        b: procscope.core.model.SeriesStats {}, delta_pct: procscope.core.model.SeriesStats {},
+    }
+}
+
+test "render table uses metric order not input or label order" {
+    let rendered = render_table([stat_row(.PeakCount), stat_row(.GpuPct), stat_row(.RssBytes)])
+    let metrics: Vec<str> = []
+    let index: u64 = 0
+    for line in rendered.lines() {
+        if index >= 2 {
+            for cell in line.split(" | ") { metrics.push(std.text.trim(cell).clone()); break }
+        }
+        index += 1
+    }
+    assert metrics == ["RAM RSS", "GPU %", "Peaks"]
+}
