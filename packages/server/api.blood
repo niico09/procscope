@@ -1,0 +1,158 @@
+/// The endpoints of `/api`.
+///
+/// Every request opens the database, reads and closes it. A slow query keeps only its own
+/// connection busy, and a run that is recording shows up as soon as its samples are stored.
+namespace procscope.server
+
+priv const DEFAULT_RUN_LIMIT: u64 = 200
+priv const DEFAULT_LOG_LIMIT: u64 = 1_000
+
+/// What a path of the API asks for.
+@derive(std.Eq, Copy)
+priv enum Endpoint { Runs, Run, Samples, ProcessSamples, Events, Logs, Compare, Export }
+
+/// The paths of the API. The position of an entry is its route id.
+priv const ENDPOINTS: [(str, Endpoint); 8] = [
+    ("/api/runs", Endpoint.Runs),
+    ("/api/runs/{id}", Endpoint.Run),
+    ("/api/runs/{id}/samples", Endpoint.Samples),
+    ("/api/runs/{id}/process-samples", Endpoint.ProcessSamples),
+    ("/api/runs/{id}/events", Endpoint.Events),
+    ("/api/runs/{id}/logs", Endpoint.Logs),
+    ("/api/compare", Endpoint.Compare),
+    ("/api/runs/{id}/export", Endpoint.Export),
+]
+
+@derive(std.Json)
+priv struct RunDetail { run: procscope.core.model.RunSummary, processes: Vec<procscope.core.model.ProcessInfo> }
+
+@derive(std.Json)
+priv struct ProcessSamples { processes: Vec<procscope.core.model.ProcessSeries> }
+
+@derive(std.Json)
+priv struct RunSamples { run: procscope.core.model.RunSummary, samples: procscope.core.model.Series }
+
+@derive(std.Json)
+priv struct CompareAnswer { a: RunSamples, b: RunSamples, table: Vec<procscope.core.model.StatRow> }
+
+/// A checked request.
+priv enum Question {
+    Runs { filter: procscope.store.RunFilter },
+    Run { id: i64 },
+    Samples { id: i64 },
+    ProcessSamples { id: i64, pid: Option<i32> },
+    Events { id: i64, kinds: Vec<procscope.core.model.EventKind> },
+    Logs { id: i64, filter: procscope.store.LogFilter },
+    Compare { a: i64, b: i64 },
+    Export { id: i64 },
+}
+
+/// Checks the parameters of a request for `endpoint`. `segment` is the `{id}` of its path and
+/// `raw_query` the text after `?`. The database is not touched before everything is valid.
+priv fn read_question(endpoint: Endpoint, segment: Option<str>, raw_query: [u8]) -> Question fails { ApiError } {
+    match endpoint {
+        .Runs => .Runs { filter: run_filter_of(raw_query)? },
+        .Run => .Run { id: plain_run_id(segment, raw_query)? },
+        .Samples => .Samples { id: plain_run_id(segment, raw_query)? },
+        .ProcessSamples => {
+            let id = run_id_of(segment)?
+            let pid = integer_of(parse_query(raw_query, ["pid"])?, "pid", std.i32.MIN.to_i64(), std.i32.MAX.to_i64())?
+            .ProcessSamples { id, pid: if pid is .Some(number) { .Some(number.to_i32()) } else { .None } }
+        }
+        .Events => {
+            let id = run_id_of(segment)?
+            .Events { id, kinds: event_kinds_of(parse_query(raw_query, ["kind"])?)? }
+        }
+        .Logs => {
+            let id = run_id_of(segment)?
+            .Logs { id, filter: log_filter_of(raw_query)? }
+        }
+        .Compare => {
+            let query = parse_query(raw_query, ["a", "b"])?
+            .Compare { a: required_run_id(query, "a")?, b: required_run_id(query, "b")? }
+        }
+        .Export => .Export { id: plain_run_id(segment, raw_query)? },
+    }
+}
+
+/// The run id of an endpoint that takes no parameters.
+priv fn plain_run_id(segment: Option<str>, raw_query: [u8]) -> i64 fails { ApiError } {
+    let _ = parse_query(raw_query, [])?
+    run_id_of(segment)?
+}
+
+priv fn run_filter_of(raw_query: [u8]) -> procscope.store.RunFilter fails { ApiError } {
+    let query = parse_query(raw_query, ["app", "tag", "branch", "commit", "from_ms", "to_ms", "limit"])?
+    let limit = count_of(query, "limit", std.u32.MAX.to_u64())? ?? DEFAULT_RUN_LIMIT
+    procscope.store.RunFilter {
+        app: text_of(query, "app"), tag: text_of(query, "tag"), branch: text_of(query, "branch"),
+        commit: text_of(query, "commit"), from_ms: time_of(query, "from_ms")?, to_ms: time_of(query, "to_ms")?,
+        limit: .Some(limit.to_u32()),
+    }
+}
+
+priv fn log_filter_of(raw_query: [u8]) -> procscope.store.LogFilter fails { ApiError } {
+    let query = parse_query(raw_query, ["from_ms", "to_ms", "stream", "q", "limit"])?
+    procscope.store.LogFilter {
+        from_ms: time_of(query, "from_ms")?, to_ms: time_of(query, "to_ms")?, stream: stream_of(query)?,
+        q: text_of(query, "q"), limit: .Some(count_of(query, "limit", std.u32.MAX.to_u64())? ?? DEFAULT_LOG_LIMIT),
+    }
+}
+
+/// A time in milliseconds. SQLite has no integer above the largest `i64`.
+priv fn time_of(query: Query, name: str) -> Option<u64> fails { ApiError } { count_of(query, name, std.i64.MAX.to_u64())? }
+
+/// Answers `question` from the database at `database`.
+priv fn answer_question(database: str, question: Question) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError }
+{
+    // Opening a database that is missing would create it, and this server only reads.
+    if !is_file(database) { fail .Internal { detail: "the database $database does not exist" } }
+    let store = procscope.store.Store.open(database) catch { error => fail storage_error(error) }
+    defer procscope.store.Store.close(move store)
+    json_response(200, document_for(mut store, question)?)?
+}
+
+/// Whether `path` names an existing file, following links.
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(metadata) => metadata.kind is .File,
+        .Err(_) => false,
+    }
+}
+
+priv fn document_for(mut store: procscope.store.Store, question: Question) -> std.Result<str, ApiError>
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    let answer = try {
+        match question {
+            .Runs(filter) => std.json.encode(store.list_runs(filter)?),
+            .Run(id) => std.json.encode(RunDetail { run: store.get_run(id)?, processes: store.run_processes(id)? }),
+            .Samples(id) => std.json.encode(store.tree_series(id)?),
+            .ProcessSamples { id, pid } => std.json.encode(ProcessSamples { processes: store.process_series(id, pid)? }),
+            .Events { id, kinds } => std.json.encode(store.events(id, kinds)?),
+            .Logs { id, filter } => std.json.encode(store.logs(id, filter)?),
+            .Compare { a, b } => std.json.encode(compare_answer(load_comparison(mut store, a, b)?)),
+            .Export(id) => return exported(mut store, id),
+        }
+    }
+    match move answer {
+        .Ok(document) => .Ok(document),
+        .Err(error) => .Err(storage_error(error)),
+    }
+}
+
+priv fn exported(mut store: procscope.store.Store, id: i64) -> std.Result<str, ApiError>
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    match move (try export_document(mut store, id)) {
+        .Ok(document) => .Ok(document),
+        .Err(.Store(cause)) => .Err(storage_error(cause)),
+        .Err(.Format(cause)) => .Err(.Internal { detail: "$cause" }),
+    }
+}
+
+priv fn compare_answer(move comparison: Comparison) -> CompareAnswer {
+    let Comparison { a, b, table } = move comparison
+    CompareAnswer { a: RunSamples { run: a.run, samples: a.samples }, b: RunSamples { run: b.run, samples: b.samples }, table }
+}

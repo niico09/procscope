@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks the built `procscope` binary where separate processes matter: exit codes, signals, two live
-# runs at once and marks between processes. `blood test` builds no binary, so cli_tests.blood runs
+# runs at once, marks between processes and the `ui` server. `blood test` builds no binary, so cli_tests.blood runs
 # the same commands inside the test process and this script covers the rest.
 #
 # Usage, from the workspace root:
@@ -70,6 +70,37 @@ for name in b c; do
     expect "database $name can be exported" 0 "$(exit_code "$binary" export 1 --db "$root/$name.db" --out "$root/$name.json")"
     expect "database $name holds only its mark" "only in $name" "$(command grep -o 'only in .' "$root/$name.json")"
 done
+
+# Starts `ui` on a free port and sets $server to its pid and $url to its address.
+start_ui() {
+    "$binary" ui --db "$root/b.db" --port 0 >"$root/ui" 2>"$root/err" &
+    server=$!
+    for _ in $(seq 500); do
+        url=$(command grep -o 'http://127.0.0.1:[0-9]*/' "$root/ui") && return 0
+        sleep 0.01
+    done
+    return 1
+}
+for signal in INT:130 TERM:143; do
+    name=${signal%:*}
+    start_ui || expect "ui prints its address" yes no
+    if [[ $name == INT ]]; then
+        port=${url##*:}; port=${port%/}
+        expect "a busy port gives 1" 1 "$(exit_code "$binary" ui --db "$root/b.db" --port "$port")"
+        expect "a busy port is explained" \
+            "error: failed to listen on 127.0.0.1:$port: Address already in use (os error 98)" "$(<"$root/err")"
+        if command -v curl >"$root/out"; then
+            curl -s "${url}api/runs/1/export" >"$root/served.json"
+            expect "the API exports what the command does" "$(<"$root/b.json")" "$(<"$root/served.json")"
+            expect "a foreign Host is refused" 403 "$(curl -s -o "$root/out" -w '%{http_code}' -H 'Host: evil.example' "$url")"
+        fi
+    fi
+    kill -s "$name" "$server"
+    wait "$server"
+    expect "SIG$name ends ui" "${signal#*:}" $?
+done
+expect "ui needs an existing database" 1 "$(exit_code "$binary" ui --db "$root/none.db")"
+expect "ui creates no database" no "$([[ -e "$root/none.db" ]] && echo yes || echo no)"
 
 if ((failures > 0)); then echo "$failures failed; files kept in $root"; exit 1; fi
 rm -r -- "$root"

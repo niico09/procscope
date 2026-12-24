@@ -114,3 +114,13 @@ pub fn compare_runs(
         stat_row(.PeakCount, peak_stats(peaks_a), peak_stats(peaks_b)),
     ]
 }
+
+/// The event kinds that count as peaks, in display order.
+pub fn alert_kinds() -> Vec<procscope.core.model.EventKind> {
+    [kind for kind in procscope.core.model.EVENT_KINDS if kind.is_alert()]
+}
+
+/// How many of `events` there are for each kind of `alert_kinds`, in that order.
+pub fn peaks_by_kind(events: [procscope.core.model.Event]) -> Vec<u64> {
+    [[event.id for event in events if event.kind == kind].len() for kind in alert_kinds()]
+}

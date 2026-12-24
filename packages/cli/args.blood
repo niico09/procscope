@@ -15,6 +15,8 @@ priv enum Invocation {
     Record { options: SamplingOptions, target: RecordTarget },
     /// Work with runs that exist already. `db` is the explicit database path.
     Inspect { db: Option<str>, query: Query },
+    /// Serve the web page. `db` is the explicit database path.
+    Serve { db: Option<str>, port: u16 },
 }
 
 /// What `run` and `attach` have in common.
@@ -373,14 +375,16 @@ priv fn checked_value(spec: CommandSpec, shown: str, kind: ValueKind, words: Vec
             count: try { parse_interval(first)? } catch { error => fail invalid_value(first, shown, error.message) },
         },
         .Int64 => .Number { number: checked_integer(first, shown)? },
-        .Int32 => {
-            let number = checked_integer(first, shown)?
-            if number < std.i32.MIN.to_i64() || number > std.i32.MAX.to_i64() {
-                fail invalid_value(first, shown, "$number is not in ${std.i32.MIN}..=${std.i32.MAX}")
-            }
-            .Number { number }
-        }
+        .Int32 => .Number { number: ranged_integer(first, shown, std.i32.MIN.to_i64(), std.i32.MAX.to_i64())? },
+        .Port => .Number { number: ranged_integer(first, shown, 0, std.u16.MAX.to_i64())? },
     }
+}
+
+/// `text` as an integer between `min` and `max`.
+priv fn ranged_integer(text: str, shown: str, min: i64, max: i64) -> i64 fails { Stop } {
+    let number = checked_integer(text, shown)?
+    if number < min || number > max { fail invalid_value(text, shown, "$number is not in $min..=$max") }
+    number
 }
 
 priv fn all_digits(text: str) -> bool {
@@ -460,6 +464,7 @@ priv fn invocation_from(name: str, move db: Option<str>, arguments: Arguments) -
         }
         "mark" => .Inspect { db, query: .Mark { text: arguments.words(0)[0].clone(), run: arguments.number("run") } },
         "diff" => .Inspect { db, query: .Diff { run_a: arguments.run_id(0), run_b: arguments.run_id(1) } },
+        "ui" => .Serve { db, port: if arguments.number("port") is .Some(number) { number.to_u16() } else { DEFAULT_PORT } },
         _ => .Inspect { db, query: .Export { run_id: arguments.run_id(0), out: arguments.text("out") } },
     }
 }

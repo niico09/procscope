@@ -20,9 +20,10 @@ priv fn export_run(db: Option<str>, run_id: i64, out: Option<str>)
 priv fn read_export(path: str, run_id: i64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
     let store = open_database(path)?
     defer procscope.store.Store.close(move store)
-    let compact = store.export_run_json(run_id) catch { error => fail store_failure(error) }
-    let pretty = std.json.format_pretty(compact) catch { error => fail Failure.new("$error") }
-    "$pretty\n"
+    procscope.server.export_document(mut store, run_id) catch {
+        procscope.server.ExportError.Store { cause } => fail store_failure(cause),
+        procscope.server.ExportError.Format { cause } => fail Failure.new("$cause"),
+    }
 }
 
 /// Replaces the contents of `path`, creating its parent directories. `Fs.write` would rename a

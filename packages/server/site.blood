@@ -1,0 +1,101 @@
+/// Routing between the page, the API and the errors.
+namespace procscope.server
+
+/// Route id of `/`. Endpoints use the ids below it and assets the ones above.
+priv const ROOT_ROUTE: u32 = 1_000
+
+/// What one server serves.
+pub struct Site {
+    /// Path of the database. It must exist.
+    pub database: str,
+    pub assets: AssetBundle,
+}
+
+/// Answers the page from the reactor and hands the API to the workers.
+priv layer SiteExchange(site: Site, port: u16): http.Exchange needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for index in 0..ENDPOINTS.len { b.add_with_plan(.Get, ENDPOINTS[index].0, index.to_u32(), http.BodyPlan.Worker {})? }
+        b.add(.Get, "/", ROOT_ROUTE)?
+        for index in 0..asset_count(site.assets) {
+            b.add(.Get, asset_path(site.assets, index), ROOT_ROUTE + 1 + index.to_u32())?
+        }
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        match try check_origin(origin_of(req), port) {
+            .Ok(_) => .Proceed,
+            .Err(error) => .Reply(error_response(error)),
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(site_response(site, meta.route_id, meta.match_status, req))
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        for (name, value) in SECURITY_HEADERS { put_header(mut head, name, value) }
+        // The HTTP package gives an answer on a connection that stays open 30 seconds in total and
+        // would cut a long export to a slow reader. On one that ends with its answer, the limit
+        // counts from the last bytes the client took. Any endpoint can have a long answer.
+        if meta.route_id < ROOT_ROUTE { put_header(mut head, "Connection", "close") }
+    }
+}
+
+/// Answers the API on a worker thread, where a slow query does not hold up other connections.
+priv layer SiteWorker(site: Site): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(site_response(site, meta.route_id, meta.match_status, req))
+    }
+}
+
+priv fn origin_of(req: http.Request) -> Origin {
+    Origin {
+        host: req.header("Host"), path: std.text.from_utf8_lossy(req.path()), site: req.header("Sec-Fetch-Site"),
+        mode: req.header("Sec-Fetch-Mode"), destination: req.header("Sec-Fetch-Dest"),
+    }
+}
+
+/// The answer to one request that passed `check_origin`.
+priv fn site_response(site: Site, route: u32, status: u16, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let answered = try {
+        if route == http.NO_ROUTE { fail unmatched(status) }
+        if route < ROOT_ROUTE {
+            let question = read_question(ENDPOINTS[route.to_u64()].1, req.param(0), req.query())?
+            answer_question(site.database, question)?
+        } else {
+            asset_for(site.assets, route)?
+        }
+    }
+    match move answered {
+        .Ok(response) => response,
+        .Err(error) => error_response(error),
+    }
+}
+
+priv fn unmatched(status: u16) -> ApiError {
+    // Every path of this server is read-only, and the router answers HEAD wherever it has a GET.
+    if status == 405 { .WrongMethod { allow: "GET, HEAD" } } else { .NotFound { message: "there is nothing at this path" } }
+}
+
+priv fn asset_for(bundle: AssetBundle, route: u32) -> http.Response fails { ApiError } {
+    let index = if route == ROOT_ROUTE { index_position(bundle) } else { (route - ROOT_ROUTE - 1).to_u64() }
+    asset_response(bundle, index) ?? { fail .NotFound { message: "there is nothing at this path" } }
+}
+
+/// Where `/index.html` is in the bundle.
+priv fn index_position(bundle: AssetBundle) -> u64 {
+    for index in 0..asset_count(bundle) { if asset_path(bundle, index) == INDEX_PATH { return index } }
+    asset_count(bundle)
+}
+
+/// Adds a header that is known to be valid. If one ever were not, the answer must not leave without it.
+priv fn put_header(mut head: http.ResponseHead, name: str, value: str) needs { std.sys.Stdio } {
+    head = http.ResponseHead.with_header(move head, name, value) catch {
+        error => {
+            std.sys.Stdio.eprintln("error: the header $name cannot be sent: $error")
+            http.ResponseHead.new(500)
+        }
+    }
+}

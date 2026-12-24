@@ -1,0 +1,75 @@
+/// Answers: JSON documents, errors and the headers they share.
+namespace procscope.server
+
+priv const JSON_TYPE: str = "application/json; charset=utf-8"
+
+/// Largest document the server sends. A larger one is refused with an error, not cut.
+priv const MAX_DOCUMENT_BYTES: u64 = 1_073_741_824
+
+/// What the page may load. The dashboard is a WebAssembly module that its own scripts start, and
+/// its host adds a `<style>` element, so styles need 'unsafe-inline'. Scripts do not get it.
+priv const CONTENT_SECURITY_POLICY: str =
+    "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+/// Headers of every answer.
+priv const SECURITY_HEADERS: [(str, str); 4] = [
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Cross-Origin-Resource-Policy", "same-origin"),
+    ("Content-Security-Policy", CONTENT_SECURITY_POLICY),
+]
+
+/// Why a request has no result.
+priv enum ApiError {
+    BadRequest { message: str },
+    /// The request comes from somewhere that may not read this server.
+    Forbidden { message: str },
+    NotFound { message: str },
+    /// `allow` lists the methods the path accepts.
+    WrongMethod { allow: str },
+    /// `detail` is for the server's own terminal and never leaves it.
+    Internal { detail: str },
+}
+
+@derive(std.Json)
+priv struct ErrorBody { error: ErrorText }
+
+@derive(std.Json)
+priv struct ErrorText { code: str, message: str }
+
+priv fn bad_request(move message: str) -> ApiError { .BadRequest { message } }
+
+priv fn forbidden(move message: str) -> ApiError { .Forbidden { message } }
+
+/// A storage failure as the client may see it.
+priv fn storage_error(error: procscope.store.StoreError) -> ApiError {
+    if error is .RunNotFound { .. } { .NotFound { message: error.message() } } else { .Internal { detail: error.message() } }
+}
+
+/// `document`, which is JSON already.
+priv fn json_response(status: u16, move document: str) -> http.Response fails { ApiError } {
+    if document.len > MAX_DOCUMENT_BYTES { fail .Internal { detail: "the answer has ${document.len} bytes, more than the limit" } }
+    json_text(status, move document)
+}
+
+priv fn json_text(status: u16, move document: str) -> http.Response {
+    http.Response.text(status, move document).with_content_type(JSON_TYPE).with_header("Cache-Control", "no-store")
+}
+
+/// The answer for `error`. Internal detail goes to standard error only.
+priv fn error_response(error: ApiError) -> http.Response needs { std.sys.Stdio } {
+    match error {
+        .BadRequest(message) => error_document(400, "bad_request", message),
+        .Forbidden(message) => error_document(403, "bad_request", message),
+        .NotFound(message) => error_document(404, "not_found", message),
+        .WrongMethod(allow) => error_document(405, "bad_request", "this path only answers $allow").with_header("Allow", allow),
+        .Internal(detail) => {
+            std.sys.Stdio.eprintln("error: request failed: $detail")
+            error_document(500, "internal", "the server could not read the recorded data")
+        }
+    }
+}
+
+priv fn error_document(status: u16, code: str, message: str) -> http.Response {
+    json_text(status, std.json.encode(ErrorBody { error: ErrorText { code: code.clone(), message: message.clone() } }))
+}

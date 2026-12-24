@@ -2,7 +2,7 @@
 ///
 /// The entry point reads the command line, provides the services the commands need and turns their
 /// result into an exit code: the target's own code for `run`, 128 plus the signal for an
-/// interrupted run, 1 for a failure and 2 for a mistake in the arguments.
+/// interrupted run or a stopped `ui`, 1 for a failure and 2 for a mistake in the arguments.
 namespace procscope.cli
 
 priv const FAILURE_EXIT_CODE: u8 = 1
@@ -19,11 +19,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
     let finished = match invocation {
         .Record { options, target } => {
-            // The watcher opens before the task threads exist: a thread created earlier would not
-            // have the signals blocked, and SIGINT would end procscope instead of reaching it.
-            let signals = std.sys.Signals.open([.Int, .Term]) catch {
-                error => return report_outcome(.Err(io_context(error, "failed to install the SIGINT and SIGTERM handlers")))
-            }
+            let signals = watch_signals() catch { failure => return report_outcome(.Err(failure)) }
             // Only the commands that sample load the GPU library.
             let recorded = provide {
                 StderrLog(LogFilter.from_env()), std.os.Libc, std.sys.FsSys, std.sys.ProcSys, std.tasks.PoolTasks,
@@ -33,9 +29,24 @@ pub fn main() -> u8 needs { std.sys.Host } {
             let _ = try std.sys.Signals.close(move signals)
             recorded
         }
+        .Serve { db, port } => {
+            let signals = watch_signals() catch { failure => return report_outcome(.Err(failure)) }
+            let served = provide { std.tasks.PoolTasks } { try serve_ui(db, port, signals) }
+            // As above, the process is about to exit.
+            let _ = try std.sys.Signals.close(move signals)
+            served
+        }
         .Inspect { db, query } => provide { std.os.Libc, std.sys.FsSys } { try inspect(db, query) },
     }
     report_outcome(finished)
+}
+
+/// Takes over SIGINT and SIGTERM. This must happen before the task threads exist: a thread created
+/// earlier would not have the signals blocked, and SIGINT would end procscope instead of reaching it.
+priv fn watch_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { Failure } {
+    std.sys.Signals.open([.Int, .Term]) catch {
+        error => fail io_context(error, "failed to install the SIGINT and SIGTERM handlers")
+    }
 }
 
 /// Reports a failure and answers the exit code of the process.

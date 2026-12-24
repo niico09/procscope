@@ -58,7 +58,7 @@ priv struct Reply {
 priv fn run_cli(sandbox: Sandbox, directory: str, words: Vec<str>) -> Reply
     needs {
         std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Signals,
-        std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.Log, std.tasks.Tasks, procscope.gpu.Nvml,
+        std.sys.ProcSys, std.sys.Net, std.sys.Stdio, std.os.Libc, std.Log, std.tasks.Tasks, procscope.gpu.Nvml,
     }
     fails { std.sys.IoError }
 {
@@ -76,6 +76,12 @@ priv fn run_cli(sandbox: Sandbox, directory: str, words: Vec<str>) -> Reply
             let recorded = try record(options, target, surroundings, signals)
             std.sys.Signals.close(move signals)?
             recorded
+        }
+        .Serve { db, port } => {
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            let served = try serve_ui(db, port, signals)
+            std.sys.Signals.close(move signals)?
+            served
         }
         .Inspect { db, query } => try inspect(db, query),
     }
@@ -727,6 +733,38 @@ test "a signal finalizes the run and leaves the target alone" {
             assert run.ended_at_ms.is_some()
             assert !store.tree_series(run.id)?.t_ms.is_empty()
             assert std.sys.Fs.list(box.socket_dir)?.is_empty()
+        }
+    }
+}
+
+test "ui refuses a port in use and a path without recorded runs" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {
+            std.sys.Env.Fixed(environment(dir.path())?), std.sys.Stdio.Capture, std.Log.Null, std.os.Libc, std.sys.FsSys,
+            std.sys.ProcSys, std.tasks.PoolTasks, procscope.gpu.Nvml.Unavailable(.Uninitialized),
+        } {
+            let box = sandbox(dir.path())?
+            let missing = run_cli(box, dir.path(), ["ui", "--db", box.db.clone()])?
+            assert missing.code == 1
+            assert missing.message == "there is no database at ${box.db}; record a run first"
+            assert !exists(box.db)
+
+            write_file(box.db, "")?
+            let empty = run_cli(box, dir.path(), ["ui", "--db", box.db.clone()])?
+            assert empty.message == "${box.db} has no recorded runs"
+            assert std.sys.Fs.stat(box.db)?.len == 0
+            std.sys.Fs.remove(box.db)?
+
+            procscope.store.Store.close(procscope.store.Store.open(box.db)?)
+            let holder = procscope.server.Server.bind(0)?
+            let port = holder.port()
+            let busy = try run_cli(box, dir.path(), ["ui", "--db", box.db.clone(), "--port", "$port"])
+            procscope.server.Server.close(move holder)
+            let reply = busy?
+            assert reply.code == 1
+            assert reply.message == "failed to listen on 127.0.0.1:$port: Address already in use (os error 98)"
         }
     }
 }

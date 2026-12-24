@@ -1,0 +1,402 @@
+/// The API and the page, first without sockets and then over a real connection.
+namespace procscope.server
+
+priv const PORT: u16 = 4_747
+priv const HOST: str = "127.0.0.1:4747"
+
+priv fn run_named(app: str, started_at_ms: u64, move tag: Option<str>) -> procscope.core.model.RunMeta {
+    procscope.core.model.RunMeta {
+        id: .None, app: app.clone(), command: [app.clone(), "--flag"], tag, git_branch: .Some("main"), git_commit: .None,
+        mode: .Run, interval_ms: 250, started_at_ms, ended_at_ms: .None, exit_code: .None,
+    }
+}
+
+priv fn process(pid: i32, name: str) -> procscope.core.model.ProcessSample {
+    procscope.core.model.ProcessSample {
+        pid, ppid: 1, name: name.clone(), cmdline: "$name --secret", cpu_pct: 5.0, rss_bytes: 100, pss_bytes: 90, threads: 2,
+        fds: 3, gpu_pct: .None, vram_bytes: .None,
+    }
+}
+
+/// Stores one run with two samples of two processes, two events and three log lines.
+priv fn store_run(mut store: procscope.store.Store, meta: procscope.core.model.RunMeta, rss_bytes: u64) -> i64
+    needs { std.sys.Fs, std.sys.Clock } fails { procscope.store.StoreError }
+{
+    let run_id = store.create_run(meta)?
+    let writer = procscope.store.BatchWriter.new()
+    for t_ms in [0u64, 250] {
+        writer.push_sample(run_id, procscope.core.model.TreeSample {
+            t_ms, rss_bytes: rss_bytes + t_ms, pss_bytes: 50, cpu_pct: 10.0, gpu_pct: .None, vram_bytes: .None, threads: 4, fds: 6,
+        })
+        for sample in [process(10, "main"), process(11, "helper")] { writer.push_process_sample(run_id, t_ms, sample) }
+    }
+    for (t_ms, stream, line) in [
+        (0u64, procscope.core.model.LogStream.Stdout, "ready"), (100, procscope.core.model.LogStream.Stderr, "50% & más"),
+        (200, procscope.core.model.LogStream.Stdout, "done"),
+    ] {
+        writer.push_log(run_id, procscope.core.model.LogLine { t_ms, stream, pid: .None, line: line.clone() })
+    }
+    procscope.store.BatchWriter.finish(move writer, mut store)?
+    let _ = store.insert_events(run_id, [
+        procscope.core.model.NewEvent { kind: .SpikeRam, t_ms: 250, message: "ram spike" },
+        procscope.core.model.NewEvent { kind: .Mark, t_ms: 100, message: "a mark" },
+    ])?
+    store.finish_run(run_id, 2_000, .Some(0), .None)?
+    run_id
+}
+
+/// Creates a database at `path` with run 1, `editor`, and run 2, `viewer`.
+priv fn store_two_runs(path: str) needs { std.sys.Fs, std.sys.Clock } fails { procscope.store.StoreError } {
+    let store = procscope.store.Store.open(path)?
+    defer procscope.store.Store.close(move store)
+    let _ = store_run(mut store, run_named("editor", 1_000, .Some("base")), 1_000)?
+    let _ = store_run(mut store, run_named("viewer", 5_000, .None), 2_000)?
+}
+
+priv fn site_at(database: str) -> Site fails { AssetError } {
+    let page: [u8] = "<p>page</p>"
+    let code: [u8] = "\0asm"
+    let bundle = AssetBundle.new([
+        Asset { path: "/index.html", content_type: "text/html; charset=utf-8", bytes: [byte for byte in page] },
+        Asset { path: "/assets/app-1.wasm", content_type: "application/wasm", bytes: [byte for byte in code] },
+    ])?
+    Site { database: database.clone(), assets: bundle }
+}
+
+priv fn get(server: http.TestServer, target: str) -> http.TestRes needs { http.Exchange } {
+    server.call(http.TestReq.get(target).host(HOST))
+}
+
+/// The status and the error code of an answer.
+priv fn refusal(answer: http.TestRes) -> (u16, str) {
+    (answer.status, (try error_code(answer)).ok() ?? "not an error document")
+}
+
+priv fn error_code(answer: http.TestRes) -> str fails { std.Malformed, std.json.Bad, NotFound } {
+    json_of(answer)?.get("error")?.get("code")?.as_str() ?? "not text"
+}
+
+priv fn json_of(answer: http.TestRes) -> std.json.Value fails { std.Malformed, std.json.Bad } {
+    std.json.Value.parse(answer.body_text()?)?
+}
+
+/// How many items a JSON array has.
+priv fn length(array: std.json.Value) -> u64 {
+    let count: u64 = 0
+    while (try array.at(count)) is .Ok(_) { count += 1 }
+    count
+}
+
+priv fn ids_of(answer: http.TestRes) -> Vec<i64> fails { std.Malformed, std.json.Bad } {
+    [run.id for run in answer.json<Vec<procscope.core.model.RunSummary>>()?]
+}
+
+test "every endpoint answers from the database" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let database = "${dir.path()}/sessions.db"
+        store_two_runs(database)?
+        provide { SiteExchange(site_at(database)?, PORT) } {
+            let server = http.TestServer.new()?
+
+            let runs = get(server, "/api/runs")
+            assert runs.status == 200
+            assert runs.content_type() == .Some("application/json; charset=utf-8")
+            assert runs.header("Cache-Control") == .Some("no-store")
+            // Otherwise a slow reader would lose the end of a long answer.
+            assert runs.header("Connection") == .Some("close")
+            assert ids_of(runs)? == [2, 1]
+
+            let detail = json_of(get(server, "/api/runs/1"))?
+            assert detail.get("run")?.get("app")?.as_str() == .Some("editor")
+            assert detail.get("run")?.get("git_commit")?.is_null()
+            assert detail.get("run")?.get("alert_count")?.as_i64() == .Some(1)
+            assert length(detail.get("processes")?) == 2
+
+            let samples = get(server, "/api/runs/1/samples").json<procscope.core.model.Series>()?
+            assert samples.t_ms == [0, 250]
+            assert samples.rss_bytes == [.Some(1_000), .Some(1_250)]
+            assert samples.gpu_pct == [.None, .None]
+
+            let processes = json_of(get(server, "/api/runs/1/process-samples"))?
+            assert length(processes.get("processes")?) == 2
+            let helper = json_of(get(server, "/api/runs/1/process-samples?pid=11"))?
+            assert length(helper.get("processes")?) == 1
+            assert helper.get("processes")?.at(0)?.get("name")?.as_str() == .Some("helper")
+
+            let events = get(server, "/api/runs/1/events").json<Vec<procscope.core.model.Event>>()?
+            assert [event.t_ms for event in events] == [100, 250]
+            let spikes = get(server, "/api/runs/1/events?kind=spike_ram,spike_cpu").json<Vec<procscope.core.model.Event>>()?
+            assert [event.message.clone() for event in spikes] == ["ram spike"]
+
+            let logs = get(server, "/api/runs/1/logs").json<Vec<procscope.core.model.LogLine>>()?
+            assert [line.line.clone() for line in logs] == ["ready", "50% & más", "done"]
+        }
+    }
+}
+
+test "filters reach the queries and empty ones do not count" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let database = "${dir.path()}/sessions.db"
+        store_two_runs(database)?
+        provide { SiteExchange(site_at(database)?, PORT) } {
+            let server = http.TestServer.new()?
+            let expected: Vec<(str, Vec<i64>)> = [
+                ("app=EDIT", [1]), ("tag=as", [1]), ("branch=main", [2, 1]), ("commit=abc", []), ("from_ms=1001", [2]),
+                ("to_ms=1000", [1]), ("limit=1", [2]), ("app=&tag=&branch=&commit=&from_ms=&to_ms=&limit=", [2, 1]),
+                ("app=%65ditor", [1]),
+            ]
+            for (query, ids) in expected { assert ids_of(get(server, "/api/runs?$query"))? == ids }
+
+            let lines: Vec<(str, Vec<str>)> = [
+                ("stream=stderr", ["50% & más"]), ("from_ms=100&to_ms=200", ["50% & más", "done"]), ("limit=1", ["ready"]),
+                ("q=50%25+%26+m%C3%A1s", ["50% & más"]),
+            ]
+            for (query, texts) in lines {
+                let found = get(server, "/api/runs/1/logs?$query").json<Vec<procscope.core.model.LogLine>>()?
+                assert [line.line.clone() for line in found] == texts
+            }
+        }
+    }
+}
+
+test "the list and the logs are limited unless the request says otherwise" {
+    let .Runs(filter) = read_question(.Runs, .None, "")? else { assert false; return }
+    assert filter.limit == .Some(200)
+    let .Logs { filter: lines, .. } = read_question(.Logs, .Some("1"), "")? else { assert false; return }
+    assert lines.limit == .Some(1_000)
+    let .Logs { filter: more, .. } = read_question(.Logs, .Some("1"), "limit=5000")? else { assert false; return }
+    assert more.limit == .Some(5_000)
+}
+
+test "compare and export give what the command line gives" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let database = "${dir.path()}/sessions.db"
+        store_two_runs(database)?
+        provide { SiteExchange(site_at(database)?, PORT) } {
+            let server = http.TestServer.new()?
+            let answer = json_of(get(server, "/api/compare?a=1&b=2"))?
+            assert answer.get("a")?.get("run")?.get("id")?.as_i64() == .Some(1)
+            assert length(answer.get("b")?.get("samples")?.get("t_ms")?) == 2
+            assert (try answer.get("a")?.get("peaks")) is .Err(_)
+
+            let store = procscope.store.Store.open(database)?
+            defer procscope.store.Store.close(move store)
+            let comparison = load_comparison(mut store, 1, 2)?
+            assert comparison.a.peaks == [1, 0, 0, 0, 0, 0]
+            assert std.json.encode(answer.get("table")?) == std.json.encode(std.json.Value.parse(std.json.encode(comparison.table))?)
+
+            let exported = get(server, "/api/runs/2/export")
+            assert exported.content_type() == .Some("application/json; charset=utf-8")
+            assert exported.body_text()? == export_document(mut store, 2)?
+        }
+    }
+}
+
+test "bad parameters are 400 and unknown runs are 404" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let database = "${dir.path()}/sessions.db"
+        store_two_runs(database)?
+        provide { SiteExchange(site_at(database)?, PORT) } {
+            let server = http.TestServer.new()?
+            for target in [
+                "/api/runs?limit=x", "/api/runs?limit=-1", "/api/runs?limit=4294967296", "/api/runs?limit=+5",
+                "/api/runs?from_ms=1.5", "/api/runs?to_ms=9223372036854775808", "/api/runs?app=%ff",
+                "/api/runs?app=a&app=b", "/api/runs?aplication=x", "/api/runs/abc", "/api/runs/9223372036854775808",
+                "/api/runs/1?x=1", "/api/runs/1/process-samples?pid=2147483648", "/api/runs/1/events?kind=mark,nope",
+                "/api/runs/1/events?kind=mark,", "/api/runs/1/logs?stream=stdin", "/api/compare", "/api/compare?a=1",
+                "/api/compare?a=1&b=", "/api/compare?a=1&b=two",
+            ] {
+                assert refusal(get(server, target)) == (400, "bad_request")
+            }
+            // The HTTP package refuses a malformed target itself, before any of this code runs.
+            let malformed = get(server, "/api/runs?app=%zz")
+            assert malformed.status == 400
+            assert malformed.body_text()? == "Bad Request\n"
+            for target in [
+                "/api/runs/9", "/api/runs/-1", "/api/runs/9/samples", "/api/runs/9/process-samples", "/api/runs/9/events",
+                "/api/runs/9/logs", "/api/runs/9/export", "/api/compare?a=1&b=9", "/api", "/api/", "/api/nope", "/api/runs/1/nope",
+            ] {
+                assert refusal(get(server, target)) == (404, "not_found")
+            }
+        }
+    }
+}
+
+test "a storage failure shows no detail to the client and creates no file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let missing = "${dir.path()}/missing.db"
+        provide { std.sys.Stdio.Capture } {
+            provide { SiteExchange(site_at(missing)?, PORT) } {
+                let answer = get(http.TestServer.new()?, "/api/runs")
+                assert refusal(answer) == (500, "internal")
+                assert !answer.body_text()?.contains(dir.path())
+            }
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("missing.db")
+        }
+        assert !is_file(missing)
+    }
+}
+
+test "only the listed assets are served" {
+    provide { std.sys.Host, SiteExchange(site_at("/nonexistent.db")?, PORT) } {
+        let server = http.TestServer.new()?
+        for target in ["/", "/index.html"] {
+            let page = get(server, target)
+            assert page.status == 200
+            assert page.content_type() == .Some("text/html; charset=utf-8")
+            assert page.body_text()? == "<p>page</p>"
+        }
+        let module = get(server, "/assets/app-1.wasm")
+        assert module.content_type() == .Some("application/wasm")
+        assert module.body_text()? == "\0asm"
+        for target in ["/runs/1", "/assets/", "/assets/../index.html", "/%2e%2e/etc/passwd", "/..%2f..%2fetc/passwd", "/etc/passwd"] {
+            assert refusal(get(server, target)).0 >= 400
+        }
+    }
+}
+
+test "every answer has the security headers and none allows other origins" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, SiteExchange(site_at("/nonexistent.db")?, PORT) } {
+        let server = http.TestServer.new()?
+        let answers = [
+            get(server, "/"), get(server, "/api/runs"), get(server, "/nope"), server.get("/"),
+            server.call(http.TestReq.post("/api/runs").host(HOST)),
+        ]
+        for answer in answers {
+            for (name, value) in SECURITY_HEADERS { assert answer.header(name) == .Some(value) }
+            assert !answer.has_header("Access-Control-Allow-Origin")
+        }
+        assert CONTENT_SECURITY_POLICY.contains("script-src 'self' 'wasm-unsafe-eval';")
+    }
+}
+
+test "other methods are refused in the same shape" {
+    provide { std.sys.Host, SiteExchange(site_at("/nonexistent.db")?, PORT) } {
+        let server = http.TestServer.new()?
+        for request in [
+            http.TestReq.post("/api/runs"), http.TestReq.delete("/api/runs/1"), http.TestReq.put("/"), http.TestReq.options("/api/runs"),
+        ] {
+            let answer = server.call(request.clone().host(HOST))
+            assert refusal(answer) == (405, "bad_request")
+            assert answer.header("Allow") == .Some("GET, HEAD")
+        }
+        assert server.call(http.TestReq.head("/").host(HOST)).status == 200
+    }
+}
+
+test "requests for another host are refused on every path" {
+    provide { std.sys.Host, SiteExchange(site_at("/nonexistent.db")?, PORT) } {
+        let server = http.TestServer.new()?
+        for host in ["127.0.0.1:4747", "localhost:4747", "LocalHost:4747", "[::1]:4747"] {
+            assert server.call(http.TestReq.get("/").host(host)).status == 200
+        }
+        for host in ["evil.example:4747", "127.0.0.1", "localhost:80", "127.0.0.1:47470", "localhost.evil.example:4747", "0.0.0.0:4747"] {
+            for target in ["/", "/api/runs", "/nope"] {
+                assert refusal(server.call(http.TestReq.get(target).host(host))) == (403, "bad_request")
+            }
+        }
+    }
+}
+
+/// The status of a request with these `Sec-Fetch-Site`, `-Mode` and `-Dest` headers.
+priv fn fetch_status(server: http.TestServer, target: str, site: str, mode: str, destination: str) -> u16 needs { http.Exchange } {
+    let request = http.TestReq.get(target).host(HOST).header("Sec-Fetch-Site", site).header("Sec-Fetch-Mode", mode)
+    server.call(request.header("Sec-Fetch-Dest", destination)).status
+}
+
+test "requests from another site are refused, except opening the page" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, SiteExchange(site_at("/nonexistent.db")?, PORT) } {
+        let server = http.TestServer.new()?
+        assert fetch_status(server, "/", "cross-site", "navigate", "document") == 200
+        assert fetch_status(server, "/", "cross-site", "navigate", "iframe") == 403
+        assert fetch_status(server, "/", "cross-site", "no-cors", "image") == 403
+        assert fetch_status(server, "/api/runs", "cross-site", "navigate", "document") == 403
+        assert fetch_status(server, "/api/runs", "cross-site", "cors", "empty") == 403
+        assert fetch_status(server, "/assets/app-1.wasm", "cross-site", "no-cors", "script") == 403
+        // The database is missing, so 500 shows that these requests were let through.
+        assert fetch_status(server, "/api/runs", "same-origin", "cors", "empty") == 500
+        assert fetch_status(server, "/api/runs", "none", "navigate", "document") == 500
+    }
+}
+
+priv fn file(path: str) -> Asset { Asset { path: path.clone(), content_type: "text/plain", bytes: [] } }
+
+test "a bundle refuses paths it could not serve" {
+    assert (try AssetBundle.new([])) is .Err(.MissingIndex)
+    assert (try AssetBundle.new([file("/index.html"), file("/index.html")])) is .Err(.Duplicate(_))
+    for path in ["", "/", "app.js", "/api", "/api/runs", "/a//b", "/a/", "/../b", "/.env", "/{x}", "/a b", "/a%20b", "/a?b"] {
+        assert (try AssetBundle.new([file("/index.html"), file(path)])) is .Err(.BadPath(_))
+    }
+    let _ = AssetBundle.new([file("/index.html"), file("/assets/app-1.wasm")])?
+}
+
+/// Sends `request` over a new connection and answers everything the server sends until it closes.
+priv fn exchange_over_socket(port: u16, request: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    let connection = std.sys.Net.connect(address, .None)?
+    defer std.sys.Net.close_quiet(move connection)
+    std.sys.Net.send(connection, request)?
+    let received = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(connection, mut received, 65_536)? > 0 {}
+    std.text.from_utf8_lossy(received.view_of())
+}
+
+priv fn closing_get(target: str, host: str) -> str { "GET $target HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n" }
+
+/// Uses the server on `port` like a browser would and then sends it SIGTERM.
+priv fn visit(port: u16) -> Vec<str> needs { std.sys.Net, std.sys.Signals.TestControl } fails { std.sys.IoError } {
+    defer std.sys.Signals.Test.inject(.Term)
+    let own = "127.0.0.1:$port"
+    // A client that never finishes its request must not hold up the others.
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    let slow = std.sys.Net.connect(address, .None)?
+    defer std.sys.Net.close_quiet(move slow)
+    std.sys.Net.send(slow, "GET /api/runs HTTP/1.1\r\nHo")?
+    let answers: Vec<str> = []
+    for request in [closing_get("/", own), closing_get("/api/runs", own), closing_get("/api/runs", "evil.example")] {
+        answers.push(exchange_over_socket(port, request)?)
+    }
+    answers
+}
+
+test "the server answers over a socket, refuses a busy port and stops on a signal" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let database = "${dir.path()}/sessions.db"
+        store_two_runs(database)?
+        provide { std.sys.Signals.Test, std.tasks.PoolTasks } {
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer { let _ = try std.sys.Signals.close(move signals) }
+            let site = site_at(database)?
+            let server = Server.bind(0)?
+            let port = server.port()
+            assert server.url() == "http://127.0.0.1:$port/"
+            match move (try Server.bind(port)) {
+                .Ok(second) => { Server.close(move second); assert false }
+                .Err(_) => {}
+            }
+            let (ended_by, answers) = scope {
+                let visitor = fork { visit(port)? }
+                let served = try Server.serve(move server, site, signals)
+                (served, std.tasks.Task.join(move visitor))
+            }
+            assert ended_by is .Ok(.Term)
+            let texts = answers?
+            assert texts[0].starts_with("HTTP/1.1 200 OK\r\n") && texts[0].ends_with("<p>page</p>")
+            assert texts[1].starts_with("HTTP/1.1 200 OK\r\n") && texts[1].contains("\"app\":\"viewer\"")
+            assert texts[1].contains("\r\nX-Content-Type-Options: nosniff\r\n")
+            assert texts[2].starts_with("HTTP/1.1 403 Forbidden\r\n")
+        }
+    }
+}

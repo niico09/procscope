@@ -52,3 +52,32 @@ test "intervals follow humantime and stay between 200 and 500 ms" {
     assert parse_interval("500ms")? == 500_000_000
     for bad in ["", "250", "ms", "199ms", "501ms", "1s", "250 parsecs"] { assert (try parse_interval(bad)) is .Err(_) }
 }
+
+test "ui listens on port 4747 unless another one is given" {
+    let .Serve { db, port } = parsed(["ui"])? else { assert false; return }
+    assert db.is_none() && port == 4_747
+    let .Serve { db: given, port: other } = parsed(["--db", "x.db", "ui", "--port", "0"])? else { assert false; return }
+    assert given == .Some("x.db") && other == 0
+    assert refusal(["ui", "--port", "65536"]).text.starts_with(
+        "error: invalid value '65536' for '--port <PORT>': 65536 is not in 0..=65535\n",
+    )
+    assert refusal(["ui", "--port", "http"]).code == 2
+    assert refusal(["ui", "--host", "0.0.0.0"]).text.starts_with("error: unexpected argument '--host' found\n")
+}
+
+test "help lists ui after the other commands" {
+    assert refusal(["--help"]).text.contains(
+        "  export  Export a recorded run as JSON\n  ui      Serve the local web dashboard\n  help    ",
+    )
+    assert refusal(["ui", "--help"]).text == """
+        Serve the local web dashboard
+
+        Usage: procscope ui [OPTIONS]
+
+        Options:
+              --db <PATH>    Path to the SQLite database
+              --port <PORT>  Port on 127.0.0.1; 0 picks a free one [default: 4747]
+          -h, --help         Print help
+
+        """
+}

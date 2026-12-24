@@ -10,7 +10,7 @@ priv const HELP_HINT: str = "For more information, try '--help'."
 
 /// How an argument's text is checked while the command line is read.
 @derive(std.Eq, Copy)
-priv enum ValueKind { Text, Path, Interval, Int32, Int64 }
+priv enum ValueKind { Text, Path, Interval, Int32, Int64, Port }
 
 /// An option that takes one value.
 priv struct OptionSpec {
@@ -128,8 +128,23 @@ priv fn export_spec() -> CommandSpec {
     }
 }
 
+priv fn ui_spec() -> CommandSpec {
+    CommandSpec {
+        name: "ui", about: "Serve the local web dashboard",
+        options: [
+            db_option(),
+            OptionSpec {
+                long: "port", value_name: "PORT", kind: .Port, help: "Port on 127.0.0.1; 0 picks a free one [default: 4747]",
+            },
+        ],
+        positionals: [], one_of: [],
+    }
+}
+
 /// Every command, in help order.
-priv fn command_specs() -> Vec<CommandSpec> { [run_spec(), attach_spec(), mark_spec(), diff_spec(), export_spec()] }
+priv fn command_specs() -> Vec<CommandSpec> {
+    [run_spec(), attach_spec(), mark_spec(), diff_spec(), export_spec(), ui_spec()]
+}
 
 priv const HELP_ABOUT: str = "Print this message or the help of the given subcommand(s)"
 priv const HELP_USAGE: str = "Usage: procscope help [COMMAND]..."
