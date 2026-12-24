@@ -1,0 +1,313 @@
+/// Runtime access to NVIDIA's NVML library.
+///
+/// `Nvml` is the seam between procscope and the driver: `Nvml.Live` loads the library with
+/// `dlopen` when it is provided and unloads it when that scope ends, so no NVML symbol is linked
+/// at build time. A missing driver never fails the `provide`: `Nvml.load` reports it, and callers
+/// fall back to another backend. Tests provide their own layer.
+///
+/// Sources:
+/// - NVML API: <https://docs.nvidia.com/deploy/nvml-api/index.html>
+/// - Reference behavior: <https://docs.rs/nvml-wrapper/>
+namespace procscope.gpu
+
+/// Why an NVML call failed.
+@derive(std.Eq)
+pub enum NvmlError {
+    /// The library could not be loaded; holds the loader's message.
+    LibraryLoad(str),
+    /// The library lacks a function; holds the loader's message.
+    MissingSymbol(str),
+    Uninitialized,
+    InvalidArgument,
+    NotSupported,
+    NoPermission,
+    AlreadyInitialized,
+    NotFound,
+    InsufficientSize,
+    InsufficientPower,
+    DriverNotLoaded,
+    Timeout,
+    IrqIssue,
+    LibraryNotFound,
+    FunctionNotFound,
+    CorruptedInfoRom,
+    GpuLost,
+    ResetRequired,
+    OperatingSystem,
+    LibRmVersionMismatch,
+    InUse,
+    InsufficientMemory,
+    NoData,
+    VgpuEccNotSupported,
+    Unknown,
+    /// A return code this program does not know.
+    Unexpected(i32),
+}
+
+/// Human-readable description, worded like the `nvml-wrapper` crate.
+pub fn NvmlError.message(error: NvmlError) -> str {
+    match error {
+        .LibraryLoad(reason) => "a libloading error occurred: $reason",
+        .MissingSymbol(reason) => "function symbol failed to load: $reason",
+        .Uninitialized => "NVML was not first initialized with `Nvml::init()`",
+        .InvalidArgument => "a supplied argument was invalid",
+        .NotSupported => "the requested operation is not available on the target device",
+        .NoPermission => "the current user does not have permission to perform this operation",
+        .AlreadyInitialized => "NVML was already initialized",
+        .NotFound => "a query to find an object was unsuccessful",
+        .InsufficientSize => "an input argument is not large enough",
+        .InsufficientPower => "device's external power cables are not properly attached",
+        .DriverNotLoaded => "NVIDIA driver is not loaded",
+        .Timeout => "the provided timeout was reached",
+        .IrqIssue => "NVIDIA kernel detected an interrupt issue with a device",
+        .LibraryNotFound => "a shared library couldn't be found or loaded",
+        .FunctionNotFound => "a function couldn't be found in a shared library",
+        .CorruptedInfoRom => "the infoROM is corrupted",
+        .GpuLost => "device fell off the bus or has otherwise become inacessible",
+        .ResetRequired => "device requires a reset before it can be used again",
+        .OperatingSystem => "device control has been blocked by the operating system/cgroups",
+        .LibRmVersionMismatch => "RM detects a driver/library version mismatch",
+        .InUse => "operation cannot be performed because the GPU is currently in use",
+        .InsufficientMemory => "insufficient memory",
+        .NoData => "no data",
+        .VgpuEccNotSupported => "the requested vgpu operation is not available on the target device because ECC is enabled",
+        .Unknown => "an internal driver error occured",
+        .Unexpected(code) => "unexpected enum variant value: $code",
+    }
+}
+
+/// Handle of one GPU, valid while the `Nvml` layer that returned it is provided.
+@derive(Copy)
+pub struct NvmlDevice {
+    /// Address of the driver's device object.
+    handle: u64,
+}
+
+/// Which running-process list to read.
+@derive(Copy, std.Eq)
+pub enum NvmlProcessKind { Graphics, Compute }
+
+/// One process holding memory on a device.
+@derive(Copy)
+pub struct NvmlProcess {
+    /// Process identifier as NVML reports it.
+    pid: u32,
+    /// VRAM in bytes, absent when the driver cannot tell.
+    used_bytes: Option<u64>,
+}
+
+/// One per-process utilization sample.
+@derive(Copy)
+pub struct NvmlUtilizationSample {
+    /// Process identifier as NVML reports it.
+    pid: u32,
+    /// CPU timestamp in microseconds.
+    timestamp_us: u64,
+    /// SM (3D/compute) utilization percentage.
+    sm_util: u32,
+}
+
+/// The NVML calls procscope needs.
+pub shareable service Nvml {
+    /// Fails with the reason NVML is unusable; every other call requires this one to succeed.
+    fn load() fails { NvmlError };
+    /// Number of GPUs in the system.
+    fn device_count() -> u32 fails { NvmlError };
+    /// Handle of the GPU at `index`.
+    fn device_by_index(index: u32) -> NvmlDevice fails { NvmlError };
+    /// Device-wide GPU utilization percentage.
+    fn utilization_gpu(device: NvmlDevice) -> u32 fails { NvmlError };
+    /// Device-wide VRAM in use, in bytes.
+    fn memory_used(device: NvmlDevice) -> u64 fails { NvmlError };
+    /// Processes of one kind running on the device.
+    fn processes(device: NvmlDevice, kind: NvmlProcessKind) -> Vec<NvmlProcess> fails { NvmlError };
+    /// Utilization samples newer than `last_seen_us`.
+    fn process_utilization(device: NvmlDevice, last_seen_us: u64) -> Vec<NvmlUtilizationSample> fails { NvmlError };
+}
+
+/// `nvmlProcessInfo_v2_t`.
+@derive(Copy)
+@repr(C)
+priv struct RawProcess { pid: u32, used_gpu_memory: u64, gpu_instance_id: u32, compute_instance_id: u32 }
+
+/// `nvmlProcessUtilizationSample_t`.
+@derive(Copy)
+@repr(C)
+priv struct RawUtilizationSample { pid: u32, timestamp: u64, sm_util: u32, mem_util: u32, enc_util: u32, dec_util: u32 }
+
+/// C bridge that loads and calls NVML; see `nvml_shim.c`.
+pub shareable extern service NvmlSys {
+    priv fn last_error(mut buffer: [u8]) -> u64 = "ps_nvml_last_error";
+    priv fn open(path: std.ffi.CStr, mut library: u64) -> i32 = "ps_nvml_open";
+    priv fn close(library: u64) = "ps_nvml_close";
+    priv fn device_count(library: u64, mut count: u32) -> i32 = "ps_nvml_device_count";
+    priv fn device_by_index(library: u64, index: u32, mut device: u64) -> i32 = "ps_nvml_device_by_index";
+    priv fn utilization_gpu(library: u64, device: u64, mut gpu: u32) -> i32 = "ps_nvml_utilization_gpu";
+    priv fn memory_used(library: u64, device: u64, mut used: u64) -> i32 = "ps_nvml_memory_used";
+    priv fn processes(library: u64, device: u64, compute: i32, mut rows: [RawProcess], mut count: u32) -> i32 = "ps_nvml_processes";
+    priv fn process_utilization(library: u64, device: u64, last_seen: u64, mut rows: [RawUtilizationSample], mut count: u32) -> i32 = "ps_nvml_process_utilization";
+}
+
+/// Shim codes for loader failures; NVML's own codes are never negative.
+priv const LOAD_FAILED: i32 = -1
+priv const SYMBOL_MISSING: i32 = -2
+/// `NVML_ERROR_INSUFFICIENT_SIZE`, which a size query answers when there is anything to list.
+priv const INSUFFICIENT_SIZE: i32 = 7
+/// `NVML_VALUE_NOT_AVAILABLE` as NVML stores it in an unsigned 64-bit field.
+priv const VALUE_NOT_AVAILABLE: u64 = std.u64.MAX
+/// Extra process rows, in case processes start between the size query and the listing.
+priv const PROCESS_HEADROOM: u64 = 5
+
+/// The loaded library, or why it is unavailable (with a zero `handle`).
+priv struct NvmlLibrary { handle: u64, error: Option<NvmlError> }
+
+/// Maps an NVML or shim return code to its error; `loader_message` describes loader failures.
+priv fn nvml_error(code: i32, loader_message: str) -> NvmlError {
+    match code {
+        LOAD_FAILED => .LibraryLoad(loader_message.clone()),
+        SYMBOL_MISSING => .MissingSymbol(loader_message.clone()),
+        1 => .Uninitialized,
+        2 => .InvalidArgument,
+        3 => .NotSupported,
+        4 => .NoPermission,
+        5 => .AlreadyInitialized,
+        6 => .NotFound,
+        INSUFFICIENT_SIZE => .InsufficientSize,
+        8 => .InsufficientPower,
+        9 => .DriverNotLoaded,
+        10 => .Timeout,
+        11 => .IrqIssue,
+        12 => .LibraryNotFound,
+        13 => .FunctionNotFound,
+        14 => .CorruptedInfoRom,
+        15 => .GpuLost,
+        16 => .ResetRequired,
+        17 => .OperatingSystem,
+        18 => .LibRmVersionMismatch,
+        19 => .InUse,
+        20 => .InsufficientMemory,
+        21 => .NoData,
+        22 => .VgpuEccNotSupported,
+        999 => .Unknown,
+        _ => .Unexpected(code),
+    }
+}
+
+/// The message of the last loader failure on this thread.
+priv fn loader_message() -> str needs { NvmlSys } {
+    let buffer: [u8; 512] = [0; 512]
+    let length = NvmlSys.last_error(mut buffer)
+    std.text.from_utf8_lossy(buffer[0..length])
+}
+
+/// Fails with the error `code` stands for, unless it is success.
+priv fn check_nvml(code: i32) needs { NvmlSys } fails { NvmlError } {
+    if code == 0 { return }
+    let message = if code < 0 { loader_message() } else { "" }
+    fail nvml_error(code, message)
+}
+
+/// Number of rows a size query found: anything but "too small" means there is nothing to list.
+priv fn listed_size(code: i32, count: u32) -> u64 needs { NvmlSys } fails { NvmlError } {
+    if code == INSUFFICIENT_SIZE { return count.to_u64() }
+    check_nvml(code)?
+    0
+}
+
+/// Loads NVML from the driver's SONAME, which exists even without the unversioned development
+/// symlink, and then from the plain name; reports the second failure.
+priv fn open_nvml() -> NvmlLibrary needs { NvmlSys } {
+    let handle: u64 = 0
+    if NvmlSys.open(c"libnvidia-ml.so.1", mut handle) == 0 { return NvmlLibrary { handle, error: .None } }
+    let code = NvmlSys.open(c"libnvidia-ml.so", mut handle)
+    match try check_nvml(code) {
+        .Ok(_) => NvmlLibrary { handle, error: .None },
+        .Err(error) => NvmlLibrary { handle: 0, error: .Some(error) },
+    }
+}
+
+/// Shuts NVML down and unloads it, which does nothing when it was never loaded.
+priv fn close_nvml(library: NvmlLibrary) needs { NvmlSys } { NvmlSys.close(library.handle) }
+
+/// VRAM as an option: NVML reports a sentinel when the value is unavailable.
+priv fn available_bytes(raw: u64) -> Option<u64> { if raw == VALUE_NOT_AVAILABLE { .None } else { .Some(raw) } }
+
+priv fn list_processes(library: u64, device: u64, kind: NvmlProcessKind) -> Vec<NvmlProcess> needs { NvmlSys } fails { NvmlError } {
+    let compute: i32 = if kind == .Compute { 1 } else { 0 }
+    let rows: Vec<RawProcess> = []
+    let count: u32 = 0
+    let size = listed_size(NvmlSys.processes(library, device, compute, mut rows, mut count), count)?
+    if size == 0 { return [] }
+    for _ in 0..size + PROCESS_HEADROOM {
+        rows.push(RawProcess { pid: 0, used_gpu_memory: 0, gpu_instance_id: 0, compute_instance_id: 0 })
+    }
+    check_nvml(NvmlSys.processes(library, device, compute, mut rows, mut count))?
+    rows.truncate(count.to_u64())
+    [NvmlProcess { pid: row.pid, used_bytes: available_bytes(row.used_gpu_memory) } for row in rows]
+}
+
+priv fn list_utilization(library: u64, device: u64, last_seen_us: u64) -> Vec<NvmlUtilizationSample> needs { NvmlSys } fails { NvmlError } {
+    let rows: Vec<RawUtilizationSample> = []
+    let count: u32 = 0
+    let size = listed_size(NvmlSys.process_utilization(library, device, 0, mut rows, mut count), count)?
+    if size == 0 { return [] }
+    for _ in 0..size {
+        rows.push(RawUtilizationSample { pid: 0, timestamp: 0, sm_util: 0, mem_util: 0, enc_util: 0, dec_util: 0 })
+    }
+    check_nvml(NvmlSys.process_utilization(library, device, last_seen_us, mut rows, mut count))?
+    rows.truncate(count.to_u64())
+    [NvmlUtilizationSample { pid: row.pid, timestamp_us: row.timestamp, sm_util: row.sm_util } for row in rows]
+}
+
+/// Handle of the loaded library, or the reason there is none.
+priv fn NvmlLibrary.loaded(library: NvmlLibrary) -> u64 fails { NvmlError } {
+    if library.error is .Some(error) { fail error.clone() }
+    library.handle
+}
+
+/// The driver's NVML library, loaded for as long as this layer is provided.
+pub layer Nvml.Live: Nvml needs { NvmlSys } {
+    let library: NvmlLibrary = open_nvml()
+    defer close_nvml(library)
+
+    fn load() fails { NvmlError } {
+        let _ = library.loaded()?
+    }
+    fn device_count() -> u32 fails { NvmlError } {
+        let count: u32 = 0
+        check_nvml(NvmlSys.device_count(library.loaded()?, mut count))?
+        count
+    }
+    fn device_by_index(index: u32) -> NvmlDevice fails { NvmlError } {
+        let handle: u64 = 0
+        check_nvml(NvmlSys.device_by_index(library.loaded()?, index, mut handle))?
+        NvmlDevice { handle }
+    }
+    fn utilization_gpu(device: NvmlDevice) -> u32 fails { NvmlError } {
+        let gpu: u32 = 0
+        check_nvml(NvmlSys.utilization_gpu(library.loaded()?, device.handle, mut gpu))?
+        gpu
+    }
+    fn memory_used(device: NvmlDevice) -> u64 fails { NvmlError } {
+        let used: u64 = 0
+        check_nvml(NvmlSys.memory_used(library.loaded()?, device.handle, mut used))?
+        used
+    }
+    fn processes(device: NvmlDevice, kind: NvmlProcessKind) -> Vec<NvmlProcess> fails { NvmlError } {
+        list_processes(library.loaded()?, device.handle, kind)?
+    }
+    fn process_utilization(device: NvmlDevice, last_seen_us: u64) -> Vec<NvmlUtilizationSample> fails { NvmlError } {
+        list_utilization(library.loaded()?, device.handle, last_seen_us)?
+    }
+}
+
+/// NVML that fails every call with `error`, for tests and machines without the driver.
+pub layer Nvml.Unavailable(error: NvmlError): Nvml {
+    fn load() fails { NvmlError } { fail error.clone() }
+    fn device_count() -> u32 fails { NvmlError } { fail error.clone() }
+    fn device_by_index(_index: u32) -> NvmlDevice fails { NvmlError } { fail error.clone() }
+    fn utilization_gpu(_device: NvmlDevice) -> u32 fails { NvmlError } { fail error.clone() }
+    fn memory_used(_device: NvmlDevice) -> u64 fails { NvmlError } { fail error.clone() }
+    fn processes(_device: NvmlDevice, _kind: NvmlProcessKind) -> Vec<NvmlProcess> fails { NvmlError } { fail error.clone() }
+    fn process_utilization(_device: NvmlDevice, _last_seen_us: u64) -> Vec<NvmlUtilizationSample> fails { NvmlError } { fail error.clone() }
+}

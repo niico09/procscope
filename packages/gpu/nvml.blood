@@ -1,0 +1,150 @@
+/// NVIDIA NVML backend.
+///
+/// Per process, the backend combines the running graphics and compute lists for used VRAM and the
+/// process utilization samples for SM utilization since the previous timestamp. Device totals come
+/// from the utilization rates and memory info. The library itself sits behind the `Nvml` service.
+///
+/// Every NVML error degrades the affected metric to `.None` and logs a warning once per error
+/// category, so a permanently failing call does not spam the log on every sampling tick.
+///
+/// Sources:
+/// - NVML API: <https://docs.nvidia.com/deploy/nvml-api/index.html>
+/// - nvml-wrapper: <https://docs.rs/nvml-wrapper/>
+namespace procscope.gpu
+
+/// Log target of sampling warnings.
+priv const SAMPLING_LOG_TARGET: str = "procscope::gpu"
+
+/// NVIDIA backend over a runtime-loaded NVML library.
+pub struct NvmlGpuCollector {
+    /// Last process-utilization timestamp (microseconds) queried per device index.
+    priv last_timestamps: Map<u32, u64>,
+    /// Warning categories already emitted, to avoid per-tick log spam.
+    priv warned: Set<str>,
+}
+
+/// Builds a collector, failing with the reason when NVML is not available or cannot be
+/// initialized, so callers can degrade to another backend.
+pub fn NvmlGpuCollector.init() -> NvmlGpuCollector needs { Nvml } fails { NvmlError } {
+    Nvml.load()?
+    NvmlGpuCollector { last_timestamps: Map.new(), warned: Set.new() }
+}
+
+/// Samples every device and keeps the processes listed in `pids`.
+pub fn NvmlGpuCollector.sample(mut collector: NvmlGpuCollector, pids: [i32]) -> GpuSnapshot needs { Nvml, std.Log } {
+    let snapshot = GpuSnapshot.new()
+    let wanted: Set<i32> = Set.new()
+    for pid in pids { let _ = wanted.insert(pid) }
+
+    let device_count = try { Nvml.device_count()? } catch { error => {
+        warn_call_failed(mut collector.warned, "device_count", error)
+        return snapshot
+    } }
+    let device_gpu_values: Vec<f64> = []
+    for index in 0..device_count {
+        let device = try { Nvml.device_by_index(index)? } catch { error => {
+            warn_once(mut collector.warned, "device_by_index", "NVML device $index handle failed: ${error.message()}")
+            continue
+        } }
+        if collector.device_gpu_pct(device) is .Some(value) { device_gpu_values.push(value) }
+        snapshot.device_vram_bytes = sum_opt_u64(snapshot.device_vram_bytes, collector.device_vram(device))
+        collector.process_vram(device).for_each { pid, vram_bytes =>
+            if wanted.contains(pid) { add_process_metrics(mut snapshot.processes, pid, GpuProcessMetrics { vram_bytes }) }
+        }
+        collector.process_gpu_pct(index, device, wanted).for_each { pid, gpu_pct =>
+            add_process_metrics(mut snapshot.processes, pid, GpuProcessMetrics { gpu_pct: .Some(gpu_pct) })
+        }
+    }
+    snapshot.device_gpu_pct = mean_opt_f64(device_gpu_values)
+    snapshot.processes.retain { _, metrics => has_metrics(metrics) }
+    snapshot
+}
+
+priv fn NvmlGpuCollector.device_gpu_pct(mut collector: NvmlGpuCollector, device: NvmlDevice) -> Option<f64> needs { Nvml, std.Log } {
+    try { .Some(Nvml.utilization_gpu(device)?.to_f64()) } catch { error => {
+        warn_call_failed(mut collector.warned, "utilization_rates", error)
+        .None
+    } }
+}
+
+priv fn NvmlGpuCollector.device_vram(mut collector: NvmlGpuCollector, device: NvmlDevice) -> Option<u64> needs { Nvml, std.Log } {
+    try { .Some(Nvml.memory_used(device)?) } catch { error => {
+        warn_call_failed(mut collector.warned, "memory_info", error)
+        .None
+    } }
+}
+
+/// VRAM per process on one device, over both the graphics and compute lists.
+priv fn NvmlGpuCollector.process_vram(mut collector: NvmlGpuCollector, device: NvmlDevice) -> Map<i32, Option<u64>> needs { Nvml, std.Log } {
+    let merged: Map<i32, Option<u64>> = Map.new()
+    try { merge_process_memory_into(mut merged, process_memory_entries(Nvml.processes(device, .Graphics)?)) } catch { error => {
+        warn_call_failed(mut collector.warned, "running_graphics_processes", error)
+    } }
+    try { merge_process_memory_into(mut merged, process_memory_entries(Nvml.processes(device, .Compute)?)) } catch { error => {
+        warn_call_failed(mut collector.warned, "running_compute_processes", error)
+    } }
+    merged
+}
+
+/// SM utilization per wanted process on one device since the previous sample.
+priv fn NvmlGpuCollector.process_gpu_pct(mut collector: NvmlGpuCollector, index: u32, device: NvmlDevice, wanted: Set<i32>) -> Map<i32, f64> needs { Nvml, std.Log } {
+    let last_timestamp = collector.last_timestamps.lookup(index) ?? 0
+    let samples = try { Nvml.process_utilization(device, last_timestamp)? } catch { error => {
+        warn_call_failed(mut collector.warned, "process_utilization_stats", error)
+        return Map.new()
+    } }
+    let newest = last_timestamp
+    for sample in samples { newest = std.num.max(newest, sample.timestamp_us) }
+    collector.last_timestamps.insert(index, newest)
+    latest_process_utilization(utilization_entries(samples), wanted)
+}
+
+/// Logs a failed NVML call, once per call name.
+priv fn warn_call_failed(mut warned: Set<str>, call: str, error: NvmlError) needs { std.Log } {
+    warn_once(mut warned, call, "NVML $call failed: ${error.message()}")
+}
+
+priv fn warn_once(mut warned: Set<str>, key: str, message: str) needs { std.Log } {
+    if warned.insert(key.clone()) { std.Log.log(.Warn, SAMPLING_LOG_TARGET, message) }
+}
+
+/// An NVML pid as a process identifier, absent when it does not fit.
+priv fn checked_pid(pid: u32) -> Option<i32> { if pid > std.i32.MAX.to_u32() { .None } else { .Some(pid.to_i32()) } }
+
+priv fn process_memory_entries(processes: [NvmlProcess]) -> Vec<(i32, Option<u64>)> {
+    let entries: Vec<(i32, Option<u64>)> = []
+    for process in processes {
+        if checked_pid(process.pid) is .Some(pid) { entries.push((pid, process.used_bytes)) }
+    }
+    entries
+}
+
+priv fn utilization_entries(samples: [NvmlUtilizationSample]) -> Vec<(i32, u64, f64)> {
+    let entries: Vec<(i32, u64, f64)> = []
+    for sample in samples {
+        if checked_pid(sample.pid) is .Some(pid) { entries.push((pid, sample.timestamp_us, sample.sm_util.to_f64())) }
+    }
+    entries
+}
+
+/// Deduplicates processes reported by the graphics and compute lists on one device. Keeping the
+/// maximum used memory avoids double-counting a process that appears in both lists.
+priv fn merge_process_memory_into(mut target: Map<i32, Option<u64>>, entries: [(i32, Option<u64>)]) {
+    for entry in entries {
+        let known: Option<u64> = target.lookup(entry.0) ?? .None
+        target.insert(entry.0, max_opt_u64(known, entry.1))
+    }
+}
+
+/// Keeps only the latest SM utilization sample per requested PID on a single device. Samples for
+/// PIDs outside the tracked tree are discarded; on equal timestamps the later entry wins.
+priv fn latest_process_utilization(entries: [(i32, u64, f64)], wanted: Set<i32>) -> Map<i32, f64> {
+    let timestamps: Map<i32, u64> = Map.new()
+    let latest: Map<i32, f64> = Map.new()
+    for entry in entries {
+        if !wanted.contains(entry.0) || (timestamps.lookup(entry.0) ?? 0) > entry.1 { continue }
+        timestamps.insert(entry.0, entry.1)
+        latest.insert(entry.0, entry.2)
+    }
+    latest
+}

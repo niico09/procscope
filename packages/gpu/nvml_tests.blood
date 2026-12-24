@@ -1,0 +1,121 @@
+/// NVML merging, timestamps and degradation, with a fake `Nvml` layer instead of a driver.
+namespace procscope.gpu
+
+/// Log layer that keeps every message.
+priv layer std.Log.Recorder(messages: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        std.sync.Shared.with_mutex(messages) { mut kept => kept.push(msg.clone()) }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+/// Two GPUs. Device 1 has no memory info and no utilization samples, and device 0 only answers
+/// samples newer than the timestamp it is asked for.
+priv layer Nvml.TwoGpus: Nvml {
+    fn load() fails { NvmlError } {}
+    fn device_count() -> u32 fails { NvmlError } { 2 }
+    fn device_by_index(index: u32) -> NvmlDevice fails { NvmlError } { NvmlDevice { handle: index.to_u64() } }
+    fn utilization_gpu(device: NvmlDevice) -> u32 fails { NvmlError } { if device.handle == 0 { 40 } else { 60 } }
+    fn memory_used(device: NvmlDevice) -> u64 fails { NvmlError } { if device.handle == 0 { 5000 } else { fail .NotSupported } }
+    fn processes(device: NvmlDevice, kind: NvmlProcessKind) -> Vec<NvmlProcess> fails { NvmlError } {
+        let own: u64 = if kind == .Graphics { 100 } else { 300 }
+        [
+            NvmlProcess { pid: 10, used_bytes: .Some(own + device.handle) }
+            NvmlProcess { pid: 11, used_bytes: .None }
+            NvmlProcess { pid: 99, used_bytes: .Some(7) }
+            NvmlProcess { pid: std.u32.MAX, used_bytes: .Some(7) }
+        ]
+    }
+    fn process_utilization(device: NvmlDevice, last_seen_us: u64) -> Vec<NvmlUtilizationSample> fails { NvmlError } {
+        if device.handle == 1 { fail .NotFound }
+        if last_seen_us >= 900 { return [] }
+        [
+            NvmlUtilizationSample { pid: 10, timestamp_us: 800, sm_util: 25 }
+            NvmlUtilizationSample { pid: 10, timestamp_us: 700, sm_util: 90 }
+            NvmlUtilizationSample { pid: 99, timestamp_us: 900, sm_util: 50 }
+        ]
+    }
+}
+
+test "process memory deduplicates graphics and compute entries" {
+    let merged: Map<i32, Option<u64>> = Map.new()
+    merge_process_memory_into(mut merged, [(10, .Some(1000)), (10, .Some(2000)), (11, .None), (12, .Some(500))])
+
+    assert merged.get(10)? == .Some(2000)
+    assert merged.get(11)? == .None
+    assert merged.get(12)? == .Some(500)
+}
+
+test "utilization keeps latest sample for requested pids only" {
+    let wanted: Set<i32> = Set.new()
+    let _ = wanted.insert(10)
+    let _ = wanted.insert(12)
+    let result = latest_process_utilization(
+        [(10, 100, 5.0), (10, 200, 30.0), (10, 150, 99.0), (11, 200, 50.0), (12, 300, 0.0)],
+        wanted,
+    )
+
+    assert result.lookup(10) == .Some(30.0)
+    assert result.lookup(12) == .Some(0.0)
+    assert !result.contains(11)
+    assert result.len() == 2
+}
+
+test "warn_once records each category only once" {
+    let messages = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move messages)
+    let warned: Set<str> = Set.new()
+    provide { std.Log.Recorder(messages) } {
+        warn_once(mut warned, "device_count", "first")
+        warn_once(mut warned, "device_count", "second")
+        warn_once(mut warned, "memory_info", "third")
+    }
+    assert warned.len() == 2
+    assert warned.contains("device_count")
+    assert warned.contains("memory_info")
+    assert std.sync.Shared.with_mutex(messages, { mut kept => kept.clone() }) == ["first", "third"]
+}
+
+test "failing nvml loader degrades to noop without trapping" {
+    provide { Nvml.Unavailable(NvmlError.LibraryNotFound), std.sys.Fs.Empty, std.sys.Clock.Fixed, std.Log.Null } {
+        let collector = detect_gpu_collector_with("/nonexistent-proc", "/nonexistent-sys")
+        assert collector.name() == "noop"
+        let snapshot = collector.sample([42])
+        assert snapshot == GpuSnapshot.new()
+    }
+}
+
+test "sampling merges devices, degrades failed metrics and warns once" {
+    let messages = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move messages)
+    provide { Nvml.TwoGpus, std.Log.Recorder(messages) } {
+        let collector = NvmlGpuCollector.init()?
+        let first = collector.sample([10, 11])
+        assert first.device_gpu_pct == .Some(50.0)
+        assert first.device_vram_bytes == .Some(5000)
+        // The larger of the two lists per device (300 and 301), summed across devices.
+        assert first.processes.lookup(10) == .Some(GpuProcessMetrics { gpu_pct: .Some(25.0), vram_bytes: .Some(601) })
+        assert first.processes.len() == 1
+
+        // The newest timestamp of any process is remembered, so old samples are not reported again.
+        let second = collector.sample([10, 11])
+        assert second.processes.lookup(10) == .Some(GpuProcessMetrics { gpu_pct: .None, vram_bytes: .Some(601) })
+    }
+    assert std.sync.Shared.with_mutex(messages, { mut kept => kept.clone() }) == [
+        "NVML memory_info failed: the requested operation is not available on the target device",
+        "NVML process_utilization_stats failed: a query to find an object was unsuccessful",
+    ]
+}
+
+test "nvml codes and sentinels are decoded" {
+    assert available_bytes(std.u64.MAX) == .None
+    assert available_bytes(0) == .Some(0)
+    assert nvml_error(LOAD_FAILED, "no such file").message() == "a libloading error occurred: no such file"
+    assert nvml_error(SYMBOL_MISSING, "undefined symbol").message() == "function symbol failed to load: undefined symbol"
+    assert nvml_error(6, "") == .NotFound
+    assert nvml_error(9, "") == .DriverNotLoaded
+    assert nvml_error(999, "") == .Unknown
+    assert nvml_error(500, "") == .Unexpected(500)
+}
