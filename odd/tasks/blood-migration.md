@@ -1,0 +1,36 @@
+# Feature: migrate procscope to Blood
+
+Objective: replace the Rust implementation with Blood (https://blood-lang.org/) at behavior parity.
+Branch: `feat/blood-migration`. Delivery: `ask-on-risk`, strategy not chosen yet (push, PR and merge stay with the owner).
+Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `blood lint`, `blood test`.
+
+## Specs
+
+- **S1 (request).** "migra todo a blood https://blood-lang.org/"
+- **S2 (parity, derived).** The Rust code and its tests are the behavior reference: CLI commands, options, messages, exit codes, JSON export and SQLite schema stay the same. Databases written by the Rust binary must open in the Blood binary, and real `sqlite3` must read databases written by Blood.
+- **S3 (tests, derived).** Every Rust test is ported with its assertions, or listed in the Log with the reason it cannot be.
+- **S4 (repository rules, from `CLAUDE.md`).** `/proc` access is read-only; the profiled application is never signalled or modified; no external processes on the sampling path; GPU tests need no GPU; tests use temporary directories and databases.
+- **S5 (removal, derived).** The Rust crates are deleted only after S2 and S3 hold.
+- Assumption: `ui/` runs in the browser and stays TypeScript until the owner decides otherwise.
+
+## Tasks
+
+- [x] T1 (S1, S2) Workspace and `model`. Route: inline.
+- [ ] T2 (S2-S4) `procfs` and `tree`. Route: delegated (parallel).
+- [ ] T3 (S2-S4) `gpu` (NVML shim, amdgpu, no-op, composite). Route: delegated (parallel).
+- [ ] T4 (S2, S3) `anomaly` and `stats`. Route: delegated (parallel).
+- [ ] T5 (S2, S3) `store` on `bsqlite`. Route: delegated (parallel).
+- [ ] T6 (S2-S4) CLI: run, attach, mark, diff, export. Depends on T2-T5.
+- [ ] T7 (S2) Parity check between the Rust and Blood binaries, with overhead measured.
+- [ ] T8 (S5) Remove Rust, update README, `CLAUDE.md` and `docs/plan.md`.
+
+## Log
+
+- L1 (2026-12-24, owner, verbatim): "migra todo a blood https://blood-lang.org/"
+- Feasibility spike (Blood 0.0.22): read `/proc/self/stat` and `smaps_rollup`; NVML via `dlopen` in a C shim reported 1 device; the V1 schema was created in WAL mode through `bsqlite`; `sqlite3` returned `integrity_check` = ok and the same run-summary row.
+- Baseline before the port: `cargo test --workspace` passes 101 tests.
+- Risk: Blood is early pre-alpha with no backward compatibility before 1.0; the pinned toolchain contains it.
+- `gentle-ai` is not installed on this machine, so native review is unavailable; an independent verifier runs at the end instead.
+- T1: `blood check` ok, `blood test` 6 passed.
+
+Sources: https://blood-lang.org/, https://github.com/anomalyco/blood/tree/v0.0.22
