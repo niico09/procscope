@@ -1,0 +1,572 @@
+/// Opening, querying and reporting on recorded runs, through the public interface.
+namespace procscope.store_tests
+
+priv const MISSING_RUN: i64 = 9_999
+
+priv fn temp_dir() -> std.r#test.TempDir needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.r#test.TempDir.with_prefix("procscope-store")?
+}
+
+priv fn run_meta(app: str, tag: Option<str>, branch: Option<str>, commit: Option<str>, started_at_ms: u64) -> procscope.core.model.RunMeta {
+    procscope.core.model.RunMeta {
+        id: .None, app: app.clone(), command: [app.clone(), "--dev"], tag: tag.clone(), git_branch: branch.clone(),
+        git_commit: commit.clone(), mode: .Run, interval_ms: 250, started_at_ms, ended_at_ms: .None, exit_code: .None,
+    }
+}
+
+priv fn demo_meta() -> procscope.core.model.RunMeta { run_meta("demo", .None, .None, .None, 1_000) }
+
+priv fn tree_sample(t_ms: u64) -> procscope.core.model.TreeSample {
+    procscope.core.model.TreeSample {
+        t_ms, rss_bytes: 1_000 + t_ms, pss_bytes: 800 + t_ms, cpu_pct: 12.5, gpu_pct: .None, vram_bytes: .None,
+        threads: 4, fds: 10,
+    }
+}
+
+priv fn process_sample(pid: i32, ppid: i32, name: str) -> procscope.core.model.ProcessSample {
+    procscope.core.model.ProcessSample {
+        pid, ppid, name: name.clone(), cmdline: "$name --run", cpu_pct: 5.0, rss_bytes: 512, pss_bytes: 256,
+        threads: 2, fds: 3, gpu_pct: .None, vram_bytes: .None,
+    }
+}
+
+priv fn log_line(t_ms: u64, stream: procscope.core.model.LogStream, pid: Option<i32>, line: str) -> procscope.core.model.LogLine {
+    procscope.core.model.LogLine { t_ms, stream, pid, line: line.clone() }
+}
+
+priv fn event(kind: procscope.core.model.EventKind, t_ms: u64, message: str) -> procscope.core.model.NewEvent {
+    procscope.core.model.NewEvent { kind, t_ms, message: message.clone() }
+}
+
+priv fn run_ids(runs: Vec<procscope.core.model.RunSummary>) -> Vec<i64> { [run.id for run in runs] }
+
+priv fn times(lines: Vec<procscope.core.model.LogLine>) -> Vec<u64> { [line.t_ms for line in lines] }
+
+/// Runs a script on a connection of its own, outside the store.
+priv fn raw_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+/// Reads the first cell of a query as text on a connection of its own.
+priv fn raw_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(first) = rows.cell(0, 0) else { return "" }
+    match first {
+        .Int(number) => "$number",
+        .Text(bytes) => std.text.from_utf8_lossy(bytes),
+        .Null => "null",
+        _ => "other",
+    }
+}
+
+test "open enables WAL and runs versioned migrations" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("sessions.db")?
+        let run_id: i64 = 0
+        {
+            let store = procscope.store.Store.open(path)?
+            defer procscope.store.Store.close(move store)
+            assert std.text.ascii_lower_str(raw_text(path, "PRAGMA journal_mode")?) == "wal"
+            assert raw_text(path, "PRAGMA user_version")? == "1"
+            for table in ["runs", "samples", "process_samples", "events", "logs"] {
+                assert raw_text(path, "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '$table'")? == "1"
+            }
+            for index in ["idx_samples_run_t_ms", "idx_process_samples_run_t_ms", "idx_events_run_t_ms", "idx_logs_run_t_ms"] {
+                assert raw_text(path, "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = '$index'")? == "1"
+            }
+            run_id = store.create_run(demo_meta())?
+        }
+
+        // Reopening runs no migrations and preserves existing data.
+        {
+            let reopened = procscope.store.Store.open(path)?
+            defer procscope.store.Store.close(move reopened)
+            assert reopened.get_run(run_id)?.app == "demo"
+            assert raw_text(path, "PRAGMA user_version")? == "1"
+        }
+
+        // A database from a newer version is refused instead of downgraded.
+        raw_exec(path, "PRAGMA user_version = 2;")?
+        assert open_error(path) is .Some(.UnsupportedSchema { found: 2, supported: 1 })
+        assert raw_text(path, "PRAGMA user_version")? == "2"
+    }
+}
+
+/// The error of opening `path`, or nothing when it opens.
+priv fn open_error(path: str) -> Option<procscope.store.StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    match move (try procscope.store.Store.open(path)) {
+        .Ok(store) => {
+            procscope.store.Store.close(move store)
+            .None
+        }
+        .Err(error) => .Some(error),
+    }
+}
+
+test "open creates parent directories and rejects non-WAL databases" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("nested/dir/sessions.db")?
+        assert open_error(path) is .None
+        assert std.sys.Fs.exists(path)?
+        assert std.text.ascii_lower_str(raw_text(path, "PRAGMA journal_mode")?) == "wal"
+        let .Some(refused) = open_error(":memory:") else { assert false; return }
+        assert refused is .WalModeUnavailable(_)
+        assert refused.message() == "failed to enable WAL journal mode (got \"memory\")"
+    }
+}
+
+test "open refuses a file that is not a database and leaves it alone" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("notes.txt")?
+        let text = "not a database, just a long enough note. ".repeat(40)
+        std.sys.write_text(path, text)?
+        let .Some(refused) = open_error(path) else { assert false; return }
+        assert refused.message() == "sqlite error: file is not a database"
+        assert !refused.is_transient()
+        assert std.sys.Fs.read_text(path)? == text
+    }
+}
+
+test "default path resolves XDG_DATA_HOME and the home fallback" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let xdg = dir.join("xdg")?
+        let home = dir.join("home")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_DATA_HOME", xdg)
+            let no_create = procscope.store.default_path_without_create()?
+            assert no_create == std.path.join(xdg, "procscope/sessions.db")
+            assert !std.sys.Fs.exists(std.path.join(xdg, "procscope"))?
+            assert procscope.store.default_path()? == no_create
+            assert std.sys.Fs.list(std.path.join(xdg, "procscope"))?.is_empty()
+        }
+        let fallback = std.path.join(home, ".local/share/procscope/sessions.db")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            assert procscope.store.default_path()? == fallback
+            assert std.sys.Fs.list(std.path.join(home, ".local/share/procscope"))?.is_empty()
+            // Relative or empty XDG_DATA_HOME falls back to the home directory.
+            std.sys.Env.Test.set("XDG_DATA_HOME", "relative")
+            assert procscope.store.default_path()? == fallback
+            std.sys.Env.Test.set("XDG_DATA_HOME", "")
+            assert procscope.store.default_path()? == fallback
+        }
+        provide { std.sys.Env.Test } {
+            assert (try procscope.store.default_path()) is .Err(.NoDataDir)
+        }
+    }
+}
+
+test "list_runs applies every filter and computes summary fields" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = procscope.store.Store.open(dir.join("sessions.db")?)?
+        defer procscope.store.Store.close(move store)
+
+        let run1 = store.create_run(run_meta("Alpha App", .Some("Baseline"), .Some("main"), .Some("abc123"), 1_000))?
+        let meta2 = run_meta("Beta App", .Some("Optimized"), .Some("feature/login"), .Some("def456"), 2_000)
+        meta2.mode = .Attach
+        let run2 = store.create_run(meta2)?
+        let run3 = store.create_run(run_meta("Gamma App", .None, .Some("Main"), .Some("abc123"), 3_000))?
+        let run4 = store.create_run(run_meta("Delta Aplicación", .Some("baseline"), .None, .None, 4_000))?
+
+        // run1: two samples and three alerts plus non-alert events. run2: GPU metrics, two alerts and a mark.
+        let writer = procscope.store.BatchWriter.new()
+        writer.push_sample(run1, procscope.core.model.TreeSample { t_ms: 0, rss_bytes: 100, pss_bytes: 80, cpu_pct: 10.0, gpu_pct: .None, vram_bytes: .None, threads: 5, fds: 7 })
+        writer.push_sample(run1, procscope.core.model.TreeSample { t_ms: 250, rss_bytes: 200, pss_bytes: 150, cpu_pct: 25.5, gpu_pct: .None, vram_bytes: .None, threads: 6, fds: 8 })
+        writer.push_sample(run2, procscope.core.model.TreeSample { t_ms: 0, rss_bytes: 500, pss_bytes: 400, cpu_pct: 90.0, gpu_pct: .Some(55.5), vram_bytes: .Some(1_024), threads: 10, fds: 20 })
+        procscope.store.BatchWriter.finish(move writer, mut store)?
+        let _ = store.insert_events(run1, [
+            event(.SpikeRam, 10, "ram spike"), event(.MemoryLeak, 20, "memory leak"), event(.FdLeak, 30, "fd leak"),
+            event(.Mark, 40, "mark"), event(.Spawn, 50, "spawn"), event(.Exit, 60, "exit"),
+        ])?
+        let _ = store.insert_events(run2, [event(.SpikeGpu, 10, "gpu spike"), event(.ThreadLeak, 20, "thread leak"), event(.Mark, 30, "mark")])?
+        store.finish_run(run1, 2_000, .Some(0), .Some(r#"{"anomalies":3}"#))?
+        store.finish_run(run2, 4_000, .None, .None)?
+        store.finish_run(run3, 5_000, .None, .None)?
+        store.finish_run(run4, 6_000, .Some(1), .None)?
+
+        // Default order is newest first.
+        assert run_ids(store.list_runs(procscope.store.RunFilter {})?) == [run4, run3, run2, run1]
+        assert run_ids(store.list_runs(procscope.store.RunFilter { app: .Some("APP") })?) == [run3, run2, run1]
+        // Substring filters fold case for non-ASCII text as well.
+        assert run_ids(store.list_runs(procscope.store.RunFilter { app: .Some("APLICACIÓN") })?) == [run4]
+        assert run_ids(store.list_runs(procscope.store.RunFilter { tag: .Some("BASE") })?) == [run4, run1]
+        assert run_ids(store.list_runs(procscope.store.RunFilter { branch: .Some("main") })?) == [run3, run1]
+        assert run_ids(store.list_runs(procscope.store.RunFilter { commit: .Some("ABC") })?) == [run3, run1]
+        assert run_ids(store.list_runs(procscope.store.RunFilter { from_ms: .Some(2_000), to_ms: .Some(3_000) })?) == [run3, run2]
+        assert run_ids(store.list_runs(procscope.store.RunFilter { to_ms: .Some(1_000) })?) == [run1]
+        assert run_ids(store.list_runs(procscope.store.RunFilter { limit: .Some(2) })?) == [run4, run3]
+        assert run_ids(store.list_runs(procscope.store.RunFilter { app: .Some("app"), branch: .Some("main") })?) == [run3, run1]
+        assert store.list_runs(procscope.store.RunFilter { tag: .Some("missing") })?.is_empty()
+        assert store.list_runs(procscope.store.RunFilter { limit: .Some(0) })?.is_empty()
+
+        assert store.get_run(run1)? == procscope.core.model.RunSummary {
+            id: run1, app: "Alpha App", command: ["Alpha App", "--dev"], tag: .Some("Baseline"), git_branch: .Some("main"),
+            git_commit: .Some("abc123"), mode: .Run, interval_ms: 250, started_at_ms: 1_000, ended_at_ms: .Some(2_000),
+            exit_code: .Some(0), max_rss_bytes: .Some(200), max_pss_bytes: .Some(150), max_cpu_pct: .Some(25.5),
+            max_gpu_pct: .None, max_vram_bytes: .None, alert_count: 3,
+        }
+        let summary2 = store.get_run(run2)?
+        assert summary2.mode == .Attach
+        assert summary2.max_rss_bytes == .Some(500)
+        assert summary2.max_pss_bytes == .Some(400)
+        assert summary2.max_cpu_pct == .Some(90.0)
+        assert summary2.max_gpu_pct == .Some(55.5)
+        assert summary2.max_vram_bytes == .Some(1_024)
+        assert summary2.alert_count == 2
+        assert summary2.ended_at_ms == .Some(4_000)
+        assert summary2.exit_code == .None
+        let empty = store.get_run(run3)?
+        assert empty.max_rss_bytes == .None
+        assert empty.max_pss_bytes == .None
+        assert empty.max_cpu_pct == .None
+        assert empty.max_gpu_pct == .None
+        assert empty.max_vram_bytes == .None
+        assert empty.alert_count == 0
+    }
+}
+
+test "logs filter by time window, stream, substring and limit" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = procscope.store.Store.open(dir.join("sessions.db")?)?
+        defer procscope.store.Store.close(move store)
+        let run = store.create_run(demo_meta())?
+        let other = store.create_run(run_meta("other", .None, .None, .None, 1_000))?
+        let writer = procscope.store.BatchWriter.new()
+        writer.push_log(run, log_line(100, .Stdout, .Some(1), "starting up"))
+        writer.push_log(run, log_line(200, .Stderr, .Some(1), "Error: 100% failure"))
+        writer.push_log(run, log_line(300, .Stdout, .None, "ready"))
+        writer.push_log(run, log_line(400, .Stderr, .Some(2), "error: connection reset"))
+        writer.push_log(run, log_line(500, .Stdout, .Some(3), "Conexión establecida"))
+        writer.push_log(other, log_line(150, .Stderr, .Some(9), "Error: other run"))
+        procscope.store.BatchWriter.finish(move writer, mut store)?
+
+        let all = store.logs(run, procscope.store.LogFilter {})?
+        assert times(all) == [100, 200, 300, 400, 500]
+        assert all[1].line == "Error: 100% failure"
+        assert all[1].stream == .Stderr
+        assert all[2].pid == .None
+        assert times(store.logs(run, procscope.store.LogFilter { from_ms: .Some(150), to_ms: .Some(300) })?) == [200, 300]
+        assert times(store.logs(run, procscope.store.LogFilter { from_ms: .Some(200), to_ms: .Some(200) })?) == [200]
+        assert times(store.logs(run, procscope.store.LogFilter { stream: .Some(.Stderr) })?) == [200, 400]
+        assert times(store.logs(run, procscope.store.LogFilter { q: .Some("ERROR") })?) == [200, 400]
+        // The query is a literal substring, not a LIKE pattern.
+        assert times(store.logs(run, procscope.store.LogFilter { q: .Some("100%") })?) == [200]
+        assert times(store.logs(run, procscope.store.LogFilter { q: .Some("CONEXIÓN") })?) == [500]
+        assert times(store.logs(run, procscope.store.LogFilter { limit: .Some(2) })?) == [100, 200]
+        let combined = procscope.store.LogFilter {
+            from_ms: .Some(150), to_ms: .Some(450), stream: .Some(.Stderr), q: .Some("reset"), limit: .Some(10),
+        }
+        assert times(store.logs(run, combined)?) == [400]
+        assert store.logs(run, procscope.store.LogFilter { q: .Some("no such text") })?.is_empty()
+        assert store.logs(run, procscope.store.LogFilter { limit: .Some(0) })?.is_empty()
+    }
+}
+
+test "processes, series and event filters are exposed" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = procscope.store.Store.open(dir.join("sessions.db")?)?
+        defer procscope.store.Store.close(move store)
+        let run = store.create_run(demo_meta())?
+        let writer = procscope.store.BatchWriter.new()
+        writer.push_sample(run, procscope.core.model.TreeSample { t_ms: 0, rss_bytes: 100, pss_bytes: 80, cpu_pct: 10.0, gpu_pct: .None, vram_bytes: .None, threads: 5, fds: 7 })
+        writer.push_sample(run, procscope.core.model.TreeSample { t_ms: 250, rss_bytes: 300, pss_bytes: 200, cpu_pct: 20.0, gpu_pct: .Some(33.0), vram_bytes: .Some(512), threads: 7, fds: 9 })
+        writer.push_process_sample(run, 0, process_sample(10, 1, "demo"))
+        writer.push_process_sample(run, 250, process_sample(10, 1, "demo"))
+        let worker = process_sample(11, 10, "worker")
+        worker.gpu_pct = .Some(4.5)
+        worker.vram_bytes = .Some(128)
+        writer.push_process_sample(run, 250, worker)
+        procscope.store.BatchWriter.finish(move writer, mut store)?
+        let exited = event(.Exit, 300, "exit")
+        exited.pid = .Some(11)
+        exited.process_name = .Some("worker")
+        let _ = store.insert_events(run, [event(.Mark, 50, "mark"), exited, event(.SpikeCpu, 200, "cpu spike")])?
+
+        assert store.run_processes(run)? == [
+            procscope.core.model.ProcessInfo { pid: 10, ppid: 1, name: "demo", cmdline: "demo --run", first_seen_ms: 0, last_seen_ms: 250, exited: false },
+            procscope.core.model.ProcessInfo { pid: 11, ppid: 10, name: "worker", cmdline: "worker --run", first_seen_ms: 250, last_seen_ms: 250, exited: true },
+        ]
+
+        let series = store.tree_series(run)?
+        assert series.t_ms == [0, 250]
+        assert series.rss_bytes == [.Some(100), .Some(300)]
+        assert series.pss_bytes == [.Some(80), .Some(200)]
+        assert series.cpu_pct == [.Some(10.0), .Some(20.0)]
+        assert series.gpu_pct == [.None, .Some(33.0)]
+        assert series.vram_bytes == [.None, .Some(512)]
+        assert series.threads == [.Some(5), .Some(7)]
+        assert series.fds == [.Some(7), .Some(9)]
+
+        let by_process = store.process_series(run, .None)?
+        assert by_process.len() == 2
+        assert by_process[0].pid == 10
+        assert by_process[0].name == "demo"
+        assert by_process[0].series.t_ms == [0, 250]
+        assert by_process[0].series.rss_bytes == [.Some(512), .Some(512)]
+        assert by_process[0].series.gpu_pct == [.None, .None]
+        assert by_process[1].pid == 11
+        assert by_process[1].series.t_ms == [250]
+        assert by_process[1].series.gpu_pct == [.Some(4.5)]
+        assert by_process[1].series.vram_bytes == [.Some(128)]
+        let only_worker = store.process_series(run, .Some(11))?
+        assert only_worker.len() == 1
+        assert only_worker[0].pid == 11
+        assert store.process_series(run, .Some(99))?.is_empty()
+
+        assert [found.kind for found in store.events(run, [])?] == [procscope.core.model.EventKind.Mark, .SpikeCpu, .Exit]
+        let marks = store.events(run, [.Mark])?
+        assert marks.len() == 1
+        assert marks[0].t_ms == 50
+        assert marks[0].value == .None
+        assert marks[0].details == "{}"
+        let exits = store.events(run, [.Exit])?
+        assert exits.len() == 1
+        assert exits[0].pid == .Some(11)
+        assert exits[0].process_name == .Some("worker")
+        let alerts = store.events(run, [.SpikeCpu, .MemoryLeak])?
+        assert alerts.len() == 1
+        assert alerts[0].message == "cpu spike"
+    }
+}
+
+test "samples recorded out of order read back in time order" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = procscope.store.Store.open(dir.join("sessions.db")?)?
+        defer procscope.store.Store.close(move store)
+        let run = store.create_run(demo_meta())?
+        let writer = procscope.store.BatchWriter.new()
+        writer.push_sample(run, tree_sample(500))
+        writer.push_sample(run, tree_sample(0))
+        writer.push_process_sample(run, 500, process_sample(10, 1, "renamed"))
+        writer.push_process_sample(run, 250, process_sample(20, 1, "late"))
+        writer.push_process_sample(run, 0, process_sample(10, 1, "original"))
+        writer.push_process_sample(run, 250, process_sample(5, 1, "late sibling"))
+        writer.push_log(run, log_line(9, .Stdout, .None, "second"))
+        writer.push_log(run, log_line(3, .Stdout, .None, "first"))
+        writer.push_log(run, log_line(9, .Stdout, .None, "third"))
+        procscope.store.BatchWriter.finish(move writer, mut store)?
+
+        let processes = store.run_processes(run)?
+        assert [info.pid for info in processes] == [10, 5, 20]
+        assert processes[0].name == "renamed"
+        assert processes[0].first_seen_ms == 0
+        assert processes[0].last_seen_ms == 500
+        let grouped = store.process_series(run, .None)?
+        assert [one.pid for one in grouped] == [5, 10, 20]
+        assert grouped[1].name == "renamed"
+        let input = store.analysis_input(run)?
+        assert [sample.t_ms for sample in input.tree] == [0, 500]
+        assert [timed.t_ms for timed in input.processes] == [0, 250, 250, 500]
+        assert [timed.sample.pid for timed in input.processes] == [10, 5, 20, 10]
+        assert [line.line.clone() for line in input.logs] == ["first", "second", "third"]
+    }
+}
+
+test "export_run_json writes a complete run document" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = procscope.store.Store.open(dir.join("sessions.db")?)?
+        defer procscope.store.Store.close(move store)
+        let run = store.create_run(run_meta("demo", .Some("baseline"), .Some("main"), .Some("abc123"), 1_000))?
+        let writer = procscope.store.BatchWriter.new()
+        writer.push_sample(run, procscope.core.model.TreeSample { t_ms: 0, rss_bytes: 1_024, pss_bytes: 900, cpu_pct: 10.5, gpu_pct: .None, vram_bytes: .None, threads: 4, fds: 6 })
+        writer.push_sample(run, procscope.core.model.TreeSample { t_ms: 250, rss_bytes: 2_048, pss_bytes: 1_800, cpu_pct: 25.0, gpu_pct: .Some(40.0), vram_bytes: .Some(2_048), threads: 5, fds: 8 })
+        writer.push_process_sample(run, 0, process_sample(10, 1, "demo"))
+        writer.push_process_sample(run, 250, process_sample(10, 1, "demo"))
+        writer.push_process_sample(run, 250, process_sample(11, 10, "worker"))
+        writer.push_log(run, log_line(0, .Stdout, .Some(10), "started"))
+        writer.push_log(run, log_line(250, .Stderr, .Some(11), "worker warning"))
+        procscope.store.BatchWriter.finish(move writer, mut store)?
+        let mark = event(.Mark, 100, "opened home")
+        mark.details = r#"{"screen":"home"}"#
+        let spike = event(.SpikeRam, 200, "ram spike")
+        spike.pid = .Some(11)
+        spike.process_name = .Some("worker")
+        spike.value = .Some(512.5)
+        let exited = event(.Exit, 300, "worker exit")
+        exited.pid = .Some(11)
+        exited.process_name = .Some("worker")
+        let _ = store.insert_events(run, [mark, spike, exited])?
+        store.finish_run(run, 1_300, .Some(0), .Some(r#"{"note":"ok"}"#))?
+
+        // Pinned byte for byte: keys are sorted at every level.
+        let expected = [
+            r#"{"events":["#,
+            r#"{"details":{"screen":"home"},"id":1,"kind":"mark","message":"opened home","pid":null,"process_name":null,"t_ms":100,"value":null},"#,
+            r#"{"details":{},"id":2,"kind":"spike_ram","message":"ram spike","pid":11,"process_name":"worker","t_ms":200,"value":512.5},"#,
+            r#"{"details":{},"id":3,"kind":"exit","message":"worker exit","pid":11,"process_name":"worker","t_ms":300,"value":null}"#,
+            r#"],"logs":["#,
+            r#"{"line":"started","pid":10,"stream":"stdout","t_ms":0},"#,
+            r#"{"line":"worker warning","pid":11,"stream":"stderr","t_ms":250}"#,
+            r#"],"process_samples":["#,
+            r#"{"cmdline":"demo --run","cpu_pct":5.0,"fds":3,"gpu_pct":null,"name":"demo","pid":10,"ppid":1,"pss_bytes":256,"rss_bytes":512,"t_ms":0,"threads":2,"vram_bytes":null},"#,
+            r#"{"cmdline":"demo --run","cpu_pct":5.0,"fds":3,"gpu_pct":null,"name":"demo","pid":10,"ppid":1,"pss_bytes":256,"rss_bytes":512,"t_ms":250,"threads":2,"vram_bytes":null},"#,
+            r#"{"cmdline":"worker --run","cpu_pct":5.0,"fds":3,"gpu_pct":null,"name":"worker","pid":11,"ppid":10,"pss_bytes":256,"rss_bytes":512,"t_ms":250,"threads":2,"vram_bytes":null}"#,
+            r#"],"processes":["#,
+            r#"{"cmdline":"demo --run","exited":false,"first_seen_ms":0,"last_seen_ms":250,"name":"demo","pid":10,"ppid":1},"#,
+            r#"{"cmdline":"worker --run","exited":true,"first_seen_ms":250,"last_seen_ms":250,"name":"worker","pid":11,"ppid":10}"#,
+            r#"],"run":{"alert_count":1,"app":"demo","command":["demo","--dev"],"ended_at_ms":1300,"exit_code":0,"#,
+            r#""git_branch":"main","git_commit":"abc123","id":1,"interval_ms":250,"max_cpu_pct":25.0,"max_gpu_pct":40.0,"#,
+            r#""max_pss_bytes":1800,"max_rss_bytes":2048,"max_vram_bytes":2048,"mode":"run","started_at_ms":1000,"tag":"baseline"},"#,
+            r#""samples":["#,
+            r#"{"cpu_pct":10.5,"fds":6,"gpu_pct":null,"pss_bytes":900,"rss_bytes":1024,"t_ms":0,"threads":4,"vram_bytes":null},"#,
+            r#"{"cpu_pct":25.0,"fds":8,"gpu_pct":40.0,"pss_bytes":1800,"rss_bytes":2048,"t_ms":250,"threads":5,"vram_bytes":2048}"#,
+            r#"],"schema_version":1}"#,
+        ]
+        let joined: str = ""
+        for part in expected { joined.push(part) }
+        let document = store.export_run_json(run)?
+        assert document == joined
+        assert (try store.export_run_json(MISSING_RUN)) is .Err(.RunNotFound(9_999))
+        assert (try store.get_run(MISSING_RUN)) is .Err(.RunNotFound(9_999))
+    }
+}
+
+test "run scoped operations report a missing run" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = procscope.store.Store.open(dir.join("sessions.db")?)?
+        defer procscope.store.Store.close(move store)
+        assert (try store.finish_run(MISSING_RUN, 2_000, .None, .None)) is .Err(.RunNotFound(9_999))
+        assert (try store.insert_events(MISSING_RUN, [event(.Mark, 0, "x")])) is .Err(.RunNotFound(9_999))
+        assert (try store.run_processes(MISSING_RUN)) is .Err(.RunNotFound(9_999))
+        assert (try store.tree_series(MISSING_RUN)) is .Err(.RunNotFound(9_999))
+        assert (try store.process_series(MISSING_RUN, .None)) is .Err(.RunNotFound(9_999))
+        assert (try store.events(MISSING_RUN, [])) is .Err(.RunNotFound(9_999))
+        assert (try store.logs(MISSING_RUN, procscope.store.LogFilter {})) is .Err(.RunNotFound(9_999))
+        assert (try store.analysis_input(MISSING_RUN)) is .Err(.RunNotFound(9_999))
+    }
+}
+
+test "text filters apply before the limit" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = procscope.store.Store.open(dir.join("sessions.db")?)?
+        defer procscope.store.Store.close(move store)
+        let old = store.create_run(run_meta("Alpha old", .None, .None, .None, 1_000))?
+        let newest_other = store.create_run(run_meta("Beta newest", .None, .None, .None, 4_000))?
+        let newest_match = store.create_run(run_meta("Alpha new", .None, .None, .None, 3_000))?
+        assert run_ids(store.list_runs(procscope.store.RunFilter { app: .Some("alpha"), limit: .Some(1) })?) == [newest_match]
+        assert newest_match != newest_other
+        assert newest_match != old
+    }
+}
+
+test "the log text filter applies before the limit" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = procscope.store.Store.open(dir.join("sessions.db")?)?
+        defer procscope.store.Store.close(move store)
+        let run = store.create_run(demo_meta())?
+        let writer = procscope.store.BatchWriter.new()
+        writer.push_log(run, log_line(10, .Stdout, .None, "needle one"))
+        writer.push_log(run, log_line(20, .Stdout, .None, "other"))
+        writer.push_log(run, log_line(30, .Stdout, .None, "NEEDLE two"))
+        writer.push_log(run, log_line(40, .Stdout, .None, "needle three"))
+        procscope.store.BatchWriter.finish(move writer, mut store)?
+        assert times(store.logs(run, procscope.store.LogFilter { q: .Some("needle"), limit: .Some(2) })?) == [10, 30]
+    }
+}
+
+test "alert_count matches the event kind predicate" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = procscope.store.Store.open(dir.join("sessions.db")?)?
+        defer procscope.store.Store.close(move store)
+        let run = store.create_run(demo_meta())?
+        let kinds = procscope.core.model.EVENT_KINDS
+        let _ = store.insert_events(run, [event(kinds[index], index, kinds[index].as_str()) for index in 0..kinds.len()])?
+        assert [kind for kind in kinds if kind.is_alert()].len() == 6
+        assert store.get_run(run)?.alert_count == 6
+        assert store.events(run, [])?.len() == kinds.len()
+    }
+}
+
+test "text reaches the database as data" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = procscope.store.Store.open(dir.join("sessions.db")?)?
+        defer procscope.store.Store.close(move store)
+        let hostile = "x'); DROP TABLE runs; --"
+        let run = store.create_run(run_meta(hostile, .Some(hostile.clone()), .None, .None, 1))?
+        let _ = store.insert_events(run, [event(.Mark, 0, hostile)])?
+        assert store.get_run(run)?.app == hostile
+        assert run_ids(store.list_runs(procscope.store.RunFilter { tag: .Some(hostile.clone()) })?) == [run]
+        assert store.events(run, [])?[0].message == hostile
+    }
+}
+
+test "counts beyond the signed range saturate and negative ones read as zero" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("sessions.db")?
+        let store = procscope.store.Store.open(path)?
+        defer procscope.store.Store.close(move store)
+        let run = store.create_run(demo_meta())?
+        let sample = tree_sample(0)
+        sample.rss_bytes = std.u64.MAX
+        let writer = procscope.store.BatchWriter.new()
+        writer.push_sample(run, sample)
+        writer.push_process_sample(run, 0, process_sample(10, 1, "demo"))
+        procscope.store.BatchWriter.finish(move writer, mut store)?
+        assert store.tree_series(run)?.rss_bytes == [.Some(9_223_372_036_854_775_807)]
+
+        raw_exec(path, "UPDATE samples SET rss = -5; UPDATE process_samples SET threads = -1;")?
+        let input = store.analysis_input(run)?
+        assert input.tree[0].rss_bytes == 0
+        assert input.processes[0].sample.threads == std.u32.MAX
+
+        raw_exec(path, "UPDATE process_samples SET pid = 5000000000;")?
+        let .Err(refused) = (try store.run_processes(run)) else { assert false; return }
+        assert refused.message() == "sqlite error: Integer 5000000000 out of range at index 1"
+    }
+}
+
+test "unknown spellings and broken documents are reported, not skipped" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("sessions.db")?
+        let store = procscope.store.Store.open(path)?
+        defer procscope.store.Store.close(move store)
+        let run = store.create_run(demo_meta())?
+        let broken = event(.Mark, 0, "x")
+        broken.details = "{nope"
+        assert (try store.insert_events(run, [broken])) is .Err(.Json(_))
+        assert (try store.finish_run(run, 1, .None, .Some("nope"))) is .Err(.Json(_))
+        assert store.events(run, [])?.is_empty()
+        assert store.get_run(run)?.ended_at_ms == .None
+
+        let _ = store.insert_events(run, [event(.Mark, 0, "x")])?
+        raw_exec(path, "UPDATE events SET kind = 'bogus';")?
+        let .Err(refused) = (try store.events(run, [])) else { assert false; return }
+        assert refused.message() == "sqlite error: Conversion error from type Text at index: 1, unknown event kind: bogus"
+    }
+}

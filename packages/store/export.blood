@@ -1,0 +1,34 @@
+/// The JSON document of one recorded run.
+namespace procscope.store
+
+/// Version of the JSON document returned by `Store.export_run_json`.
+pub const EXPORT_SCHEMA_VERSION: u32 = 1
+
+/// Writes the document with sorted keys, one row at a time so a long run needs no second copy of
+/// itself as a JSON tree.
+priv fn export_document(mut db: bsqlite.Database, run_id: i64) -> str needs { std.sys.Fs } fails { StoreError } {
+    ensure_run(mut db, run_id)?
+    let out: str = "{\"events\":"
+    push_rows(mut out, select_events(mut db, run_id, [])?)?
+    out.push(",\"logs\":")
+    push_rows(mut out, select_logs(mut db, run_id, LogFilter {})?)?
+    out.push(",\"process_samples\":")
+    push_rows(mut out, select_process_samples(mut db, run_id, .None)?)?
+    out.push(",\"processes\":")
+    push_rows(mut out, select_processes(mut db, run_id)?)?
+    out.push(",\"run\":")
+    out.push(sort_keys(std.json.encode(select_run(mut db, run_id)?))?)
+    out.push(",\"samples\":")
+    push_rows(mut out, select_tree_samples(mut db, run_id)?)?
+    out.push(",\"schema_version\":$EXPORT_SCHEMA_VERSION}")
+    out
+}
+
+priv fn push_rows<T: std.Json>(mut out: str, rows: Vec<T>) fails { StoreError } {
+    out.push("[")
+    for index in 0..rows.len() {
+        if index > 0 { out.push(",") }
+        out.push(sort_keys(std.json.encode(rows[index]))?)
+    }
+    out.push("]")
+}

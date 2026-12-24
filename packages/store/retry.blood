@@ -1,0 +1,32 @@
+/// Bounded waiting for another connection's locks.
+///
+/// `procscope run` writes while `mark`, `diff` and `export` open the same file from other
+/// processes. The engine reports a held lock at once, so the waiting that SQLite's busy timeout
+/// does lives here. Each attempt is a whole operation that left nothing behind when it failed.
+namespace procscope.store
+
+/// How long an operation keeps retrying before it reports the lock.
+priv const BUSY_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// Pauses between attempts in milliseconds, as SQLite's own busy handler spaces them. The last one
+/// repeats.
+priv const BUSY_PAUSES_MS: [u64; 12] = [1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100]
+
+priv const NS_PER_MS: u64 = 1_000_000
+
+/// Repeats `attempt` while it fails with a transient error, up to the busy timeout.
+priv fn retry_busy<T: ?Discard>(attempt: () -> Result<T, StoreError> from { attempt }) -> T needs { std.sys.Clock } fails { StoreError } {
+    let started = std.sys.Clock.now()
+    loop (tries: u64 = 0) {
+        match move attempt() {
+            .Ok(value) => break move value,
+            .Err(error) => {
+                let waited = std.sys.Clock.now().saturating_sub(started)
+                if !error.is_transient() || waited >= BUSY_TIMEOUT_NS { fail error }
+                let pause = BUSY_PAUSES_MS[std.num.min(tries, BUSY_PAUSES_MS.len() - 1)] * NS_PER_MS
+                std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(pause, BUSY_TIMEOUT_NS - waited).to_i64() })
+            }
+        }
+        continue(tries + 1)
+    }
+}

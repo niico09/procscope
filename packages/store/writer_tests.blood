@@ -1,0 +1,209 @@
+/// Batching, atomicity and lock contention.
+namespace procscope.store_tests
+
+/// Holds the write lock of `path` until closed.
+priv fn lock_writes(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    db
+}
+
+test "the batch writer waits for the interval and flushes on finish" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = procscope.store.Store.open(dir.join("sessions.db")?)?
+        defer procscope.store.Store.close(move store)
+        let run = store.create_run(demo_meta())?
+        let start: u64 = 5_000_000_000
+        let writer = procscope.store.BatchWriter.with_interval_at(std.time.seconds(1), start)
+        writer.push_sample(run, tree_sample(0))
+        writer.push_process_sample(run, 0, process_sample(10, 1, "demo"))
+        writer.push_event(run, event(.Mark, 0, "opened inventory screen"))
+        writer.push_log(run, log_line(0, .Stdout, .Some(10), "starting"))
+
+        // Nothing is persisted before the interval elapses.
+        assert !writer.flush_if_due(mut store, start + 999_000_000)?
+        assert store.tree_series(run)?.t_ms.is_empty()
+        assert store.process_series(run, .None)?.is_empty()
+        assert store.events(run, [])?.is_empty()
+        assert store.logs(run, procscope.store.LogFilter {})?.is_empty()
+
+        // At the interval boundary everything is written.
+        assert writer.flush_if_due(mut store, start + 1_000_000_000)?
+        assert store.tree_series(run)?.t_ms == [0]
+        assert store.process_series(run, .None)?.len() == 1
+        assert store.events(run, [])?.len() == 1
+        assert store.logs(run, procscope.store.LogFilter {})?.len() == 1
+
+        // An empty flush writes nothing, and a clock reading from the past is not due.
+        assert !writer.flush_if_due(mut store, start + 2_000_000_000)?
+        assert !writer.flush_if_due(mut store, start)?
+
+        // `finish` flushes buffered rows without waiting for the interval.
+        writer.push_sample(run, tree_sample(250))
+        writer.push_log(run, log_line(250, .Stderr, .Some(10), "warning"))
+        assert store.tree_series(run)?.t_ms == [0]
+        procscope.store.BatchWriter.finish(move writer, mut store)?
+        assert store.tree_series(run)?.t_ms == [0, 250]
+        assert store.logs(run, procscope.store.LogFilter {})?.len() == 2
+    }
+}
+
+test "a failed flush rolls back the whole transaction" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = procscope.store.Store.open(dir.join("sessions.db")?)?
+        defer procscope.store.Store.close(move store)
+        let run = store.create_run(demo_meta())?
+        let writer = procscope.store.BatchWriter.new()
+        writer.push_sample(run, tree_sample(0))
+        writer.push_log(run, log_line(0, .Stdout, .Some(10), "should roll back"))
+        // Missing parent run violates the foreign key and aborts the batch.
+        writer.push_event(MISSING_RUN, event(.Mark, 0, "invalid run"))
+        let .Err(refused) = (try writer.flush(mut store)) else { assert false; return }
+        assert refused.message() == "sqlite error: FOREIGN KEY constraint failed"
+        // A data error discards the failed batch so later batches can persist.
+        assert writer.is_empty()
+        assert store.tree_series(run)?.t_ms.is_empty()
+        assert store.logs(run, procscope.store.LogFilter {})?.is_empty()
+
+        writer.push_sample(run, tree_sample(250))
+        writer.push_log(run, log_line(250, .Stdout, .Some(10), "clean"))
+        procscope.store.BatchWriter.finish(move writer, mut store)?
+        assert store.tree_series(run)?.t_ms == [250]
+        assert store.logs(run, procscope.store.LogFilter {})?.len() == 1
+    }
+}
+
+test "duplicate ticks replace rows without poisoning the batch" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = procscope.store.Store.open(dir.join("sessions.db")?)?
+        defer procscope.store.Store.close(move store)
+        let run = store.create_run(demo_meta())?
+        let first = procscope.store.BatchWriter.new()
+        first.push_sample(run, tree_sample(0))
+        first.push_process_sample(run, 0, process_sample(10, 1, "demo"))
+        procscope.store.BatchWriter.finish(move first, mut store)?
+
+        let second = procscope.store.BatchWriter.new()
+        let duplicate = tree_sample(0)
+        duplicate.rss_bytes = 200
+        let duplicate_process = process_sample(10, 1, "demo")
+        duplicate_process.rss_bytes = 777
+        second.push_sample(run, duplicate)
+        second.push_process_sample(run, 0, duplicate_process)
+        second.push_sample(run, tree_sample(250))
+        procscope.store.BatchWriter.finish(move second, mut store)?
+
+        let series = store.tree_series(run)?
+        assert series.t_ms == [0, 250]
+        assert series.rss_bytes == [.Some(200), .Some(1_250)]
+        let processes = store.process_series(run, .None)?
+        assert processes.len() == 1
+        assert processes[0].series.t_ms == [0]
+        assert processes[0].series.rss_bytes == [.Some(777)]
+    }
+}
+
+test "a lock held past the timeout keeps the batch for the next flush" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("sessions.db")?
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.reset()
+            let store = procscope.store.Store.open(path)?
+            defer procscope.store.Store.close(move store)
+            let run = store.create_run(demo_meta())?
+            let writer = procscope.store.BatchWriter.new()
+            writer.push_sample(run, tree_sample(0))
+            writer.push_log(run, log_line(0, .Stdout, .None, "kept"))
+            {
+                let holder = lock_writes(path)?
+                defer bsqlite.Database.close(move holder)
+                let before = std.sys.Clock.now()
+                let .Err(refused) = (try writer.flush(mut store)) else { assert false; return }
+                assert refused.is_transient()
+                assert refused.message() == "sqlite error: database is locked"
+                assert std.sys.Clock.now() - before == 5_000_000_000
+                assert !writer.is_empty()
+                // Readers never wait for a writer.
+                let reading = std.sys.Clock.now()
+                assert store.tree_series(run)?.t_ms.is_empty()
+                assert std.sys.Clock.now() == reading
+            }
+            procscope.store.BatchWriter.finish(move writer, mut store)?
+            assert store.tree_series(run)?.t_ms == [0]
+            assert store.logs(run, procscope.store.LogFilter {})?.len() == 1
+        }
+    }
+}
+
+test "two stores on one file see each other's commits" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("sessions.db")?
+        let recorder = procscope.store.Store.open(path)?
+        defer procscope.store.Store.close(move recorder)
+        let run = recorder.create_run(demo_meta())?
+        let marker = procscope.store.Store.open(path)?
+        defer procscope.store.Store.close(move marker)
+        let writer = procscope.store.BatchWriter.new()
+        for round in 0u64..20 {
+            writer.push_sample(run, tree_sample(round))
+            writer.flush(mut recorder)?
+            let _ = marker.insert_events(run, [event(.Mark, round, "mark")])?
+            assert marker.tree_series(run)?.t_ms.len() == round + 1
+            assert recorder.events(run, [])?.len() == round + 1
+        }
+    }
+}
+
+/// Records marks on a connection of its own; returns how many were stored.
+priv fn mark_repeatedly(path: str, run: i64, count: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    match move (try procscope.store.Store.open(path)) {
+        .Err(_) => 0,
+        .Ok(store) => {
+            let stored: u64 = 0
+            for t_ms in 0..count {
+                if (try store.insert_events(run, [event(.Mark, t_ms, "mark")])) is .Ok(_) { stored += 1 }
+            }
+            procscope.store.Store.close(move store)
+            stored
+        }
+    }
+}
+
+test "concurrent writers wait for each other instead of failing" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("sessions.db")?
+        let store = procscope.store.Store.open(path)?
+        defer procscope.store.Store.close(move store)
+        let run = store.create_run(demo_meta())?
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            scope {
+                let marking = fork { mark_repeatedly(path, run, 60) }
+                let recording = try {
+                    for t_ms in 0u64..60 {
+                        let writer = procscope.store.BatchWriter.new()
+                        writer.push_sample(run, tree_sample(t_ms))
+                        procscope.store.BatchWriter.finish(move writer, mut store)?
+                    }
+                }
+                assert std.tasks.Task.join(move marking) is .Ok(60)
+                assert recording is .Ok(_)
+            }
+        }
+        assert store.tree_series(run)?.t_ms.len() == 60
+        assert store.events(run, [])?.len() == 60
+        assert raw_text(path, "PRAGMA integrity_check")? == "ok"
+    }
+}

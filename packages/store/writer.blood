@@ -1,0 +1,197 @@
+/// Buffered writes for the sampling loop.
+namespace procscope.store
+
+/// Default interval between batched flushes.
+pub const DEFAULT_FLUSH_INTERVAL: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+
+priv const INSERT_SAMPLE_SQL: str = "INSERT OR REPLACE INTO samples (run_id, t_ms, rss, pss, cpu_pct, gpu_pct, vram, threads, fds) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+
+priv const INSERT_PROCESS_SAMPLE_SQL: str = "INSERT OR REPLACE INTO process_samples (run_id, t_ms, pid, ppid, name, cmdline, rss, pss, cpu_pct, gpu_pct, vram, threads, fds) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+
+priv const INSERT_EVENT_SQL: str = "INSERT INTO events (run_id, kind, t_ms, pid, process_name, message, value, details) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+
+priv const INSERT_LOG_SQL: str = "INSERT INTO logs (run_id, t_ms, stream, pid, line) VALUES (?1, ?2, ?3, ?4, ?5)"
+
+/// Buffers rows in memory and writes them in one transaction.
+///
+/// Call `flush_if_due` with the current `std.sys.Clock.now()` on each sampling tick, or `flush`
+/// explicitly. `finish` flushes any remaining rows. `with_interval_at` takes an explicit starting
+/// instant. The store is passed to each flush, so it stays usable between them.
+///
+/// # Error policy
+///
+/// A transient lock error keeps the buffer intact so the next due flush retries the same batch. Any
+/// other error is treated as a data error: the failed batch is discarded (after the transaction
+/// rolled back) and the error is returned, so a single bad row cannot poison every later flush or
+/// grow memory without bound. Samples and process samples use `INSERT OR REPLACE`, so replaying or
+/// overlapping a tick replaces the row instead of failing the batch.
+pub struct BatchWriter {
+    priv flush_interval_ns: u64,
+    priv last_flush_ns: u64,
+    priv buffer: Batch = Batch {},
+}
+
+/// Rows waiting for the next flush, each with the run it belongs to.
+priv struct Batch {
+    priv samples: Vec<(i64, procscope.core.model.TreeSample)> = [],
+    priv process_samples: Vec<(i64, procscope.core.model.TimedProcessSample)> = [],
+    priv events: Vec<(i64, procscope.core.model.NewEvent)> = [],
+    priv logs: Vec<(i64, procscope.core.model.LogLine)> = [],
+}
+
+priv fn Batch.is_empty(batch: Batch) -> bool {
+    batch.samples.is_empty() && batch.process_samples.is_empty() && batch.events.is_empty() && batch.logs.is_empty()
+}
+
+/// Creates a writer with the default one-second flush interval.
+pub fn BatchWriter.new() -> BatchWriter needs { std.sys.Clock } {
+    BatchWriter.with_interval(DEFAULT_FLUSH_INTERVAL)
+}
+
+/// Creates a writer with a custom flush interval, starting now.
+pub fn BatchWriter.with_interval(flush_interval: std.time.Duration) -> BatchWriter needs { std.sys.Clock } {
+    BatchWriter.with_interval_at(flush_interval, std.sys.Clock.now())
+}
+
+/// Creates a writer whose first interval starts at `now_ns`, a `std.sys.Clock.now()` reading. A
+/// negative interval counts as zero.
+pub fn BatchWriter.with_interval_at(flush_interval: std.time.Duration, now_ns: u64) -> BatchWriter {
+    BatchWriter { flush_interval_ns: i64_to_u64(flush_interval.ns), last_flush_ns: now_ns }
+}
+
+/// Buffers one tree sample.
+pub fn BatchWriter.push_sample(mut writer: BatchWriter, run_id: i64, sample: procscope.core.model.TreeSample) {
+    writer.buffer.samples.push((run_id, sample))
+}
+
+/// Buffers one process sample for the given relative timestamp.
+pub fn BatchWriter.push_process_sample(mut writer: BatchWriter, run_id: i64, t_ms: u64, sample: procscope.core.model.ProcessSample) {
+    writer.buffer.process_samples.push((run_id, procscope.core.model.TimedProcessSample { t_ms, sample: sample.clone() }))
+}
+
+/// Buffers one event.
+pub fn BatchWriter.push_event(mut writer: BatchWriter, run_id: i64, event: procscope.core.model.NewEvent) {
+    writer.buffer.events.push((run_id, event.clone()))
+}
+
+/// Buffers one log line.
+pub fn BatchWriter.push_log(mut writer: BatchWriter, run_id: i64, log: procscope.core.model.LogLine) {
+    writer.buffer.logs.push((run_id, log.clone()))
+}
+
+/// Whether no rows are currently buffered.
+pub fn BatchWriter.is_empty(writer: BatchWriter) -> bool { writer.buffer.is_empty() }
+
+/// Flushes the buffer if at least the flush interval elapsed since the previous flush. Returns
+/// `true` when rows were written.
+pub fn BatchWriter.flush_if_due(
+    mut writer: BatchWriter,
+    mut store: Store,
+    now_ns: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if now_ns.saturating_sub(writer.last_flush_ns) < writer.flush_interval_ns { return false }
+    writer.flush_at(mut store, now_ns)?
+}
+
+/// Flushes all buffered rows in a single transaction.
+pub fn BatchWriter.flush(mut writer: BatchWriter, mut store: Store) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let _ = writer.flush_at(mut store, std.sys.Clock.now())?
+}
+
+/// Flushes all buffered rows and consumes the writer.
+pub fn BatchWriter.finish(move writer: BatchWriter, mut store: Store) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    writer.flush(mut store)?
+}
+
+priv fn BatchWriter.flush_at(
+    mut writer: BatchWriter,
+    mut store: Store,
+    now_ns: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let has_rows = !writer.is_empty()
+    if has_rows { writer.write_buffer(mut store)? }
+    writer.last_flush_ns = now_ns
+    has_rows
+}
+
+priv fn BatchWriter.write_buffer(mut writer: BatchWriter, mut store: Store) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    match move (try insert_batch(mut store, writer.buffer)) {
+        .Ok(_) => writer.buffer = Batch {},
+        .Err(error) => {
+            if !error.is_transient() { writer.buffer = Batch {} }
+            fail error
+        }
+    }
+}
+
+priv fn insert_batch(mut store: Store, batch: Batch) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let samples = [sample_params(row.0, row.1) for row in batch.samples]
+    let process_samples = [process_sample_params(row.0, row.1) for row in batch.process_samples]
+    let events = [event_params(row.0, row.1)? for row in batch.events]
+    let logs = [log_params(row.0, row.1) for row in batch.logs]
+    write_to(mut store) { mut tx =>
+        try {
+            let _ = insert_each(mut tx, INSERT_SAMPLE_SQL, samples)?
+            let _ = insert_each(mut tx, INSERT_PROCESS_SAMPLE_SQL, process_samples)?
+            let _ = insert_each(mut tx, INSERT_EVENT_SQL, events)?
+            let _ = insert_each(mut tx, INSERT_LOG_SQL, logs)?
+        }
+    }?
+}
+
+priv fn sample_params(run_id: i64, sample: procscope.core.model.TreeSample) -> Vec<bsqlite.OwnedVal> {
+    [
+        .Int(run_id),
+        count_value(sample.t_ms),
+        count_value(sample.rss_bytes),
+        count_value(sample.pss_bytes),
+        real_value(sample.cpu_pct),
+        opt_real_value(sample.gpu_pct),
+        opt_count_value(sample.vram_bytes),
+        count_value(sample.threads),
+        count_value(sample.fds),
+    ]
+}
+
+priv fn process_sample_params(run_id: i64, timed: procscope.core.model.TimedProcessSample) -> Vec<bsqlite.OwnedVal> {
+    let sample = timed.sample
+    [
+        .Int(run_id),
+        count_value(timed.t_ms),
+        .Int(sample.pid.to_i64()),
+        .Int(sample.ppid.to_i64()),
+        bsqlite.OwnedVal.text(sample.name),
+        bsqlite.OwnedVal.text(sample.cmdline),
+        count_value(sample.rss_bytes),
+        count_value(sample.pss_bytes),
+        real_value(sample.cpu_pct),
+        opt_real_value(sample.gpu_pct),
+        opt_count_value(sample.vram_bytes),
+        .Int(sample.threads.to_i64()),
+        .Int(sample.fds.to_i64()),
+    ]
+}
+
+/// Fails with `.Json` when the event's details are not a JSON document.
+priv fn event_params(run_id: i64, event: procscope.core.model.NewEvent) -> Vec<bsqlite.OwnedVal> fails { StoreError } {
+    [
+        .Int(run_id),
+        bsqlite.OwnedVal.text(event.kind.as_str()),
+        count_value(event.t_ms),
+        opt_i32_value(event.pid),
+        opt_text_value(event.process_name),
+        bsqlite.OwnedVal.text(event.message),
+        opt_real_value(event.value),
+        bsqlite.OwnedVal.text(sort_keys(event.details)?),
+    ]
+}
+
+priv fn log_params(run_id: i64, log: procscope.core.model.LogLine) -> Vec<bsqlite.OwnedVal> {
+    [
+        .Int(run_id),
+        count_value(log.t_ms),
+        bsqlite.OwnedVal.text(log.stream.as_str()),
+        opt_i32_value(log.pid),
+        bsqlite.OwnedVal.text(log.line),
+    ]
+}

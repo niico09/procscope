@@ -1,0 +1,260 @@
+/// Persistent storage for recorded runs (SQLite in WAL mode).
+///
+/// # Why WAL and batched writes
+///
+/// procscope samples from a low-overhead collector loop while the CLI and the local dashboard query
+/// the same database. SQLite's write-ahead log (WAL) lets readers proceed concurrently with a
+/// writer, makes commits atomic and crash-safe, and avoids most `fsync` calls on the write path.
+/// With `synchronous=NORMAL` in WAL mode the database stays consistent after a power loss or hard
+/// reset; only the durability of the most recent transactions can be lost, not consistency.
+/// Batching roughly one second of samples, process samples, events and logs into a single
+/// transaction further amortizes commit overhead on the sampling loop.
+///
+/// Source: <https://www.sqlite.org/wal.html>
+namespace procscope.store
+
+priv const INSERT_RUN_SQL: str = "INSERT INTO runs (app, command, tag, mode, interval_ms, git_branch, git_commit, started_at_ms, ended_at_ms, exit_code, summary) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)"
+
+priv const FINISH_RUN_SQL: str = "UPDATE runs SET ended_at_ms = ?1, exit_code = ?2, summary = ?3 WHERE id = ?4"
+
+/// SQLite-backed storage for recorded runs.
+///
+/// One store is one connection with one user at a time. Code that shares it between threads wraps
+/// it in a mutex, or opens a second store on the same path.
+pub linear struct Store {
+    priv db: bsqlite.Database,
+}
+
+/// Opens (or creates) the database at `path` in WAL mode and runs migrations.
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    refuse_transient_database(path)?
+    create_parent_dir(path)?
+    retry_busy() { try { open_once(path)? } }?
+}
+
+/// Closes the connection. The last one to close moves the log into the main file.
+pub fn Store.close(move store: Store) needs { std.sys.Fs } {
+    let Store { db } = move store
+    bsqlite.Database.close(move db)
+}
+
+/// SQLite opens these two names as private databases that live in memory or in a temporary file.
+/// Neither supports WAL, and the engine would take them for ordinary file names.
+priv fn refuse_transient_database(path: str) fails { StoreError } {
+    if path == ":memory:" { fail StoreError.WalModeUnavailable("memory") }
+    if path.is_empty() { fail StoreError.WalModeUnavailable("delete") }
+}
+
+priv fn open_once(path: str) -> Store needs { std.sys.Fs } fails { StoreError } {
+    // Like SQLite, trust the file's structure on open: proving every page would make opening a long
+    // recording slower with each sample. Damaged pages still fail when they are read.
+    let db = match move (try bsqlite.Database.open_rw_trusted(path)) {
+        .Ok(opened) => opened,
+        .Err(cause) => {
+            let message = if cause is .Io { "unable to open database file: $path" } else { engine_text(cause) }
+            fail StoreError.Sqlite { cause, message }
+        }
+    }
+    errdefer bsqlite.Database.close(move db)
+    configure(mut db)?
+    migrate(mut db)?
+    Store { db }
+}
+
+priv fn configure(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError } {
+    let mode: str = ""
+    each_row(mut db, "PRAGMA journal_mode = WAL", []) { row =>
+        try {
+            mode = text_at(row, 0)?
+            true
+        }
+    }?
+    if std.text.ascii_lower_str(mode) != "wal" { fail StoreError.WalModeUnavailable(mode) }
+    run_script(mut db, "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?
+}
+
+/// Runs `body` atomically under the write lock, waiting for other writers.
+priv fn write_to<T>(
+    mut store: Store,
+    body: (mut bsqlite.Database) -> Result<T, StoreError> from { body },
+) -> T needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    retry_busy() { try { in_transaction(mut store.db, .Write, body)? } }?
+}
+
+/// Runs `body` against one consistent snapshot.
+priv fn read_from<T>(
+    mut store: Store,
+    body: (mut bsqlite.Database) -> Result<T, StoreError> from { body },
+) -> T needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    retry_busy() { try { in_transaction(mut store.db, .Read, body)? } }?
+}
+
+/// Inserts run metadata and returns the assigned run id.
+pub fn Store.create_run(
+    mut store: Store,
+    meta: procscope.core.model.RunMeta,
+) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(meta.app),
+        bsqlite.OwnedVal.text(std.json.encode(meta.command)),
+        opt_text_value(meta.tag),
+        bsqlite.OwnedVal.text(meta.mode.as_str()),
+        count_value(meta.interval_ms),
+        opt_text_value(meta.git_branch),
+        opt_text_value(meta.git_commit),
+        count_value(meta.started_at_ms),
+        opt_count_value(meta.ended_at_ms),
+        opt_i32_value(meta.exit_code),
+    ]
+    write_to(mut store) { mut tx =>
+        try {
+            let _ = execute(mut tx, INSERT_RUN_SQL, params)?
+            tx.last_insert_rowid()
+        }
+    }?
+}
+
+/// Marks a run finished, storing its end time, exit code and optional summary, a JSON document.
+pub fn Store.finish_run(
+    mut store: Store,
+    run_id: i64,
+    ended_at_ms: u64,
+    exit_code: Option<i32>,
+    summary: Option<str>,
+) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let summary_value = match summary {
+        .Some(text) => bsqlite.OwnedVal.text(sort_keys(text)?),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let params: Vec<bsqlite.OwnedVal> = [count_value(ended_at_ms), opt_i32_value(exit_code), summary_value, .Int(run_id)]
+    let changed = write_to(mut store) { mut tx => try { execute(mut tx, FINISH_RUN_SQL, params)? } }?
+    if changed == 0 { fail StoreError.RunNotFound(run_id) }
+}
+
+/// Lists runs matching all provided filters, newest first.
+pub fn Store.list_runs(
+    mut store: Store,
+    filter: RunFilter,
+) -> Vec<procscope.core.model.RunSummary> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    read_from(mut store) { mut tx => try { select_runs(mut tx, filter)? } }?
+}
+
+/// Fetches one run including its computed maxima and alert count.
+pub fn Store.get_run(
+    mut store: Store,
+    run_id: i64,
+) -> procscope.core.model.RunSummary needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    read_from(mut store) { mut tx => try { select_run(mut tx, run_id)? } }?
+}
+
+/// Lists observed processes for a run with first/last seen timestamps.
+pub fn Store.run_processes(
+    mut store: Store,
+    run_id: i64,
+) -> Vec<procscope.core.model.ProcessInfo> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    read_from(mut store) { mut tx =>
+        try {
+            ensure_run(mut tx, run_id)?
+            select_processes(mut tx, run_id)?
+        }
+    }?
+}
+
+/// Tree-total time series for a run.
+pub fn Store.tree_series(
+    mut store: Store,
+    run_id: i64,
+) -> procscope.core.model.Series needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let samples = read_from(mut store) { mut tx =>
+        try {
+            ensure_run(mut tx, run_id)?
+            select_tree_samples(mut tx, run_id)?
+        }
+    }?
+    let series = procscope.core.model.Series.new()
+    for sample in samples { series.push_row(sample) }
+    series
+}
+
+/// Per-process time series for a run in pid order, optionally restricted to one pid.
+pub fn Store.process_series(
+    mut store: Store,
+    run_id: i64,
+    pid: Option<i32>,
+) -> Vec<procscope.core.model.ProcessSeries> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let samples = read_from(mut store) { mut tx =>
+        try {
+            ensure_run(mut tx, run_id)?
+            select_process_samples(mut tx, run_id, pid)?
+        }
+    }?
+    group_by_process(samples)
+}
+
+/// Events for a run sorted by `t_ms`, optionally only those of the given kinds. An empty `kinds`
+/// returns every event. `details` holds canonical JSON.
+pub fn Store.events(
+    mut store: Store,
+    run_id: i64,
+    kinds: [procscope.core.model.EventKind],
+) -> Vec<procscope.core.model.Event> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    read_from(mut store) { mut tx =>
+        try {
+            ensure_run(mut tx, run_id)?
+            select_events(mut tx, run_id, kinds)?
+        }
+    }?
+}
+
+/// Log lines for a run that match every provided filter, sorted by `t_ms`.
+pub fn Store.logs(
+    mut store: Store,
+    run_id: i64,
+    filter: LogFilter,
+) -> Vec<procscope.core.model.LogLine> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    read_from(mut store) { mut tx =>
+        try {
+            ensure_run(mut tx, run_id)?
+            select_logs(mut tx, run_id, filter)?
+        }
+    }?
+}
+
+/// Inserts events atomically and returns their assigned ids.
+pub fn Store.insert_events(
+    mut store: Store,
+    run_id: i64,
+    events: [procscope.core.model.NewEvent],
+) -> Vec<i64> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let rows = [event_params(run_id, event)? for event in events]
+    write_to(mut store) { mut tx =>
+        try {
+            ensure_run(mut tx, run_id)?
+            insert_each(mut tx, INSERT_EVENT_SQL, rows)?
+        }
+    }?
+}
+
+/// Exports a complete run as one compact JSON document: `schema_version`, run summary, processes,
+/// tree samples, per-process samples, events and logs, with every object's keys sorted.
+pub fn Store.export_run_json(mut store: Store, run_id: i64) -> str needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    read_from(mut store) { mut tx => try { export_document(mut tx, run_id)? } }?
+}
+
+/// Builds the anomaly-engine input for a run from its persisted samples and logs, all sorted by
+/// `t_ms` (and pid for process samples).
+pub fn Store.analysis_input(
+    mut store: Store,
+    run_id: i64,
+) -> procscope.core.model.AnalysisInput needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    read_from(mut store) { mut tx =>
+        try {
+            ensure_run(mut tx, run_id)?
+            procscope.core.model.AnalysisInput {
+                tree: select_tree_samples(mut tx, run_id)?,
+                processes: select_process_samples(mut tx, run_id, .None)?,
+                logs: select_logs(mut tx, run_id, LogFilter {})?,
+            }
+        }
+    }?
+}

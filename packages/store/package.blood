@@ -1,0 +1,7 @@
+Package {
+    name: "procscope.store"
+    deps: [
+        Dep { name: "procscope.core" }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
