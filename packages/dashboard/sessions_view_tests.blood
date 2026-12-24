@@ -69,6 +69,21 @@ test "filters by a local calendar date range" {
     assert visible(screen) == [2]
 }
 
+test "says when a date is not understood instead of ignoring it silently" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/")
+    for (field, caption) in [("from", "From date"), ("to", "To date")] {
+        for value in ["2023-1-1", "01/01/2023", "2023-02-30"] {
+            screen.type_into(input(field), value)?
+            assert screen.shows("$caption: use YYYY-MM-DD")
+            assert visible(screen) == [1, 2, 3, 4]
+        }
+        for value in ["2023-01-01", "", "  "] {
+            screen.type_into(input(field), value)?
+            assert !screen.shows("$caption: use YYYY-MM-DD")
+        }
+    }
+}
+
 test "combines filters and keeps their current state" {
     let screen = procscope.dashboard.testing.Screen.loaded("#/")
     for (field, value) in [

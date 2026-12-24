@@ -207,3 +207,28 @@ test "concurrent writers wait for each other instead of failing" {
         assert raw_text(path, "PRAGMA integrity_check")? == "ok"
     }
 }
+
+test "a run can still be finished after the disk filled up" {
+    provide { std.sim.SimDisk, std.sys.Clock.Test } {
+        provide { std.sys.SimFs } {
+            let store = procscope.store.Store.open("/sessions.db")?
+            defer procscope.store.Store.close(move store)
+            let run = store.create_run(demo_meta())?
+            let writer = procscope.store.BatchWriter.new()
+            writer.push_log(run, log_line(0, .Stdout, .None, "kept"))
+            writer.flush(mut store)?
+
+            let used = std.sys.Fs.stat("/sessions.db")?.len + std.sys.Fs.stat("/sessions.db-wal")?.len
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + 65_536 })
+            for t_ms in 1u64..200 { writer.push_log(run, log_line(t_ms, .Stdout, .None, "x".repeat(4_000))) }
+            let .Err(refused) = (try writer.flush(mut store)) else { assert false; return }
+            assert refused.message() == "sqlite error: database or disk is full"
+
+            store.finish_run(run, 5_000, .Some(1), .None)?
+            let finished = store.get_run(run)?
+            assert finished.ended_at_ms == .Some(5_000)
+            assert finished.exit_code == .Some(1)
+            assert [line.line.clone() for line in store.logs(run, procscope.store.LogFilter {})?] == ["kept"]
+        }
+    }
+}

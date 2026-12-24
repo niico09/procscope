@@ -133,12 +133,17 @@ pub struct FieldText {
     name: str
     /// Hint shown while the field is empty.
     placeholder: str
+    /// What is wrong with the value, shown beside the caption.
+    problem: Option<str> = .None
 }
 
 /// A labeled text field.
 pub fn field<Msg>(mut v: ui.View<Msg>, key: str, about: FieldText, value: str, send: |move str| -> Msg) {
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-        label(mut v, "caption", about.caption, 11.0, ui.FACE_SEMIBOLD, MUTED)
+        match about.problem {
+            .Some(problem) => label(mut v, "caption", "${about.caption}: $problem", 11.0, ui.FACE_SEMIBOLD, DANGER)
+            .None => label(mut v, "caption", about.caption, 11.0, ui.FACE_SEMIBOLD, MUTED)
+        }
         v.stack("box", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 } }) { mut v =>
             let style = v.style(ui.Style {
                 bg: .Some(ink(SURFACE)), border: .Some(ink(BORDER)), border_w: 1.0, radius: 6.0

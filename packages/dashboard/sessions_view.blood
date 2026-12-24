@@ -37,6 +37,8 @@ priv fn filter(
     field: procscope.dashboard.sessions.FilterField, current: str, mut v: ui.View<procscope.dashboard.sessions.Msg>,
 ) {
     let (key, about) = describe(field)
+    let is_date = field is .From | .To
+    if is_date && procscope.dashboard.filters.is_unreadable_date(current) { about.problem = .Some("use YYYY-MM-DD") }
     procscope.dashboard.widgets.field(mut v, key, about, current, { move value => .Filter { field, value } })
 }
 

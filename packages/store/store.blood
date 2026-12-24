@@ -23,6 +23,8 @@ priv const FINISH_RUN_SQL: str = "UPDATE runs SET ended_at_ms = ?1, exit_code = 
 /// it in a mutex, or opens a second store on the same path.
 pub linear struct Store {
     priv db: bsqlite.Database,
+    /// Where to connect again after a failure that ended the connection.
+    priv path: str,
 }
 
 /// Opens (or creates) the database at `path` in WAL mode and runs migrations.
@@ -34,7 +36,7 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails 
 
 /// Closes the connection. The last one to close moves the log into the main file.
 pub fn Store.close(move store: Store) needs { std.sys.Fs } {
-    let Store { db } = move store
+    let Store { db, .. } = move store
     bsqlite.Database.close(move db)
 }
 
@@ -58,7 +60,16 @@ priv fn open_once(path: str) -> Store needs { std.sys.Fs } fails { StoreError } 
     errdefer bsqlite.Database.close(move db)
     configure(mut db)?
     migrate(mut db)?
-    Store { db }
+    Store { db, path: path.clone() }
+}
+
+/// Connects again if a failed write, on a full disk for example, ended the connection: the engine
+/// only lets such a connection be closed. What was committed before is intact.
+priv fn reconnect_if_ended(mut store: Store) needs { std.sys.Fs } fails { StoreError } {
+    if !store.db.is_poisoned() { return }
+    let Store { db, .. } = open_once(store.path)?
+    let ended = std.mem.replace(mut store.db, move db)
+    bsqlite.Database.close(move ended)
 }
 
 priv fn configure(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError } {
@@ -78,7 +89,7 @@ priv fn write_to<T>(
     mut store: Store,
     body: (mut bsqlite.Database) -> Result<T, StoreError> from { body },
 ) -> T needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
-    retry_busy() { try { in_transaction(mut store.db, .Write, body)? } }?
+    retry_busy() { try { reconnect_if_ended(mut store)?; in_transaction(mut store.db, .Write, body)? } }?
 }
 
 /// Runs `body` against one consistent snapshot.
@@ -86,7 +97,7 @@ priv fn read_from<T>(
     mut store: Store,
     body: (mut bsqlite.Database) -> Result<T, StoreError> from { body },
 ) -> T needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
-    retry_busy() { try { in_transaction(mut store.db, .Read, body)? } }?
+    retry_busy() { try { reconnect_if_ended(mut store)?; in_transaction(mut store.db, .Read, body)? } }?
 }
 
 /// Inserts run metadata and returns the assigned run id.

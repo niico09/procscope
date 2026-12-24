@@ -6,9 +6,12 @@
 namespace procscope.cli
 
 priv const FAILURE_EXIT_CODE: u8 = 1
+/// Descriptor of standard error.
+priv const LAST_STANDARD_STREAM: i32 = 2
 
 /// Runs the command given on the command line.
 pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.os.Libc } { occupy_standard_streams() }
     // A closed terminal must show up as a failed write, not end the recording.
     std.sys.Process.ignore_sigpipe()
     let invocation = parse_arguments(program_words()) catch {
@@ -41,6 +44,22 @@ pub fn main() -> u8 needs { std.sys.Host } {
         .Inspect { db, query } => provide { std.os.Libc, std.sys.FsSys } { try inspect(db, query) },
     }
     report_outcome(finished)
+}
+
+/// Opens `/dev/null` in place of every standard stream that was closed at the start.
+///
+/// The system gives a new descriptor the lowest free number. Without this, a pipe or the signal
+/// watcher would become standard output, and echoing the target's output to it would never end.
+priv fn occupy_standard_streams() needs { std.os.Libc } {
+    loop {
+        // Without /dev/null there is nothing better to offer than the closed stream. The target
+        // inherits standard input, so the descriptor must not close on exec.
+        let fd = std.os.Libc.open("/dev/null", std.os.O_RDWR, 0) catch { std.os.Errno { .. } => return }
+        if fd > LAST_STANDARD_STREAM {
+            close_raw(fd)
+            return
+        }
+    }
 }
 
 /// Takes over SIGINT and SIGTERM. This must happen before the task threads exist: a thread created

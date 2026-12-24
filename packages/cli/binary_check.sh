@@ -40,6 +40,23 @@ expect "a wrong option gives 2" 2 "$(exit_code "$binary" run --interval 1s -- tr
 expect "help gives 0" 0 "$(exit_code "$binary" --help)"
 expect "a mark without a live run gives 1" 1 "$(exit_code "$binary" mark --db "$root/a.db" text)"
 
+# Without its standard streams, procscope must not lose the target's output or make it wait.
+for closed in stdin stdout stderr; do
+    captured() { "$binary" run --db "$root/$closed.db" -- sh -c "cat; echo out; echo err >&2; seq 1 30000; echo end >'$root/$closed.end'"; }
+    case $closed in
+        stdin) (captured <&- >/dev/null 2>"$root/err") ;;
+        stdout) (captured </dev/null >&- 2>/dev/null) ;;
+        stderr) (captured </dev/null >/dev/null 2>&-) ;;
+    esac &
+    pid=$!
+    wait_for "$root/$closed.end" && ended=yes || { ended=no; kill "$pid"; }
+    wait "$pid"
+    expect "with $closed closed the target ends" yes "$ended"
+    "$binary" export 1 --db "$root/$closed.db" --out "$root/$closed.json"
+    expect "with $closed closed every line is stored" 30002 "$(command grep -c '"line":' "$root/$closed.json")"
+done
+expect "a closed standard input is empty for the target" "" "$(command grep 'Bad file descriptor' "$root/stdin.json")"
+
 # A shell script starts background commands with SIGINT ignored; procscope must still honor it.
 for signal in INT:130 TERM:143; do
     name=${signal%:*}
