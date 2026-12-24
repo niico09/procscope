@@ -26,9 +26,9 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - [x] T3 (S2-S4) `gpu` (NVML shim, amdgpu, no-op, composite). Route: delegated (parallel).
 - [x] T4 (S2, S3) `anomaly` and `stats`. Route: delegated (parallel).
 - [x] T5 (S2, S3) `store` on `bsqlite`. Route: delegated (parallel).
-- [ ] T6 (S2-S4) CLI: run, attach, mark, diff, export. Depends on T2-T5. Route: delegated (parent context backstop).
+- [x] T6 (S2-S4) CLI: run, attach, mark, diff, export. Depends on T2-T5. Route: delegated (parent context backstop).
 - [x] T9 (S3, S6) Dashboard in Blood compiled to Wasm on `pkg/ui/web`, replacing `ui/`. Only the JavaScript a browser needs to load Wasm and call `fetch` remains. Route: delegated (parallel), feasibility gate first.
-- [ ] T10 (S4, S7) HTTP server and `ui` command. Depends on T5 and T6.
+- [ ] T10 (S4, S7) HTTP server and `ui` command. Depends on T5 and T6. Route: delegated (parent context backstop).
 - [ ] T11 (S6, S7) Integrate the dashboard: embed its Wasm assets in the `procscope` binary, serve them from `procscope ui`, and check it end to end against the real API. Depends on T9 and T10. Also fix the comparator gaps recorded in the Log.
 - [ ] T7 (S2) Parity check between the Rust and Blood binaries, with overhead measured.
 - [ ] T8 (S5) Remove Rust, update README, `CLAUDE.md` and `docs/plan.md`.
@@ -57,5 +57,9 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - T9 vendored code: the browser host JavaScript is byte-identical to upstream commit `c1d2aff` (MIT), needed because the 0.0.22 host does not draw canvas strokes; the shader is identical to the 0.0.22 one. Only the Canvas 2D path was exercised, not WebGPU.
 - T9 defect inherited from `ui/`: `alignSeriesColumns` fills timestamps a run did not sample with nulls, which draw as gaps. Two real runs rarely share timestamps, so comparator (and per-subprocess) curves break into dots. Fix in T11: distinguish "not sampled at this tick" from "metric unavailable" and join across the former.
 - T9 slow path: the worker measured about 200 ms per pointer move in per-subprocess mode on a synthetic one-hour run.
+- T6: 37 Rust tests ported (48 in Blood); full workspace suite 138 passed. Build: `blood build procscope.cli.main --release -o <path>`. Parent checks: `packages/cli/binary_check.sh` gives 23 ok on both the Rust and the Blood release binaries.
+- T6 worker measurements, to be repeated in T7: CPU 3.5% (Blood) vs 3.9% (Rust) over 15 s, both above the 1% target; RSS 42 MB vs 36 MB; 600,000 log lines in 3.5 s vs 1.1 s, with identical stored output.
+- T6 differences: a non-UTF-8 `--db` exits with 2; malformed control messages carry Blood's JSON wording; `RUST_LOG` supports levels, `off` and `target=level` only, and lower-layer targets are named `procscope.proc...`; over-long socket paths fail with other wording; one task serves all control connections, so a mark waiting on a locked database delays the others.
+- Blood limit: `std.sys.Signals.open` must run before `PoolTasks` is provided, or SIGINT kills the process.
 
 Sources: https://blood-lang.org/, https://github.com/anomalyco/blood/tree/v0.0.22
