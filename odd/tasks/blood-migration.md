@@ -27,9 +27,9 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - [x] T4 (S2, S3) `anomaly` and `stats`. Route: delegated (parallel).
 - [x] T5 (S2, S3) `store` on `bsqlite`. Route: delegated (parallel).
 - [ ] T6 (S2-S4) CLI: run, attach, mark, diff, export. Depends on T2-T5. Route: delegated (parent context backstop).
-- [ ] T9 (S3, S6) Dashboard in Blood compiled to Wasm on `pkg/ui/web`, replacing `ui/`. Only the JavaScript a browser needs to load Wasm and call `fetch` remains. Route: delegated (parallel), feasibility gate first.
+- [x] T9 (S3, S6) Dashboard in Blood compiled to Wasm on `pkg/ui/web`, replacing `ui/`. Only the JavaScript a browser needs to load Wasm and call `fetch` remains. Route: delegated (parallel), feasibility gate first.
 - [ ] T10 (S4, S7) HTTP server and `ui` command. Depends on T5 and T6.
-- [ ] T11 (S6, S7) Integrate the dashboard: embed its Wasm assets in the `procscope` binary, serve them from `procscope ui`, and check it end to end against the real API. Depends on T9 and T10.
+- [ ] T11 (S6, S7) Integrate the dashboard: embed its Wasm assets in the `procscope` binary, serve them from `procscope ui`, and check it end to end against the real API. Depends on T9 and T10. Also fix the comparator gaps recorded in the Log.
 - [ ] T7 (S2) Parity check between the Rust and Blood binaries, with overhead measured.
 - [ ] T8 (S5) Remove Rust, update README, `CLAUDE.md` and `docs/plan.md`.
 
@@ -53,5 +53,9 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - L5 (2026-12-24, owner, verbatim): "después del servidor integrá el dashboard". Adds T11.
 - L6 (2026-12-24, owner, verbatim): "después del dashboard hacé la comparación con Rustnp". Confirms T7 after T11.
 - L7 (2026-12-24, owner, verbatim): "si hay paridad, borrá Rust y actualizá los docs". Authorizes T8 under the condition in S5.
+- T9: ported on branch `blood-port/dashboard`; merged in T11. Parent checks: 129 tests pass through `packages/dashboard/tools/test.sh`, the wasm32 build works (1.7 MB), and the three views render on fixtures in headless Chromium. Plain `blood test` refuses these tests on machines with desktop development headers (`GNU-style inline assembly is disabled`).
+- T9 vendored code: the browser host JavaScript is byte-identical to upstream commit `c1d2aff` (MIT), needed because the 0.0.22 host does not draw canvas strokes; the shader is identical to the 0.0.22 one. Only the Canvas 2D path was exercised, not WebGPU.
+- T9 defect inherited from `ui/`: `alignSeriesColumns` fills timestamps a run did not sample with nulls, which draw as gaps. Two real runs rarely share timestamps, so comparator (and per-subprocess) curves break into dots. Fix in T11: distinguish "not sampled at this tick" from "metric unavailable" and join across the former.
+- T9 slow path: the worker measured about 200 ms per pointer move in per-subprocess mode on a synthetic one-hour run.
 
 Sources: https://blood-lang.org/, https://github.com/anomalyco/blood/tree/v0.0.22
