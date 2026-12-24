@@ -5,7 +5,7 @@ namespace procscope.dashboard.chart_data
 
 priv const MIB: f64 = 1048576.0
 
-priv fn mib(values: Vec<f64>) -> Vec<Option<f64>> { [.Some(value * MIB) for value in values] }
+priv fn mib(values: Vec<f64>) -> Vec<Sample> { [.Value(value * MIB) for value in values] }
 
 test "align returns empty x and columns for empty input" {
     assert align([], .Cpu) == ChartData { x: [], columns: [] }
@@ -22,22 +22,22 @@ test "align sorts the unique timestamp union of any number of series" {
     let aligned = align([a, b], .Cpu)
     assert aligned.x == [0, 250, 500]
     assert aligned.columns.len() == 2
-    assert aligned.columns[0] == [.None, .None, .Some(50.0)]
-    assert aligned.columns[1] == [.None, .Some(25.0), .Some(75.0)]
+    assert aligned.columns[0] == [.Unavailable, .NotSampled, .Value(50.0)]
+    assert aligned.columns[1] == [.NotSampled, .Value(25.0), .Value(75.0)]
 }
 
 test "align handles different lengths and intervals" {
     let aligned = align([procscope.dashboard.fixtures.series(), procscope.dashboard.fixtures.series_b()], .Rss)
     assert aligned.x == [0, 250, 500, 750, 1000]
-    assert aligned.columns[0] == [.Some(100.0 * MIB), .Some(110.0 * MIB), .None, .Some(120.0 * MIB), .Some(130.0 * MIB)]
-    assert aligned.columns[1] == [.Some(90.0 * MIB), .None, .Some(110.0 * MIB), .None, .Some(140.0 * MIB)]
+    assert aligned.columns[0] == [.Value(100.0 * MIB), .Value(110.0 * MIB), .Unavailable, .Value(120.0 * MIB), .Value(130.0 * MIB)]
+    assert aligned.columns[1] == [.Value(90.0 * MIB), .NotSampled, .Value(110.0 * MIB), .NotSampled, .Value(140.0 * MIB)]
 }
 
-test "align preserves missing values and fills only missing timestamps" {
+test "align tells missing values from missing timestamps" {
     let aligned = align([procscope.dashboard.fixtures.series(), procscope.dashboard.fixtures.series_b()], .Gpu)
     assert aligned.x == [0, 250, 500, 750, 1000]
-    assert aligned.columns[0] == [.Some(10.0), .None, .Some(62.5), .Some(15.0), .Some(12.0)]
-    assert aligned.columns[1] == [.Some(8.0), .None, .Some(50.0), .None, .Some(10.0)]
+    assert aligned.columns[0] == [.Value(10.0), .Unavailable, .Value(62.5), .Value(15.0), .Value(12.0)]
+    assert aligned.columns[1] == [.Value(8.0), .NotSampled, .Value(50.0), .NotSampled, .Value(10.0)]
 }
 
 test "align does not mutate its input" {
@@ -52,8 +52,8 @@ test "totals copies the timestamps and selected metrics while preserving missing
     let data = totals(procscope.dashboard.fixtures.series(), [.Rss, .Cpu])
     assert data.x == [0, 250, 500, 750, 1000]
     assert data.columns.len() == 2
-    assert data.columns[0] == [.Some(100.0 * MIB), .Some(110.0 * MIB), .None, .Some(120.0 * MIB), .Some(130.0 * MIB)]
-    assert data.columns[1] == [.Some(10.5), .Some(25.0), .Some(145.2), .Some(40.0), .Some(30.0)]
+    assert data.columns[0] == [.Value(100.0 * MIB), .Value(110.0 * MIB), .Unavailable, .Value(120.0 * MIB), .Value(130.0 * MIB)]
+    assert data.columns[1] == [.Value(10.5), .Value(25.0), .Value(145.2), .Value(40.0), .Value(30.0)]
 }
 
 test "totals returns only the time axis when no metrics are selected" {
@@ -136,7 +136,7 @@ test "process_dataset merges process samples onto a sorted unique timestamp unio
     assert dataset.data.x == [0, 250, 500, 750, 1000]
     assert dataset.data.columns.len() == 2
     assert dataset.data.columns[0] == mib([50.0, 58.0, 62.0, 66.0, 72.0])
-    assert dataset.data.columns[1] == [.Some(25.0 * MIB), .None, .Some(40.0 * MIB), .None, .Some(45.0 * MIB)]
+    assert dataset.data.columns[1] == [.Value(25.0 * MIB), .NotSampled, .Value(40.0 * MIB), .NotSampled, .Value(45.0 * MIB)]
     assert dataset.labels == ["firefox (#100)", "Web Content (#101)"]
     assert dataset.pids == [100, 101]
 }
@@ -144,7 +144,7 @@ test "process_dataset merges process samples onto a sorted unique timestamp unio
 test "process_dataset preserves missing values where a process has a sample" {
     let first = procscope.dashboard.fixtures.process_samples().processes[0].clone()
     first.series.pss_bytes[0] = .None
-    assert process_dataset([first], .Ram).data.columns[0][0] == .None
+    assert process_dataset([first], .Ram).data.columns[0][0] == .Unavailable
 }
 
 test "process_dataset returns an empty time axis and no columns for empty input" {

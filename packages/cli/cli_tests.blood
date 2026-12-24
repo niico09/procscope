@@ -79,7 +79,7 @@ priv fn run_cli(sandbox: Sandbox, directory: str, words: Vec<str>) -> Reply
         }
         .Serve { db, port } => {
             let signals = std.sys.Signals.open([.Int, .Term])?
-            let served = try serve_ui(db, port, signals)
+            let served = try serve_ui(db, port, procscope.server.AssetBundle.placeholder(), signals)
             std.sys.Signals.close(move signals)?
             served
         }

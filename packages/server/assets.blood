@@ -26,6 +26,15 @@ pub enum AssetError {
     Duplicate { path: str },
 }
 
+/// What is wrong with the set, for the person who built it.
+pub fn AssetError.message(error: AssetError) -> str {
+    match error {
+        .MissingIndex => "there is no $INDEX_PATH",
+        .BadPath(path) => "$path is not a path a page can have",
+        .Duplicate(path) => "$path is there twice",
+    }
+}
+
 /// A checked set of assets.
 pub struct AssetBundle {
     /// Unique, valid paths; one of them is `INDEX_PATH`.
@@ -47,7 +56,7 @@ pub fn AssetBundle.new(move assets: Vec<Asset>) -> AssetBundle fails { AssetErro
     AssetBundle { assets }
 }
 
-/// The page shown while no dashboard is embedded.
+/// The page of a build without the dashboard.
 pub fn AssetBundle.placeholder() -> AssetBundle {
     let page: [u8] = PLACEHOLDER_PAGE
     AssetBundle {
@@ -88,7 +97,7 @@ priv const PLACEHOLDER_PAGE: str = """
     <head><meta charset="utf-8"><title>procscope</title></head>
     <body>
     <h1>procscope</h1>
-    <p>This build has no dashboard. The JSON API is available under <a href="/api/runs">/api/runs</a>.</p>
+    <p>This build has no dashboard. <code>packages/dashboard/tools/build.sh</code> builds one that does. The JSON API is available under <a href="/api/runs">/api/runs</a>.</p>
     </body>
     </html>
     """

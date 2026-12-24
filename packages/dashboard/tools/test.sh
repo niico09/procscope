@@ -1,5 +1,6 @@
 #!/bin/sh
-# Runs the dashboard tests natively on a Linux machine that has desktop development headers.
+# Runs every test of the workspace, or the ones named, also on a Linux machine that has desktop
+# development headers.
 #
 # Blood 0.0.22 compiles the C sources of its packages without inline assembly, but the Linux shell
 # of `ui` uses it as soon as it finds the headers of a window system, so `blood test` refuses every
@@ -27,4 +28,4 @@ clang=$(command -v clang)
 printf '#!/bin/sh\nexec "%s" --sysroot="%s" "$@"\n' "$clang" "$root/sys" > "$root/bin/clang"
 chmod +x "$root/bin/clang"
 
-BLOOD_CC="$root/bin/clang" blood test "${@:-procscope.dashboard}"
+BLOOD_CC="$root/bin/clang" blood test "$@"

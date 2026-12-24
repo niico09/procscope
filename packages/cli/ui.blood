@@ -3,8 +3,10 @@ namespace procscope.cli
 
 priv const DEFAULT_PORT: u16 = 4_747
 
-/// Serves the recorded runs on 127.0.0.1 until `signals` delivers one, and answers 128 plus it.
-priv fn serve_ui(db: Option<str>, port: u16, signals: std.sys.SignalWatcher) -> i32
+/// Serves the recorded runs and the page in `assets` on 127.0.0.1 until `signals` delivers one, and answers 128 plus it.
+priv fn serve_ui(
+    db: Option<str>, port: u16, move assets: procscope.server.AssetBundle, signals: std.sys.SignalWatcher,
+) -> i32
     needs {
         std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
     }
@@ -20,7 +22,7 @@ priv fn serve_ui(db: Option<str>, port: u16, signals: std.sys.SignalWatcher) -> 
         procscope.server.Server.close(move server)
         fail failure
     }
-    let site = procscope.server.Site { database, assets: procscope.server.AssetBundle.placeholder() }
+    let site = procscope.server.Site { database, assets }
     let signal = procscope.server.Server.serve(move server, site, signals) catch {
         procscope.server.ServerError.Io { cause } => fail io_context(cause, "the server failed"),
         procscope.server.ServerError.Setup { message } => fail Failure.new(message.clone()).context("the server failed"),
@@ -48,5 +50,20 @@ priv fn has_schema(path: str) -> bool needs { std.sys.Fs } {
     match version {
         .Ok(.Some(.Int(number))) => number != 0,
         _ => true,
+    }
+}
+
+/// The embedded dashboard, or the page that says there is none in a build without it.
+priv fn dashboard_assets() -> procscope.server.AssetBundle needs { procscope.dashboard.web.Embedded } fails { Failure } {
+    let files = procscope.dashboard.web.files() catch {
+        std.Malformed { .. } => fail Failure.new("the embedded dashboard has a path that is not UTF-8")
+    }
+    if files.is_empty() { return procscope.server.AssetBundle.placeholder() }
+    let assets = [
+        procscope.server.Asset { path: file.path.clone(), content_type: file.content_type.clone(), bytes: file.bytes.clone() }
+        for file in files
+    ]
+    procscope.server.AssetBundle.new(assets) catch {
+        error => fail Failure.new("the embedded dashboard cannot be served: ${error.message()}")
     }
 }

@@ -1,0 +1,7 @@
+Package {
+    name: "procscope.dashboard.web"
+    ffi: Ffi {
+        symbols: ["ps_web_*"]
+        common: Link { c_sources: ["embed.c"], c_flags: ["-std=c23", "-Wall", "-Wextra"] }
+    }
+}

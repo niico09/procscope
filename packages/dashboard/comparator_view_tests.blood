@@ -80,8 +80,8 @@ test "loads selectors and comparison data and draws aligned charts" {
     assert rss.lines[1].label == "B — firefox #2" && rss.lines[1].color == 0x4cc38a
     assert rss.data.x == [0, 250, 500, 750, 1000]
     let mib = 1048576.0
-    assert rss.data.columns[0] == [.Some(100.0 * mib), .Some(110.0 * mib), .None, .Some(120.0 * mib), .Some(130.0 * mib)]
-    assert rss.data.columns[1] == [.Some(90.0 * mib), .None, .Some(110.0 * mib), .None, .Some(140.0 * mib)]
+    assert rss.data.columns[0] == [.Value(100.0 * mib), .Value(110.0 * mib), .Unavailable, .Value(120.0 * mib), .Value(130.0 * mib)]
+    assert rss.data.columns[1] == [.Value(90.0 * mib), .NotSampled, .Value(110.0 * mib), .NotSampled, .Value(140.0 * mib)]
 
     screen.activate(side_a.child("open"))
     screen.activate(side_b.child("open"))

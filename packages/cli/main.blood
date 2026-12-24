@@ -31,7 +31,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
         }
         .Serve { db, port } => {
             let signals = watch_signals() catch { failure => return report_outcome(.Err(failure)) }
-            let served = provide { std.tasks.PoolTasks } { try serve_ui(db, port, signals) }
+            let served = provide { std.tasks.PoolTasks, procscope.dashboard.web.Embedded } {
+                try { serve_ui(db, port, dashboard_assets()?, signals)? }
+            }
             // As above, the process is about to exit.
             let _ = try std.sys.Signals.close(move signals)
             served

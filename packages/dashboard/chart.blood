@@ -10,6 +10,8 @@ pub const MARKER_HIT_TOLERANCE_PX: f64 = 8.0
 priv const DRAG_THRESHOLD_PX: f64 = 5.0
 /// Pixels summarized by one minimum and one maximum when samples are denser than the screen.
 priv const BUCKET_PX: f64 = 2.0
+/// Points this close in height to the start of a level line are joined to it as one piece.
+priv const LEVEL_PX: f64 = 0.25
 /// Free space above and below the data, as a fraction of its extent.
 priv const RANGE_PAD: f64 = 0.1
 priv const TICK_TARGET: f64 = 5.0
@@ -140,12 +142,12 @@ pub fn layout(data: procscope.dashboard.chart_data.ChartData, w: f64, h: f64, vi
 ///
 /// The range does not cross zero just because of its padding, and is never empty.
 pub fn value_range(data: procscope.dashboard.chart_data.ChartData, x: Range) -> Range {
-    let (from, to) = visible(data.x, x)
     let low = std.f64.INFINITY
     let high = -std.f64.INFINITY
     for column in data.columns {
+        let (from, to) = visible(data.x, column, x)
         for i in from..to {
-            if procscope.dashboard.format.finite(column[i]) is .Some(value) {
+            if column[i].point() is .Some(value) {
                 low = low.min(value)
                 high = high.max(value)
             }
@@ -160,16 +162,18 @@ pub fn value_range(data: procscope.dashboard.chart_data.ChartData, x: Range) -> 
     }
 }
 
-/// The visible pieces of one line. A missing sample breaks the line, as it does in the data.
+/// The visible pieces of one line. A sample without a value breaks the line; a time at which only
+/// other lines were sampled does not. Nothing is drawn before the first sample or after the last.
 ///
-/// Where samples are denser than the screen, each pair of pixels keeps its first, lowest, highest
-/// and last sample, so spikes survive.
-pub fn segments(x: [u64], column: [Option<f64>], plot: Plot) -> Vec<Segment> {
-    let (from, to) = visible(x, plot.x)
+/// Where samples are denser than the screen, each pair of pixels keeps its lowest and its highest
+/// sample, so spikes survive. Level stretches, such as an idle process, are one piece.
+pub fn segments(x: [u64], column: [procscope.dashboard.chart_data.Sample], plot: Plot) -> Vec<Segment> {
+    let (from, to) = visible(x, column, plot.x)
     let out: Vec<Segment> = []
     let stretch: Vec<(f64, f64)> = []
     for i in from..to {
-        if procscope.dashboard.format.finite(column[i]) is .Some(value) {
+        if column[i] is .NotSampled { continue }
+        if column[i].point() is .Some(value) {
             stretch.push((plot.x_px(x[i].to_f64()), plot.y_px(value)))
         } else {
             push_stretch(mut out, stretch, plot.w)
@@ -206,13 +210,20 @@ pub fn tick_unit(metric: procscope.dashboard.chart_data.SeriesMetric, range: Ran
 /// Label of a time tick, in seconds since the run start.
 pub fn time_label(t_ms: f64) -> str { "${procscope.dashboard.format.fixed(t_ms / 1000.0, 1)}s" }
 
-/// Index range of the samples inside `x`, plus one neighbor on each side.
-priv fn visible(times: [u64], x: Range) -> (u64, u64) {
+/// Index range from the first to the last sample of `column` that its line inside `x` needs: the
+/// ones in the window and the nearest one on each side. Empty when the line does not reach `x`.
+priv fn visible(times: [u64], column: [procscope.dashboard.chart_data.Sample], x: Range) -> (u64, u64) {
     let from: u64 = 0
     while from + 1 < times.len() && times[from + 1].to_f64() < x.min { from += 1 }
+    while from > 0 && column[from] is .NotSampled { from -= 1 }
+    while from < times.len() && column[from] is .NotSampled { from += 1 }
+
     let to = times.len()
     while to > from + 1 && times[to - 2].to_f64() > x.max { to -= 1 }
-    (from, to)
+    while to < times.len() && column[to - 1] is .NotSampled { to += 1 }
+    while to > from && column[to - 1] is .NotSampled { to -= 1 }
+
+    if from == to || times[to - 1].to_f64() < x.min || times[from].to_f64() > x.max { (0, 0) } else { (from, to) }
 }
 
 /// Appends the line through one uninterrupted stretch of points.
@@ -224,12 +235,26 @@ priv fn push_stretch(mut out: Vec<Segment>, points: Vec<(f64, f64)>, width: f64)
         return
     }
     let kept = decimate(points)
+    let from = kept[0]
+    let to = kept[0]
     for i in 1..kept.len() {
-        if clip(kept[i - 1], kept[i], width) is .Some(segment) { out.push(segment) }
+        let is_level = (to.1 - from.1).abs() < LEVEL_PX && (kept[i].1 - from.1).abs() < LEVEL_PX
+        if !is_level {
+            push_piece(mut out, from, to, width)
+            from = to
+        }
+        to = kept[i]
     }
+    push_piece(mut out, from, to, width)
 }
 
-/// Keeps the first, lowest, highest and last point of every pixel bucket, in time order.
+priv fn push_piece(mut out: Vec<Segment>, from: (f64, f64), to: (f64, f64), width: f64) {
+    if from.0 == to.0 && from.1 == to.1 { return }
+    if clip(from, to, width) is .Some(segment) { out.push(segment) }
+}
+
+/// Keeps the lowest and the highest point of every pixel bucket, in time order, and both ends of
+/// the stretch. Each kept point is a stroke the browser paints again on every pointer move.
 priv fn decimate(points: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
     let out: Vec<(f64, f64)> = []
     let start: u64 = 0
@@ -243,11 +268,11 @@ priv fn decimate(points: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
             if points[end].1 > points[high].1 { high = end }
             end += 1
         }
+        if start == 0 && low > 0 && high > 0 { out.push(points[0]) }
+        out.push(points[std.num.min<u64>(low, high)])
+        if low != high { out.push(points[std.num.max<u64>(low, high)]) }
         let last = end - 1
-        let kept = [start, std.num.min<u64>(low, high), std.num.max<u64>(low, high), last]
-        for k in 0..kept.len() {
-            if k == 0 || kept[k] > kept[k - 1] { out.push(points[kept[k]]) }
-        }
+        if end == points.len() && low < last && high < last { out.push(points[last]) }
         start = end
     }
     out

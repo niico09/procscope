@@ -1,0 +1,47 @@
+/// The files of the dashboard page, embedded in the program.
+///
+/// They are present only in a program built by `packages/dashboard/tools/build.sh`. Any other build
+/// has none of them, so it cannot serve an outdated dashboard.
+namespace procscope.dashboard.web
+
+/// One file of the page.
+pub struct File {
+    /// Absolute URL path, such as `/index.html`.
+    pub path: str,
+    /// Value of its `Content-Type` header.
+    pub content_type: str,
+    pub bytes: Vec<u8>,
+}
+
+/// The table in `embed.c`, read through `files`.
+pub extern service Embedded {
+    priv fn count() -> std.ffi.CSize = "ps_web_count";
+    priv fn size(index: std.ffi.CSize) -> std.ffi.CSize = "ps_web_size";
+    priv fn path(index: std.ffi.CSize) -> std.ffi.CStr = "ps_web_path";
+    priv fn copy(index: std.ffi.CSize, mut out: [u8]) = "ps_web_copy";
+}
+
+/// A copy of every embedded file, or nothing in a build without the dashboard. Fails only if a path
+/// in `embed.c` is not UTF-8.
+pub fn files() -> Vec<File> needs { Embedded } fails { std.Malformed } {
+    [file_at(std.ffi.CSize.from_u64(index))? for index in 0..Embedded.count().to_u64()]
+}
+
+priv fn file_at(index: std.ffi.CSize) -> File needs { Embedded } fails { std.Malformed } {
+    let path = Embedded.path(index).to_str()?
+    let bytes: Vec<u8> = [0u8 for _ in 0..Embedded.size(index).to_u64()]
+    Embedded.copy(index, mut bytes)
+    let content_type = content_type_of(path)
+    File { path, content_type, bytes }
+}
+
+/// Browsers refuse scripts, styles and streamed WebAssembly with another type.
+priv fn content_type_of(path: str) -> str {
+    for (ending, content_type) in [
+        (".html", "text/html; charset=utf-8"), (".js", "text/javascript; charset=utf-8"),
+        (".css", "text/css; charset=utf-8"), (".svg", "image/svg+xml"), (".wasm", "application/wasm"),
+    ] {
+        if path.ends_with(ending) { return content_type.clone() }
+    }
+    "text/plain; charset=utf-8"
+}

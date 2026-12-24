@@ -65,12 +65,17 @@ pub fn label<Msg>(mut v: ui.View<Msg>, key: str, content: str, size: f32, face: 
 }
 
 /// Text on one line that fills its container and is cut at its edge.
+///
+/// The text gets a fixed width that no character can exceed: the canvas host squeezes a text into a
+/// narrower box instead of cutting it.
 pub fn clipped<Msg>(mut v: ui.View<Msg>, key: str, content: str, size: f32, face: u8, rgb: u32) {
     let box = ui.Box { style: v.style(ui.Style { clip_children: true }), w: .Fill, h: .Fixed { pt: size * 1.5 }, align: .Center }
-    v.row(key, box) { mut v =>
-        label(mut v, "text", content, size, face, rgb)
-    }
+    let style = text_style(mut v, size, face, rgb)
+    v.row(key, box) { mut v => v.text_box("text", content, .Fixed { pt: widest(content, size) }, .Hug, style) }
 }
+
+/// A width that `content` cannot exceed on one line.
+priv fn widest(content: str, size: f32) -> f32 { size * content.len.to_f32() }
 
 /// Layout of a bordered card.
 pub fn card<Msg>(mut v: ui.View<Msg>, border: u32, gap: f32) -> ui.Box {

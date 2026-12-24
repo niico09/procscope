@@ -141,7 +141,9 @@ priv fn fingerprint(lines: [Line], data: procscope.dashboard.chart_data.ChartDat
     let hash: u64 = 14695981039346656037
     for t in data.x { hash = mix(hash, t) }
     for column in data.columns {
-        for value in column { hash = mix(hash, if value is .Some(known) { known.to_bits() } else { 1 }) }
+        for sample in column {
+            hash = mix(hash, match sample { .Value(number) => number.to_bits(), .Unavailable => 1, .NotSampled => 2 })
+        }
     }
     for line in lines { hash = mix(mix(mix(hash, line.color.to_u64()), line.width.to_bits()), line.alpha.to_bits()) }
     hash

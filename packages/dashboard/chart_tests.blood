@@ -2,7 +2,12 @@
 namespace procscope.dashboard.chart
 
 priv fn data(x: Vec<u64>, columns: Vec<Vec<Option<f64>>>) -> procscope.dashboard.chart_data.ChartData {
-    procscope.dashboard.chart_data.ChartData { x: x.clone(), columns: columns.clone() }
+    procscope.dashboard.chart_data.ChartData { x: x.clone(), columns: [samples(column) for column in columns] }
+}
+
+/// Samples of a line that was sampled at every time.
+priv fn samples(values: Vec<Option<f64>>) -> Vec<procscope.dashboard.chart_data.Sample> {
+    [if value is .Some(number) { .Value(number) } else { .Unavailable } for value in values]
 }
 
 test "layout maps times and values to pixels and back" {
@@ -38,7 +43,7 @@ test "segments break at missing samples and keep an isolated sample as a point" 
     let x: Vec<u64> = [0, 10, 20, 30, 40]
     let column: Vec<Option<f64>> = [.Some(0.0), .Some(10.0), .None, .Some(5.0), .None]
     let plot = Plot { w: 400.0, h: 100.0, x: Range { min: 0.0, max: 40.0 }, y: Range { min: 0.0, max: 10.0 } }
-    assert segments(x, column, plot) == [
+    assert segments(x, samples(column), plot) == [
         Segment { x0: 0.0, y0: 100.0, x1: 100.0, y1: 0.0 }, Segment { x0: 300.0, y0: 50.0, x1: 300.0, y1: 50.0 },
     ]
 }
@@ -47,18 +52,37 @@ test "segments stop at the edges of a zoomed plot" {
     let x: Vec<u64> = [0, 100]
     let column: Vec<Option<f64>> = [.Some(0.0), .Some(100.0)]
     let plot = Plot { w: 50.0, h: 100.0, x: Range { min: 25.0, max: 75.0 }, y: Range { min: 0.0, max: 100.0 } }
-    assert segments(x, column, plot) == [Segment { x0: 0.0, y0: 75.0, x1: 50.0, y1: 25.0 }]
+    assert segments(x, samples(column), plot) == [Segment { x0: 0.0, y0: 75.0, x1: 50.0, y1: 25.0 }]
 }
 
 test "segments bound dense series and keep a one-sample spike" {
     let x: Vec<u64> = [i for i in 0..100000]
     let column: Vec<Option<f64>> = [if i == 54321 { .Some(100.0) } else { .Some(1.0) } for i in 0..100000]
     let plot = Plot { w: 600.0, h: 100.0, x: Range { min: 0.0, max: 99999.0 }, y: Range { min: 0.0, max: 100.0 } }
-    let drawn = segments(x, column, plot)
+    let drawn = segments(x, samples(column), plot)
     assert drawn.len() <= 1200
     let peak = false
     for segment in drawn { if segment.y0 == 0.0 { peak = true } }
     assert peak
+}
+
+test "segments of dense noise take two pieces per pixel pair and keep both ends" {
+    let x: Vec<u64> = [i for i in 0..60000]
+    let column: Vec<Option<f64>> = [.Some((i * 7919 % 101).to_f64()) for i in 0..60000]
+    let plot = Plot { w: 600.0, h: 100.0, x: Range { min: 0.0, max: 59999.0 }, y: Range { min: 0.0, max: 100.0 } }
+    let drawn = segments(x, samples(column), plot)
+    assert drawn.len() <= 2 * 301 + 2
+    assert drawn[0].x0 == 0.0 && drawn[drawn.len() - 1].x1 == 600.0
+}
+
+test "segments join a level stretch without moving the steps around it" {
+    let x: Vec<u64> = [0, 10, 20, 30, 40]
+    let column: Vec<Option<f64>> = [.Some(0.0), .Some(5.0), .Some(5.0), .Some(5.0), .Some(10.0)]
+    let plot = Plot { w: 400.0, h: 100.0, x: Range { min: 0.0, max: 40.0 }, y: Range { min: 0.0, max: 10.0 } }
+    assert segments(x, samples(column), plot) == [
+        Segment { x0: 0.0, y0: 100.0, x1: 100.0, y1: 50.0 }, Segment { x0: 100.0, y0: 50.0, x1: 300.0, y1: 50.0 },
+        Segment { x0: 300.0, y0: 50.0, x1: 400.0, y1: 0.0 },
+    ]
 }
 
 test "ticks are round numbers inside the range" {
