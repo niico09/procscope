@@ -17,7 +17,7 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 
 - [x] T1 (S1, S2) Workspace and `model`. Route: inline.
 - [x] T2 (S2-S4) `procfs` and `tree`. Route: delegated (parallel).
-- [ ] T3 (S2-S4) `gpu` (NVML shim, amdgpu, no-op, composite). Route: delegated (parallel).
+- [x] T3 (S2-S4) `gpu` (NVML shim, amdgpu, no-op, composite). Route: delegated (parallel).
 - [x] T4 (S2, S3) `anomaly` and `stats`. Route: delegated (parallel).
 - [ ] T5 (S2, S3) `store` on `bsqlite`. Route: delegated (parallel).
 - [ ] T6 (S2-S4) CLI: run, attach, mark, diff, export. Depends on T2-T5.
@@ -37,5 +37,6 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - Finding: neither the Rust code nor `ui/` includes the HTTP API or the `procscope ui` command (Phase 3a in `docs/plan.md`), so the dashboard runs on contract fixtures until that is built.
 - T2: 10 Rust tests ported plus 5 new. The worker measured about 2.2 ms per full scan with 446 processes (about 0.9% of one core at 250 ms, before per-process samples), so T7 must measure total overhead. Differences: EPERM reads as EACCES; the log target is `procscope.proc.procfs`; the CLI must provide a `std.Log` layer that shows errors only by default.
 - T4: 22 Rust tests ported plus 2 new. The worker compared 600 generated cases (about 10,600 events) and reported byte-identical output. `analyze` returns `NewEvent` directly; `details` structs keep alphabetical fields to match `serde_json`.
+- T3: 14 Rust tests ported plus 4 new. NVML is reached through a C shim behind the `Nvml` service; backends are a closed enum because Blood traits cannot declare `needs`. The live NVML path and the shim have only a manual smoke check (real driver, fake library, missing library), not an automated test.
 
 Sources: https://blood-lang.org/, https://github.com/anomalyco/blood/tree/v0.0.22
