@@ -121,7 +121,7 @@ Read `CLAUDE.md`, `docs/plan.md` (the 'Local web dashboard' section) and **the p
 
 # procscope local HTTP API (v1)
 
-The API is served by `procscope ui [--port 4747]`. It binds only to `127.0.0.1`. Every JSON endpoint is under `/api`. Any other path serves the embedded SPA (`index.html` fallback).
+The API is served by `procscope ui [--port 4747]`. It binds only to `127.0.0.1`. Every JSON endpoint is under `/api`. Any other path serves an embedded file of the dashboard, or a JSON 404: the dashboard routes on the URL hash, so it needs no `index.html` fallback.
 
 ## Conventions
 - Content type: `application/json; charset=utf-8`.

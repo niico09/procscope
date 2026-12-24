@@ -30,9 +30,9 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - [x] T9 (S3, S6) Dashboard in Blood compiled to Wasm on `pkg/ui/web`, replacing `ui/`. Only the JavaScript a browser needs to load Wasm and call `fetch` remains. Route: delegated (parallel), feasibility gate first.
 - [x] T10 (S4, S7) HTTP server and `ui` command. Depends on T5 and T6. Route: delegated (parent context backstop).
 - [x] T11 (S6, S7) Route: delegated (parent context backstop). Integrate the dashboard: embed its Wasm assets in the `procscope` binary, serve them from `procscope ui`, and check it end to end against the real API. Depends on T9 and T10. Also fix the comparator gaps recorded in the Log.
-- [ ] T7 (S2) Parity check between the Rust and Blood binaries, with overhead measured.
-- [ ] T8 (S5) Remove Rust, update README, `CLAUDE.md` and `docs/plan.md`.
-- [ ] T12 (S1) Independent verification of the whole branch, then push `feat/blood-migration` and open one PR to `main`. Depends on every other task.
+- [x] T7 (S2) Parity check between the Rust and Blood binaries, with overhead measured.
+- [x] T8 (S5) Remove Rust, update README, `CLAUDE.md` and `docs/plan.md`.
+- [x] T12 (S1) Independent verification of the whole branch, then push `feat/blood-migration` and open one PR to `main`. Depends on every other task.
 
 ## Log
 
@@ -73,5 +73,12 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - T7 overhead, deciding measurement: one profiler at a time on that workload, alternating order, 6 rounds each at 250 ms: Rust 5.52% of a core (sd 0.08), Blood 5.15% (sd 0.08). Blood does not exceed Rust. Both miss the 1% target of `CLAUDE.md`; most of the time is kernel time reading `/proc`.
 - T7 overhead, contrary measurement: with both started together, Blood used more in all 4 rounds (5.22% against 4.90%; 2.8% against 2.7% at 500 ms). Both then sample at the same instant and compete for the same kernel locks, so it does not represent normal use. With several staggered pairs, Blood used less in all 7 workloads tried.
 - T7 memory and size: RSS 41 against 34 MB; binary 9.3 MB with the dashboard against 6.7 MB without one.
+- T7 commands: 19 invocations compared by the parent on one database, output and exit codes identical. The 101 Rust tests still passed.
+- Independent verification (before the removal) found two functional blockers and two minor ones. Fixed, RED observed: with a standard stream closed, captured lines were lost and the target could block (`main.blood` now opens `/dev/null` on closed streams; `binary_check.sh`); after a full disk the run was never finalized (the engine ends the connection, `Store` now reconnects; `writer_tests.blood`, and equal rows to Rust on 300k, 600k and 1000k filesystems); malformed dates in the session filter were ignored silently (now marked). Recorded instead: unknown paths answer a JSON 404, not `index.html`, because the dashboard routes on the hash; the contract was updated.
+- Verification evidence: 75 CLI invocations, 250 exports and 250 diffs over fuzzed databases matched; the server held against malformed requests and 200 half-open connections; no private data found. The four ported tests it could not compare line by line keep every assertion (parent check).
+- Test exceptions: `tracing_dispatcher_is_installed` became `log_tests.blood` plus a check in `binary_check.sh`. From `ui/tests`, `rethrows transport failures unchanged`, the four `dom.test.ts` cases and `renders the route shell rows` have no counterpart, because the DOM code they covered does not exist.
+- Accepted differences: under extreme output (a target that runs `yes`) Ctrl-C took 95 s against 5 s, with no line lost, because Blood stores lines about three times slower; at 150,000 lines/s it took fewer samples (10 against 18). Under a mixed stress load, 5 of 150 marks were refused with `database is locked`, against none. A version 0 database that already has a `runs` table gives another error text. Long command lines have no tooltip with the full text.
+- Not checked: AMD hardware, NVML failures on a live driver, and the WebGPU path of the dashboard.
+- T8: Rust and `ui/` removed after the conditions of S5 were met; README, `CLAUDE.md` and `docs/plan.md` updated.
 
 Sources: https://blood-lang.org/, https://github.com/anomalyco/blood/tree/v0.0.22

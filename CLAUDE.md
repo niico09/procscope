@@ -8,14 +8,14 @@ Conventions for the `procscope` repository.
 
 ## Architecture
 
-- Single Rust binary (Cargo workspace is fine) built from:
+- Single Blood binary, built from the workspace in `packages/`. Blood is pre-alpha: keep the toolchain pinned in `workspace.blood` (0.0.22) and check its own documentation, not memory, for syntax and APIs.
   - Collector core: process tree discovery (`setpgid` on launch + recursive PPID scan of `/proc`), sampling of `/proc/<pid>/stat`, `/proc/<pid>/smaps_rollup`, `/proc/<pid>/fd`, threads, and spawn/exit tracking.
-  - `GpuCollector` trait with an NVIDIA NVML backend (dynamic `dlopen` of `libnvidia-ml.so.1`, e.g. via `nvml-wrapper`), an AMD `amdgpu` backend (DRM `fdinfo` + `/sys/class/drm/card*/device/`), and a no-op backend when no supported GPU exists.
-  - Persistence: SQLite in WAL mode with batched flushes (~1 s); tables for `runs`, `samples`, `process_samples`, `events`, `logs`.
+  - `GpuCollector` (a closed enum) with an NVIDIA NVML backend (dynamic `dlopen` of `libnvidia-ml.so.1`, through a small C shim), an AMD `amdgpu` backend (DRM `fdinfo` + `/sys/class/drm/card*/device/`), and a no-op backend when no supported GPU exists.
+  - Persistence: SQLite (`bsqlite`) in WAL mode with batched flushes (~1 s); tables for `runs`, `samples`, `process_samples`, `events`, `logs`.
   - Anomaly engine: deterministic spike, memory leak and FD/thread leak detection.
   - CLI: `run`, `attach`, `mark`, `diff`, `ui`, export.
-  - HTTP server: `axum` serving a JSON API and the embedded dashboard (`rust-embed`).
-- `ui/`: Vite + TypeScript + uPlot dashboard. Built static assets are embedded in the binary.
+  - HTTP server: the `http` package serving a JSON API and the embedded dashboard, on `127.0.0.1` only.
+- `packages/dashboard`: dashboard in Blood, compiled to WebAssembly. `tools/build.sh` embeds it in the binary.
 
 ## Rules
 
@@ -38,10 +38,10 @@ Conventions for the `procscope` repository.
 ## Checks
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets
-cargo test --workspace
-pnpm --dir ui install
-pnpm --dir ui build
-pnpm --dir ui test
+blood check
+blood lint
+packages/dashboard/tools/test.sh
+packages/dashboard/tools/build.sh ./procscope
+packages/cli/binary_check.sh ./procscope
+node packages/dashboard/tools/e2e.mjs ./procscope
 ```

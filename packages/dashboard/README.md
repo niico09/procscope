@@ -1,6 +1,6 @@
 # procscope.dashboard
 
-The procscope dashboard, written in Blood and compiled to WebAssembly. It lists recorded sessions, shows one session in detail, and compares two of them. It replaces the TypeScript and uPlot dashboard in `ui/`.
+The procscope dashboard, written in Blood and compiled to WebAssembly. It lists recorded sessions, shows one session in detail, and compares two of them. It replaced a TypeScript and uPlot dashboard that lived in `ui/` up to commit `aac1c6d`; comments that name files in `ui/` refer to it.
 
 The package performs no I/O. It asks its host page for resources of the local HTTP API and draws the answers. The HTTP server is a separate package.
 
@@ -26,7 +26,7 @@ blood build procscope.dashboard --cdylib --target wasm32-unknown-unknown \
   -o packages/dashboard/web/surface.wasm
 ```
 
-`packages/dashboard/web/` is then a complete static site. Git ignores the Wasm file, and `procscope` never embeds this copy. Serve the directory with any static file server and open `demo/`. The page answers every request from `demo/responses.json`, which holds the contract fixtures of `ui/src/fixtures/contract.ts`. `index.html` sends the same requests to `/api` on its own origin.
+`packages/dashboard/web/` is then a complete static site. Git ignores the Wasm file, and `procscope` never embeds this copy. Serve the directory with any static file server and open `demo/`. The page answers every request from `demo/responses.json`, which holds the contract fixtures of `fixtures.blood`. `index.html` sends the same requests to `/api` on its own origin.
 
 ## Test
 
@@ -94,4 +94,4 @@ node packages/dashboard/tools/e2e.mjs ./procscope [directory for screenshots]
 - `pkg/ui/README.md` and `pkg/ui/web/README.md` in the Blood repository
 - Dashboard specification: `odd/tasks/ui-dashboard.md`
 - Migration specification: `odd/tasks/blood-migration.md`
-- Reference implementation: `ui/`
+- [Original dashboard](https://github.com/niico09/procscope/tree/aac1c6d/ui)
