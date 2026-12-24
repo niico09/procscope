@@ -18,7 +18,7 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - [x] T1 (S1, S2) Workspace and `model`. Route: inline.
 - [x] T2 (S2-S4) `procfs` and `tree`. Route: delegated (parallel).
 - [ ] T3 (S2-S4) `gpu` (NVML shim, amdgpu, no-op, composite). Route: delegated (parallel).
-- [ ] T4 (S2, S3) `anomaly` and `stats`. Route: delegated (parallel).
+- [x] T4 (S2, S3) `anomaly` and `stats`. Route: delegated (parallel).
 - [ ] T5 (S2, S3) `store` on `bsqlite`. Route: delegated (parallel).
 - [ ] T6 (S2-S4) CLI: run, attach, mark, diff, export. Depends on T2-T5.
 - [ ] T9 (S3, S6) Dashboard in Blood compiled to Wasm on `pkg/ui/web`, replacing `ui/`. Only the JavaScript a browser needs to load Wasm and call `fetch` remains. Route: delegated (parallel), feasibility gate first.
@@ -36,5 +36,6 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - L2 (2026-12-24, owner, verbatim): "todo en blood, estoy testeandolo". Answers whether `ui/` stays in TypeScript; adds S6 and T9.
 - Finding: neither the Rust code nor `ui/` includes the HTTP API or the `procscope ui` command (Phase 3a in `docs/plan.md`), so the dashboard runs on contract fixtures until that is built.
 - T2: 10 Rust tests ported plus 5 new. The worker measured about 2.2 ms per full scan with 446 processes (about 0.9% of one core at 250 ms, before per-process samples), so T7 must measure total overhead. Differences: EPERM reads as EACCES; the log target is `procscope.proc.procfs`; the CLI must provide a `std.Log` layer that shows errors only by default.
+- T4: 22 Rust tests ported plus 2 new. The worker compared 600 generated cases (about 10,600 events) and reported byte-identical output. `analyze` returns `NewEvent` directly; `details` structs keep alphabetical fields to match `serde_json`.
 
 Sources: https://blood-lang.org/, https://github.com/anomalyco/blood/tree/v0.0.22
