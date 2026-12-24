@@ -1,0 +1,226 @@
+/// Parsers for the `/proc` text formats. They walk borrowed bytes line by line and field by field,
+/// and allocate only for the process name and for error messages.
+namespace procscope.proc.procfs
+
+/// Parsed fields of `/proc/<pid>/stat`.
+@derive(std.Eq)
+pub struct ProcStat {
+    /// Process identifier.
+    pid: i32,
+    /// Process name between the first `(` and the last `)`.
+    comm: str,
+    /// Single-character process state.
+    state: u8,
+    /// Parent process identifier.
+    ppid: i32,
+    /// Process group identifier.
+    pgrp: i32,
+    /// User-mode CPU ticks.
+    utime: u64,
+    /// Kernel-mode CPU ticks.
+    stime: u64,
+}
+
+/// Total CPU ticks (user + system) consumed by the process.
+pub fn ProcStat.cpu_ticks(stat: ProcStat) -> u64 { stat.utime.saturating_add(stat.stime) }
+
+/// Parsed aggregate and CPU count from `/proc/stat`.
+@derive(Copy, std.Eq)
+pub struct CpuStat {
+    /// Total system ticks summed across all CPUs (first 8 `cpu` columns).
+    total_ticks: u64,
+    /// Number of CPUs reported by `cpuN` lines (at least 1).
+    cpu_count: u64,
+}
+
+/// Parsed fields of `/proc/<pid>/status` used by the sampler.
+@derive(Copy, std.Eq)
+pub struct StatusInfo {
+    /// Thread count from the `Threads:` line, when present.
+    threads: Option<u32>,
+    /// Resident set size from `VmRSS:`, when present.
+    vm_rss_bytes: Option<u64>,
+}
+
+/// Memory values from `smaps_rollup`, or the `status` RSS fallback.
+@derive(Copy, std.Eq)
+pub struct MemoryInfo {
+    /// Resident set size in bytes.
+    rss_bytes: u64,
+    /// Proportional set size in bytes (equals RSS when using the fallback).
+    pss_bytes: u64,
+}
+
+/// What does not match the expected format; the reader adds the path.
+priv struct BadFormat { message: str }
+
+/// Fields `/proc/<pid>/stat` must hold after the process name, up to `stime`.
+priv const STAT_FIELDS: u64 = 13
+
+/// `cpu` columns that add up to the total; `guest` and `guest_nice` are already part of `user`.
+priv const CPU_COLUMNS: u64 = 8
+
+/// Parses `/proc/<pid>/stat`. The name may hold spaces and parentheses, so it ends at the last `)`.
+priv fn parse_stat(contents: [u8]) -> ProcStat fails { BadFormat } {
+    if contents.len() == 0 { fail BadFormat { message: "empty stat file" } }
+    let line = contents[0..line_end(contents, 0)]
+    let .Some(open) = line.find_byte_opt('(') else { fail BadFormat { message: "missing '(' before comm" } }
+    let .Some(close) = line.rfind_byte(')') else { fail BadFormat { message: "missing ')' after comm" } }
+    if close <= open { fail BadFormat { message: "malformed comm delimiters" } }
+
+    let pid = try { parse_i32(line[0..open].trim_ascii())? } catch {
+        error => fail BadFormat { message: "invalid pid: $error" },
+    }
+    let fields = line[close + 1..]
+    let found = count_fields(fields)
+    if found < STAT_FIELDS {
+        fail BadFormat { message: "expected at least $STAT_FIELDS fields after comm, found $found" }
+    }
+    let at: u64 = 0
+    let state = next_field(fields, mut at)[0]
+    let ppid = parse_id(next_field(fields, mut at), "ppid")?
+    let pgrp = parse_id(next_field(fields, mut at), "pgrp")?
+    // session, tty_nr, tpgid, flags, minflt, cminflt, majflt and cmajflt.
+    for _ in 0..8 { let _ = next_field(fields, mut at) }
+    let utime = parse_ticks(next_field(fields, mut at), "utime")?
+    let stime = parse_ticks(next_field(fields, mut at), "stime")?
+    ProcStat { pid, comm: std.text.from_utf8_lossy(line[open + 1..close]), state, ppid, pgrp, utime, stime }
+}
+
+/// Parses the `Threads` and `VmRSS` lines of `/proc/<pid>/status`.
+priv fn parse_status(contents: [u8]) -> StatusInfo fails { BadFormat } {
+    let status = StatusInfo { threads: .None, vm_rss_bytes: .None }
+    let start: u64 = 0
+    while start < contents.len() {
+        let end = line_end(contents, start)
+        let line = contents[start..end]
+        start = end + 1
+        let .Some(colon) = line.find_byte_opt(':') else { continue }
+        let key = line[0..colon].trim_ascii()
+        let value = line[colon + 1..]
+        if key.eq("Threads") {
+            status.threads = .Some(try { parse_u32(value.trim_ascii())? } catch {
+                error => fail BadFormat { message: "invalid Threads value ${quoted(value)}: $error" },
+            })
+        } else if key.eq("VmRSS") {
+            let .Some(kb) = parse_kb(value) else {
+                fail BadFormat { message: "invalid VmRSS value ${quoted(value)}" }
+            }
+            status.vm_rss_bytes = .Some(kb.saturating_mul(1024))
+        }
+    }
+    status
+}
+
+/// Parses `/proc/<pid>/smaps_rollup`, or `.None` when it has no usable `Rss` line.
+priv fn parse_smaps_rollup(contents: [u8]) -> Option<MemoryInfo> {
+    let rss_kb: Option<u64> = .None
+    let pss_kb: Option<u64> = .None
+    let start: u64 = 0
+    while start < contents.len() {
+        let end = line_end(contents, start)
+        let line = contents[start..end]
+        start = end + 1
+        let .Some(colon) = line.find_byte_opt(':') else { continue }
+        let key = line[0..colon].trim_ascii()
+        if key.eq("Rss") {
+            rss_kb = parse_kb(line[colon + 1..])
+        } else if key.eq("Pss") {
+            pss_kb = parse_kb(line[colon + 1..])
+        }
+    }
+    let .Some(rss) = rss_kb else { return .None }
+    let pss = pss_kb ?? rss
+    .Some(MemoryInfo { rss_bytes: rss.saturating_mul(1024), pss_bytes: pss.saturating_mul(1024) })
+}
+
+/// Parses the aggregate `cpu` line and counts the `cpuN` lines of `/proc/stat`.
+priv fn parse_cpu_stat(contents: [u8]) -> CpuStat fails { BadFormat } {
+    let total: Option<u64> = .None
+    let cpu_count: u64 = 0
+    let start: u64 = 0
+    while start < contents.len() {
+        let end = line_end(contents, start)
+        let line = contents[start..end]
+        start = end + 1
+        let at: u64 = 0
+        let label = next_field(line, mut at)
+        if label.eq("cpu") {
+            total = .Some(sum_ticks(line[at..])?)
+        } else if is_cpu_label(label) {
+            cpu_count += 1
+        }
+    }
+    let .Some(total_ticks) = total else { fail BadFormat { message: "missing aggregate 'cpu' line in stat" } }
+    CpuStat { total_ticks, cpu_count: std.num.max(cpu_count, 1) }
+}
+
+/// Adds up the leading tick columns of the aggregate `cpu` line.
+priv fn sum_ticks(columns: [u8]) -> u64 fails { BadFormat } {
+    let sum: u64 = 0
+    let at: u64 = 0
+    for index in 0..CPU_COLUMNS {
+        let column = next_field(columns, mut at)
+        if column.len() == 0 { break }
+        let ticks = try { parse_u64(column)? } catch {
+            error => fail BadFormat { message: "invalid cpu tick column $index value ${quoted(column)}: $error" },
+        }
+        sum = try { sum.checked_add(ticks)? } catch {
+            std.Overflow {} => fail BadFormat { message: "cpu ticks overflow" },
+        }
+    }
+    sum
+}
+
+/// Whether `label` is `cpu` followed by at least one digit and nothing else.
+priv fn is_cpu_label(label: [u8]) -> bool {
+    if label.len() < 4 || !label.starts_with("cpu") { return false }
+    for digit in label[3..] {
+        if !std.text.is_ascii_digit(digit) { return false }
+    }
+    true
+}
+
+/// A size in kB, with or without its unit; `.None` for any other unit or a malformed number.
+priv fn parse_kb(value: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    let number = next_field(value, mut at)
+    let unit = next_field(value, mut at)
+    if unit.len() > 0 && !unit.eq("kB") { return .None }
+    (try parse_u64(number)).ok()
+}
+
+priv fn parse_id(field: [u8], name: str) -> i32 fails { BadFormat } {
+    try { parse_i32(field)? } catch {
+        error => fail BadFormat { message: "invalid $name value ${quoted(field)}: $error" },
+    }
+}
+
+priv fn parse_ticks(field: [u8], name: str) -> u64 fails { BadFormat } {
+    try { parse_u64(field)? } catch {
+        error => fail BadFormat { message: "invalid $name value ${quoted(field)}: $error" },
+    }
+}
+
+/// Where the line starting at `from` ends: its newline, or the end of `contents`.
+priv fn line_end(contents: [u8], from: u64) -> u64 {
+    std.bytes.find_byte(contents, from, contents.len(), '\n')
+}
+
+/// The next whitespace-separated field at or after `at`, which moves past it; empty when none is left.
+priv fn next_field(text: [u8], mut at: u64) -> [u8] from { text } {
+    while at < text.len() && std.bytes.is_space(text[at]) { at += 1 }
+    let start = at
+    while at < text.len() && !std.bytes.is_space(text[at]) { at += 1 }
+    text[start..at]
+}
+
+priv fn count_fields(text: [u8]) -> u64 {
+    let at: u64 = 0
+    let count: u64 = 0
+    while next_field(text, mut at).len() > 0 { count += 1 }
+    count
+}
+
+/// `field` in double quotes with its control characters escaped, for error messages.
+priv fn quoted(field: [u8]) -> str { std.json.encode(std.text.from_utf8_lossy(field)) }

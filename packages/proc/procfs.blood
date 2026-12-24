@@ -1,0 +1,216 @@
+/// Read-only `/proc` readers with an injectable root path for tests.
+///
+/// Nothing in this module writes to `/proc` or spawns external processes. File access goes through
+/// `std.sys.Fs`, and skipped entries are reported through `std.Log`.
+namespace procscope.proc.procfs
+
+/// Target of the log events emitted by the `/proc` readers.
+pub const LOG_TARGET: str = "procscope.proc.procfs"
+
+/// Room for one `/proc/<pid>` text file; larger files grow the buffer.
+priv const READ_CAPACITY: u64 = 4096
+
+/// Read-only access to a procfs tree rooted at a configurable path.
+@derive(std.Eq)
+pub struct ProcSource { priv root: str }
+
+/// Creates a source rooted at `root` (use [[ProcSource.system]] for the real one).
+pub fn ProcSource.new(root: str) -> ProcSource { ProcSource { root: root.clone() } }
+
+/// The source for the running system, rooted at `/proc`.
+pub fn ProcSource.system() -> ProcSource { ProcSource.new("/proc") }
+
+/// Lists the numeric PID directories in the procfs root, sorted ascending.
+pub fn ProcSource.pids(source: ProcSource) -> Vec<i32> needs { std.sys.Fs } fails { ProcError } {
+    let pids: Vec<i32> = []
+    for entry in list_dir(source.root)? {
+        let name: str = entry.name
+        if (try parse_i32(name)).ok() is .Some(pid) && pid > 0 { pids.push(pid) }
+    }
+    pids.sort()
+    pids
+}
+
+/// Reads and parses `/proc/<pid>/stat`.
+pub fn ProcSource.stat(source: ProcSource, pid: i32) -> ProcStat needs { std.sys.Fs } fails { ProcError } {
+    let buffer = std.bytes.Bytes.with_capacity(READ_CAPACITY)
+    read_stat(source, pid, mut buffer)?
+}
+
+/// Reads and parses `/proc/<pid>/stat` for every readable process once, keyed by PID.
+///
+/// Unreadable or vanished entries are skipped with a warning.
+pub fn ProcSource.stat_snapshot(source: ProcSource) -> std.BTreeMap<i32, ProcStat> needs { std.sys.Fs, std.Log } fails { ProcError } {
+    let stats: std.BTreeMap<i32, ProcStat> = std.BTreeMap.new()
+    let buffer = std.bytes.Bytes.with_capacity(READ_CAPACITY)
+    for pid in source.pids()? {
+        try {
+            let stat = read_stat(source, pid, mut buffer)?
+            stats.insert(pid, move stat)
+        } catch {
+            error => warn_skipped("skipping unreadable /proc entry while scanning process stats", pid, error),
+        }
+    }
+    stats
+}
+
+/// Reads `/proc/<pid>/cmdline` as individual arguments. Bytes that are not UTF-8 are replaced.
+pub fn ProcSource.cmdline_args(source: ProcSource, pid: i32) -> Vec<str> needs { std.sys.Fs } fails { ProcError } {
+    let buffer = std.bytes.Bytes.with_capacity(READ_CAPACITY)
+    read_bytes(pid_path(source, pid, "cmdline"), mut buffer)?
+    let args: Vec<str> = []
+    let raw = buffer.view_of()
+    let start: u64 = 0
+    while start < raw.len() {
+        let end = std.bytes.find_byte(raw, start, raw.len(), 0)
+        if end > start { args.push(std.text.from_utf8_lossy(raw[start..end])) }
+        start = end + 1
+    }
+    args
+}
+
+/// Reads `/proc/<pid>/cmdline` as a space-joined string.
+pub fn ProcSource.cmdline(source: ProcSource, pid: i32) -> str needs { std.sys.Fs } fails { ProcError } {
+    std.text.join(source.cmdline_args(pid)?, " ")
+}
+
+/// Reads and parses `/proc/<pid>/status`.
+pub fn ProcSource.status(source: ProcSource, pid: i32) -> StatusInfo needs { std.sys.Fs } fails { ProcError } {
+    let buffer = std.bytes.Bytes.with_capacity(READ_CAPACITY)
+    let path = pid_path(source, pid, "status")
+    read_text(path, mut buffer)?
+    try { parse_status(buffer)? } catch {
+        BadFormat { message } => fail .Parse { path, message },
+    }
+}
+
+/// Reads the thread count from `/proc/<pid>/status`.
+pub fn ProcSource.threads(source: ProcSource, pid: i32) -> u32 needs { std.sys.Fs } fails { ProcError } {
+    require_threads(source, pid, source.status(pid)?)?
+}
+
+/// Reads RSS/PSS from `/proc/<pid>/smaps_rollup`, falling back to `VmRSS` from
+/// `/proc/<pid>/status` when `smaps_rollup` is unavailable or unusable.
+pub fn ProcSource.memory(source: ProcSource, pid: i32) -> MemoryInfo needs { std.sys.Fs } fails { ProcError } {
+    memory_with(source, pid, source.status(pid)?)?
+}
+
+/// Counts the entries in `/proc/<pid>/fd`.
+pub fn ProcSource.fd_count(source: ProcSource, pid: i32) -> u32 needs { std.sys.Fs } fails { ProcError } {
+    let count = list_dir(pid_path(source, pid, "fd"))?.len()
+    std.num.min(count, std.u32.MAX.to_u64()).to_u32()
+}
+
+/// Reads the aggregate ticks and CPU count from `/proc/stat`.
+pub fn ProcSource.cpu_stat(source: ProcSource) -> CpuStat needs { std.sys.Fs } fails { ProcError } {
+    let buffer = std.bytes.Bytes.with_capacity(READ_CAPACITY)
+    let path = std.path.join(source.root, "stat")
+    read_text(path, mut buffer)?
+    try { parse_cpu_stat(buffer)? } catch {
+        BadFormat { message } => fail .Parse { path, message },
+    }
+}
+
+/// Builds a `ProcessSample` for `pid` using the supplied CPU percentage.
+pub fn ProcSource.sample_process(source: ProcSource, pid: i32, cpu_pct: f64) -> procscope.core.model.ProcessSample needs { std.sys.Fs } fails { ProcError } {
+    source.sample_process_with(source.stat(pid)?, cpu_pct)?
+}
+
+/// Builds a `ProcessSample` from an already parsed `/proc/<pid>/stat`. The GPU fields stay `.None`.
+pub fn ProcSource.sample_process_with(source: ProcSource, stat: ProcStat, cpu_pct: f64) -> procscope.core.model.ProcessSample needs { std.sys.Fs } fails { ProcError } {
+    let pid = stat.pid
+    let cmdline = source.cmdline(pid)?
+    let status = source.status(pid)?
+    let memory = memory_with(source, pid, status)?
+    let threads = require_threads(source, pid, status)?
+    let fds = source.fd_count(pid)?
+    procscope.core.model.ProcessSample {
+        pid, ppid: stat.ppid, name: stat.comm.clone(), cmdline, cpu_pct, rss_bytes: memory.rss_bytes,
+        pss_bytes: memory.pss_bytes, threads, fds, gpu_pct: .None, vram_bytes: .None,
+    }
+}
+
+/// Like [[ProcSource.sample_process]], but logs a warning and returns `.None` for unreadable or
+/// vanished entries instead of aborting sampling.
+pub fn ProcSource.sample_process_or_skip(source: ProcSource, pid: i32, cpu_pct: f64) -> Option<procscope.core.model.ProcessSample> needs { std.sys.Fs, std.Log } {
+    try { .Some(source.sample_process(pid, cpu_pct)?) } catch {
+        error => {
+            warn_skipped("skipping unreadable /proc entry", pid, error)
+            .None
+        },
+    }
+}
+
+/// Like [[ProcSource.sample_process_with]], but logs a warning and returns `.None` for unreadable
+/// or vanished entries.
+pub fn ProcSource.sample_process_or_skip_with(source: ProcSource, stat: ProcStat, cpu_pct: f64) -> Option<procscope.core.model.ProcessSample> needs { std.sys.Fs, std.Log } {
+    try { .Some(source.sample_process_with(stat, cpu_pct)?) } catch {
+        error => {
+            warn_skipped("skipping unreadable /proc entry", stat.pid, error)
+            .None
+        },
+    }
+}
+
+/// Logs that `pid` was skipped; the error is only formatted when warnings are recorded.
+priv fn warn_skipped(message: str, pid: i32, error: ProcError) needs { std.Log } {
+    if !std.Log.enabled(.Warn, LOG_TARGET) { return }
+    let text = "$error"
+    std.Log.log(.Warn, LOG_TARGET, message, [.Int("pid", pid.to_i64()), .Str("error", text)])
+}
+
+priv fn pid_path(source: ProcSource, pid: i32, name: str) -> str { std.path.join(source.root, "$pid/$name") }
+
+/// Reads `/proc/<pid>/stat` through `buffer`, so a scan of every process shares one allocation.
+priv fn read_stat(source: ProcSource, pid: i32, mut buffer: std.bytes.Bytes) -> ProcStat needs { std.sys.Fs } fails { ProcError } {
+    let path = pid_path(source, pid, "stat")
+    read_text(path, mut buffer)?
+    try { parse_stat(buffer)? } catch {
+        BadFormat { message } => fail .Parse { path, message },
+    }
+}
+
+/// `smaps_rollup` when it is readable and usable, else the `VmRSS` already in `status`.
+priv fn memory_with(source: ProcSource, pid: i32, status: StatusInfo) -> MemoryInfo needs { std.sys.Fs } fails { ProcError } {
+    if read_smaps_rollup(source, pid) is .Some(memory) { return memory }
+    let .Some(rss_bytes) = status.vm_rss_bytes else {
+        fail .Parse { path: pid_path(source, pid, "status"), message: "missing VmRSS line in status" }
+    }
+    MemoryInfo { rss_bytes, pss_bytes: rss_bytes }
+}
+
+/// `.None` covers a missing file, a kernel without it, and other users' processes (EACCES): each
+/// has the same documented fallback, and a vanished process fails on the next read.
+priv fn read_smaps_rollup(source: ProcSource, pid: i32) -> Option<MemoryInfo> needs { std.sys.Fs } {
+    let buffer = std.bytes.Bytes.with_capacity(READ_CAPACITY)
+    if (try read_text(pid_path(source, pid, "smaps_rollup"), mut buffer)).is_err() { return .None }
+    parse_smaps_rollup(buffer)
+}
+
+priv fn require_threads(source: ProcSource, pid: i32, status: StatusInfo) -> u32 fails { ProcError } {
+    let .Some(threads) = status.threads else {
+        fail .Parse { path: pid_path(source, pid, "status"), message: "missing Threads line in status" }
+    }
+    threads
+}
+
+/// Replaces the contents of `buffer` with the file at `path`, which must be UTF-8 text.
+priv fn read_text(path: str, mut buffer: std.bytes.Bytes) needs { std.sys.Fs } fails { ProcError } {
+    read_bytes(path, mut buffer)?
+    if !std.bytes.is_valid_utf8(buffer) { fail .NotText { path: path.clone() } }
+}
+
+/// Replaces the contents of `buffer` with the file at `path`. It reads to end of file, because
+/// `/proc` files report size 0.
+priv fn read_bytes(path: str, mut buffer: std.bytes.Bytes) needs { std.sys.Fs } fails { ProcError } {
+    buffer.clear()
+    try { std.sys.Fs.read_into(path, mut buffer)? } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), kind },
+    }
+}
+
+priv fn list_dir(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { ProcError } {
+    try { std.sys.Fs.list(path)? } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), kind },
+    }
+}

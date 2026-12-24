@@ -1,0 +1,63 @@
+/// CPU usage from successive tick counters.
+namespace procscope.proc.procfs
+
+/// Converts per-process tick deltas into `top`-compatible CPU percentages.
+///
+/// The first call establishes the baseline (all percentages are `0.0`). Later calls compare
+/// per-process ticks against total system ticks multiplied by the CPU count, so 100% means one
+/// fully used core.
+pub struct CpuTracker {
+    priv prev_system_ticks: Option<u64>,
+    priv prev_process_ticks: Map<i32, u64>,
+}
+
+/// Creates an empty tracker.
+pub fn CpuTracker.new() -> CpuTracker { CpuTracker { prev_system_ticks: .None, prev_process_ticks: Map.new() } }
+
+/// Updates the tracker from raw tick counters and returns CPU percentages by PID.
+///
+/// `processes` contains `(pid, total_cpu_ticks)` pairs for the current tick. Processes not seen on
+/// the previous tick or with a non-positive system delta report `0.0`; vanished processes are no
+/// longer tracked.
+pub fn CpuTracker.update(mut tracker: CpuTracker, system_ticks: u64, cpu_count: u64, processes: [(i32, u64)]) -> Map<i32, f64> {
+    // Without a baseline the delta is zero, which reports 0.0 for every process.
+    let system_delta = system_ticks.saturating_sub(tracker.prev_system_ticks ?? system_ticks)
+    let percentages: Map<i32, f64> = Map.with_capacity(processes.len())
+    let current: Map<i32, u64> = Map.with_capacity(processes.len())
+    for (pid, ticks) in processes {
+        let previous = tracker.prev_process_ticks.get_cloned(pid) ?? ticks
+        percentages.insert(pid, usage_pct(ticks.saturating_sub(previous), system_delta, cpu_count))
+        current.insert(pid, ticks)
+    }
+    tracker.prev_system_ticks = .Some(system_ticks)
+    tracker.prev_process_ticks = move current
+    percentages
+}
+
+/// Reads `/proc/stat` and per-process ticks from `source` and computes CPU percentages for `pids`.
+/// Unreadable process entries are skipped with a warning; an unreadable `/proc/stat` skips the
+/// whole sample and leaves the baseline as it was.
+pub fn CpuTracker.sample(mut tracker: CpuTracker, source: ProcSource, pids: [i32]) -> Map<i32, f64> needs { std.sys.Fs, std.Log } {
+    let cpu = try { source.cpu_stat()? } catch {
+        error => {
+            let text = "$error"
+            std.Log.log(.Warn, LOG_TARGET, "failed to read /proc/stat; skipping CPU sample", [.Str("error", text)])
+            return Map.new()
+        },
+    }
+    let processes: Vec<(i32, u64)> = Vec.with_capacity(pids.len())
+    let buffer = std.bytes.Bytes.with_capacity(READ_CAPACITY)
+    for pid in pids {
+        try {
+            processes.push((pid, read_stat(source, pid, mut buffer)?.cpu_ticks()))
+        } catch {
+            error => warn_skipped("skipping process while computing CPU usage", pid, error),
+        }
+    }
+    tracker.update(cpu.total_ticks, cpu.cpu_count, processes)
+}
+
+priv fn usage_pct(process_delta: u64, system_delta: u64, cpu_count: u64) -> f64 {
+    if system_delta == 0 { return 0.0 }
+    process_delta.to_f64() / system_delta.to_f64() * cpu_count.to_f64() * 100.0
+}

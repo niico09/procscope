@@ -1,0 +1,89 @@
+/// Process tree discovery over `/proc`.
+///
+/// The tree starts from a root PID and an optional process group, follows descendants recursively
+/// by PPID, and keeps previously seen descendants tracked while they remain alive even after
+/// re-parenting.
+namespace procscope.proc.tree
+
+/// Tracks the live process tree around a root PID across sampling ticks.
+pub struct ProcessTree {
+    priv root_pid: i32,
+    priv pgid: Option<i32>,
+    /// Persisted membership only needs each tracked PID's last name.
+    priv tracked: std.BTreeMap<i32, str>,
+}
+
+/// Creates a tree rooted at `root_pid`, optionally including every process whose process group
+/// equals `pgid`.
+pub fn ProcessTree.new(root_pid: i32, pgid: Option<i32>) -> ProcessTree {
+    ProcessTree { root_pid, pgid, tracked: std.BTreeMap.new() }
+}
+
+/// Root PID of this tree.
+pub fn ProcessTree.root_pid(tree: ProcessTree) -> i32 { tree.root_pid }
+
+/// Optional process group included in this tree.
+pub fn ProcessTree.pgid(tree: ProcessTree) -> Option<i32> { tree.pgid }
+
+/// Currently tracked PIDs, sorted ascending.
+pub fn ProcessTree.pids(tree: ProcessTree) -> Vec<i32> { tree.tracked.keys_cloned() }
+
+/// Scans `/proc` through `source`, updates the tracked membership, and returns the spawn/exit
+/// events produced by the diff against the previous tick.
+///
+/// Unreadable or vanished pid entries are skipped with a warning.
+pub fn ProcessTree.refresh(mut tree: ProcessTree, source: procscope.proc.procfs.ProcSource) -> Vec<procscope.core.model.ProcessEvent> needs { std.sys.Fs, std.Log } fails { procscope.proc.procfs.ProcError } {
+    tree.refresh_with_stats(source.stat_snapshot()?)
+}
+
+/// Updates the tracked tree from an already read `/proc/<pid>/stat` snapshot. Spawns come first,
+/// then exits, each in ascending PID order.
+pub fn ProcessTree.refresh_with_stats(mut tree: ProcessTree, stats: std.BTreeMap<i32, procscope.proc.procfs.ProcStat>) -> Vec<procscope.core.model.ProcessEvent> {
+    let alive = find_members(tree, stats)
+    let events: Vec<procscope.core.model.ProcessEvent> = []
+    let next: std.BTreeMap<i32, str> = std.BTreeMap.new()
+    stats.for_each { pid, stat =>
+        if alive.contains(pid) {
+            if !tree.tracked.contains(pid) {
+                events.push(.Spawn { pid, ppid: stat.ppid, name: stat.comm.clone() })
+            }
+            next.insert(pid, stat.comm.clone())
+        }
+    }
+    tree.tracked.for_each { pid, name =>
+        if !alive.contains(pid) { events.push(.Exit { pid, name: name.clone() }) }
+    }
+    tree.tracked = move next
+    events
+}
+
+/// Every running process that belongs to the tree: the seeds and all their descendants.
+priv fn find_members(tree: ProcessTree, stats: std.BTreeMap<i32, procscope.proc.procfs.ProcStat>) -> Set<i32> {
+    let children: Map<i32, Vec<i32>> = Map.new()
+    let alive: Set<i32> = Set.new()
+    let queue: Vec<i32> = []
+    // Seeds: the root, previously tracked processes (even when re-parented away from their
+    // original parent), and members of the configured pgid.
+    stats.for_each { pid, stat =>
+        if is_running(stat) {
+            children.push_entry(stat.ppid, pid)
+            let in_group = tree.pgid == .Some(stat.pgrp)
+            if (pid == tree.root_pid || in_group || tree.tracked.contains(pid)) && alive.insert(pid) { queue.push(pid) }
+        }
+    }
+    let next: u64 = 0
+    while next < queue.len() {
+        let parent = queue[next]
+        next += 1
+        if children.get_view(parent) is .Some(pids) {
+            for pid in pids.view_of() {
+                if alive.insert(pid) { queue.push(pid) }
+            }
+        }
+    }
+    alive
+}
+
+/// Zombies no longer run or own resources; treating them as gone lets `attach` finish when the root
+/// exits and is not immediately reaped by its parent.
+priv fn is_running(stat: procscope.proc.procfs.ProcStat) -> bool { stat.state != 'Z' }

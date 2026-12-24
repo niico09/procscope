@@ -1,0 +1,30 @@
+/// Integration test against the real `/proc` for the current test process.
+namespace procscope.proc.real_proc_tests
+
+test "reads the current process from the real /proc" {
+    provide { std.sys.Host, std.Log.Null } {
+        let source = procscope.proc.procfs.ProcSource.system()
+        let raw_pid = std.sys.Process.pid()
+        assert raw_pid <= std.i32.MAX.to_u32()
+        let pid = raw_pid.to_i32()
+
+        let stat = source.stat(pid)?
+        assert stat.pid == pid
+        assert !stat.comm.is_empty()
+
+        let sample = source.sample_process(pid, 0.0)?
+        assert sample.pid == pid
+        assert sample.ppid == stat.ppid
+        assert sample.rss_bytes > 0
+        assert sample.threads >= 1
+
+        let memory = source.memory(pid)?
+        assert memory.rss_bytes > 0
+
+        let cpu = source.cpu_stat()?
+        assert cpu.total_ticks > 0
+        assert cpu.cpu_count >= 1
+
+        assert source.stat_snapshot()?.contains(pid)
+    }
+}
