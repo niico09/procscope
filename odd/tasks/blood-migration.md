@@ -28,8 +28,8 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - [x] T5 (S2, S3) `store` on `bsqlite`. Route: delegated (parallel).
 - [x] T6 (S2-S4) CLI: run, attach, mark, diff, export. Depends on T2-T5. Route: delegated (parent context backstop).
 - [x] T9 (S3, S6) Dashboard in Blood compiled to Wasm on `pkg/ui/web`, replacing `ui/`. Only the JavaScript a browser needs to load Wasm and call `fetch` remains. Route: delegated (parallel), feasibility gate first.
-- [ ] T10 (S4, S7) HTTP server and `ui` command. Depends on T5 and T6. Route: delegated (parent context backstop).
-- [ ] T11 (S6, S7) Integrate the dashboard: embed its Wasm assets in the `procscope` binary, serve them from `procscope ui`, and check it end to end against the real API. Depends on T9 and T10. Also fix the comparator gaps recorded in the Log.
+- [x] T10 (S4, S7) HTTP server and `ui` command. Depends on T5 and T6. Route: delegated (parent context backstop).
+- [ ] T11 (S6, S7) Route: delegated (parent context backstop). Integrate the dashboard: embed its Wasm assets in the `procscope` binary, serve them from `procscope ui`, and check it end to end against the real API. Depends on T9 and T10. Also fix the comparator gaps recorded in the Log.
 - [ ] T7 (S2) Parity check between the Rust and Blood binaries, with overhead measured.
 - [ ] T8 (S5) Remove Rust, update README, `CLAUDE.md` and `docs/plan.md`.
 - [ ] T12 (S1) Independent verification of the whole branch, then push `feat/blood-migration` and open one PR to `main`. Depends on every other task.
@@ -63,5 +63,9 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - T6 differences: a non-UTF-8 `--db` exits with 2; malformed control messages carry Blood's JSON wording; `RUST_LOG` supports levels, `off` and `target=level` only, and lower-layer targets are named `procscope.proc...`; over-long socket paths fail with other wording; one task serves all control connections, so a mark waiting on a locked database delays the others.
 - Blood limit: `std.sys.Signals.open` must run before `PoolTasks` is provided, or SIGINT kills the process.
 - L8 (2026-12-24, owner, verbatim): "cuando termines todo, abrí el PR". Authorizes pushing the branch and opening the PR after T1-T11; adds T12.
+- T10: `procscope.server` and `procscope ui [--port 4747]`. Full suite 154 passed; `binary_check.sh` passes. Parent checks with curl on the release binary: the 8 endpoints answer, the API export is byte-identical to the CLI export, a foreign `Host`, a cross-site request and path traversal are refused, the socket listens on 127.0.0.1 only, SIGINT exits with 130, and the database content is unchanged.
+- T10 deviations: 403 (foreign `Host`, cross-site) and 405 reuse the code `bad_request`; requests the `http` package cannot parse get its plain-text refusal; unknown or repeated query parameters are 400; `ui` refuses a missing database.
+- T10 worker measurements: 142 MB export from a 62 MB database in 1.0 s, peaking near 480 MB of memory per export; binary 6.76 to 7.43 MB; start-up unchanged at about 0.5 ms.
+- T10 limitation: `Store.open` has no read-only mode, so closing the last connection may checkpoint the WAL and an older schema would be migrated.
 
 Sources: https://blood-lang.org/, https://github.com/anomalyco/blood/tree/v0.0.22
