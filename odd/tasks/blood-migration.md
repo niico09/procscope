@@ -23,7 +23,8 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - [x] T5 (S2, S3) `store` on `bsqlite`. Route: delegated (parallel).
 - [ ] T6 (S2-S4) CLI: run, attach, mark, diff, export. Depends on T2-T5. Route: delegated (parent context backstop).
 - [ ] T9 (S3, S6) Dashboard in Blood compiled to Wasm on `pkg/ui/web`, replacing `ui/`. Only the JavaScript a browser needs to load Wasm and call `fetch` remains. Route: delegated (parallel), feasibility gate first.
-- [ ] T10 (S4, S7) HTTP server and `ui` command. Depends on T5, T6 and T9 (assets).
+- [ ] T10 (S4, S7) HTTP server and `ui` command. Depends on T5 and T6.
+- [ ] T11 (S6, S7) Integrate the dashboard: embed its Wasm assets in the `procscope` binary, serve them from `procscope ui`, and check it end to end against the real API. Depends on T9 and T10.
 - [ ] T7 (S2) Parity check between the Rust and Blood binaries, with overhead measured.
 - [ ] T8 (S5) Remove Rust, update README, `CLAUDE.md` and `docs/plan.md`.
 
@@ -44,5 +45,6 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - L4 (2026-12-24, owner, verbatim): "después de la CLI seguí con el servidor en Blood". Adds S7 and T10.
 - T5: 14 Rust tests ported plus 13 new; full workspace suite 90 passed. Parent checks: the export of a database recorded by the Rust binary is byte-identical (12,638 bytes); 7,500 events, 5,000 of them from two concurrent processes with open `sqlite3` readers and forced checkpoints, were stored exactly once, with `integrity_check` ok.
 - T5 differences: read-only database files do not open (Rust reads them); `file:` URIs and non-UTF-8 paths are unsupported; some SQLite, JSON and UTF-8 error wording differs. `bsqlite` refuses an `ORDER BY` above 128 MiB, so rows are sorted in Blood.
+- L5 (2026-12-24, owner, verbatim): "después del servidor integrá el dashboard". Adds T11.
 
 Sources: https://blood-lang.org/, https://github.com/anomalyco/blood/tree/v0.0.22
