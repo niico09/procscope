@@ -1,0 +1,470 @@
+/// Detection, attribution, ordering and evidence of the anomaly engine.
+namespace procscope.core.anomaly_tests
+
+priv const TICK_MS: u64 = 1_000
+priv const MIB: u64 = 1024 * 1024
+
+priv fn empty_input() -> procscope.core.model.AnalysisInput {
+    procscope.core.model.AnalysisInput { tree: [], processes: [], logs: [] }
+}
+
+priv fn tree_at(t_ms: u64, pss_bytes: u64, cpu_pct: f64) -> procscope.core.model.TreeSample {
+    procscope.core.model.TreeSample {
+        t_ms, rss_bytes: pss_bytes, pss_bytes, cpu_pct, gpu_pct: .None, vram_bytes: .None, threads: 4, fds: 10,
+    }
+}
+
+priv fn proc_at(t_ms: u64, pid: i32, name: str, pss_bytes: u64) -> procscope.core.model.TimedProcessSample {
+    procscope.core.model.TimedProcessSample {
+        t_ms,
+        sample: procscope.core.model.ProcessSample {
+            pid, ppid: 1, name: name.clone(), cmdline: name.clone(), cpu_pct: 0.0, rss_bytes: pss_bytes, pss_bytes,
+            threads: 4, fds: 10, gpu_pct: .None, vram_bytes: .None,
+        },
+    }
+}
+
+priv fn log_at(t_ms: u64, stream: procscope.core.model.LogStream, line: str) -> procscope.core.model.LogLine {
+    procscope.core.model.LogLine { t_ms, stream, pid: .None, line: line.clone() }
+}
+
+/// 80 MiB parent plus a child that steps from 20 to 80 MiB at 10 s.
+priv fn ram_step_input() -> procscope.core.model.AnalysisInput {
+    let input = empty_input()
+    for second in 0..=20 {
+        let t = second * TICK_MS
+        let child_ram = if second >= 10 { 80 * MIB } else { 20 * MIB }
+        input.tree.push(tree_at(t, 80 * MIB + child_ram, 5.0))
+        input.processes.push(proc_at(t, 100, "parent", 80 * MIB))
+        input.processes.push(proc_at(t, 200, "child", child_ram))
+    }
+    input
+}
+
+/// Bytes after 12 s of flat `base`, then 20 MiB per minute of growth.
+priv fn ramp(base: u64, t: u64) -> u64 {
+    if t < 12_000 { base } else { base + (t - 12_000) * 20 * MIB / 60_000 }
+}
+
+priv fn defaults(input: procscope.core.model.AnalysisInput) -> Vec<procscope.core.model.NewEvent> {
+    procscope.core.anomaly.analyze_with_defaults(input)
+}
+
+priv fn events_of_kind(
+    events: Vec<procscope.core.model.NewEvent>,
+    kind: procscope.core.model.EventKind,
+) -> Vec<procscope.core.model.NewEvent> {
+    [event.clone() for event in events if event.kind == kind]
+}
+
+priv fn log_times(event: procscope.core.model.NewEvent) -> Vec<u64> fails { std.json.Bad } {
+    let logs = std.json.Cursor.new(event.details).field("logs")?
+    let times: Vec<u64> = []
+    while logs.next_elem()? is .Some(log) { times.push(log.field("t_ms")?.as_u64()?) }
+    times
+}
+
+priv fn detail_u64(event: procscope.core.model.NewEvent, key: str) -> u64 fails { std.json.Bad } {
+    std.json.Cursor.new(event.details).field(key)?.as_u64()?
+}
+
+priv fn detail_f64(event: procscope.core.model.NewEvent, key: str) -> f64 fails { std.json.Bad } {
+    std.json.Cursor.new(event.details).field(key)?.as_f64()?
+}
+
+priv fn detail_str(event: procscope.core.model.NewEvent, key: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(event.details).field(key)?.as_str()?
+}
+
+priv fn near(actual: Option<f64>, expected: f64, tolerance: f64) -> bool {
+    let .Some(value) = actual else { return false }
+    (value - expected).abs() <= tolerance
+}
+
+test "flat noisy series produces no events" {
+    let noise: [f64; 5] = [0.0, 0.5, -0.5, 0.25, -0.25]
+    let ram_noise_bytes: [i64; 5] = [0, 500_000, -500_000, 250_000, -250_000]
+    let fd_pattern: [u32; 6] = [10, 12, 11, 13, 10, 12]
+    let thread_pattern: [u32; 5] = [4, 5, 4, 5, 4]
+    let mib = MIB.to_i64()
+    let input = empty_input()
+
+    for i in 0..=100 {
+        let t = i * TICK_MS
+        let n = noise[i % 5]
+        let ram_noise = ram_noise_bytes[i % 5]
+        let tree = tree_at(t, (100 * mib + ram_noise).to_u64(), 10.0 + n * 0.8)
+        tree.gpu_pct = .Some(15.0 + n * 0.4)
+        input.tree.push(tree)
+
+        let parent = proc_at(t, 100, "parent", (60 * mib + ram_noise / 2).to_u64())
+        parent.sample.cpu_pct = 6.0 + n * 0.5
+        parent.sample.fds = fd_pattern[i % 6]
+        parent.sample.threads = thread_pattern[i % 5]
+        input.processes.push(move parent)
+
+        let child = proc_at(t, 200, "child", (40 * mib - ram_noise / 2).to_u64())
+        child.sample.cpu_pct = 4.0 - n * 0.5
+        child.sample.fds = fd_pattern[(i + 2) % 6]
+        child.sample.threads = thread_pattern[(i + 1) % 5]
+        input.processes.push(move child)
+    }
+    input.logs.push(log_at(50 * TICK_MS, .Stdout, "ready"))
+
+    assert defaults(input).is_empty()
+}
+
+test "ram step detects spike with responsible pid and log window" {
+    let input = ram_step_input()
+    for tree in mut input.tree {
+        tree.threads = 8
+        tree.fds = 20
+    }
+    input.logs = [
+        log_at(6_000, .Stdout, "too early"), log_at(7_000, .Stdout, "window start"), log_at(10_000, .Stderr, "boom"),
+        log_at(13_000, .Stdout, "window end"), log_at(13_001, .Stdout, "too late"),
+    ]
+
+    let events = defaults(input)
+    let spikes = events_of_kind(events, .SpikeRam)
+    assert spikes.len() == 1
+    let spike = spikes[0]
+    assert spike.t_ms == 10_000
+    assert spike.pid == .Some(200)
+    assert spike.process_name == .Some("child")
+    assert spike.value == .Some((160 * MIB).to_f64())
+    assert detail_u64(spike, "responsible_pid")? == 200
+    assert log_times(spike)? == [7_000, 10_000, 13_000]
+    let boom = std.json.Cursor.new(spike.details).field("logs")?.index(1)?
+    assert boom.field("stream")?.as_str()? == "stderr"
+    assert boom.field("line")?.as_str()? == "boom"
+    assert events_of_kind(events, .SpikeCpu).is_empty()
+    assert events_of_kind(events, .SpikeGpu).is_empty()
+}
+
+test "ram spike falls back to rss when pss is missing" {
+    let input = ram_step_input()
+    for tree in mut input.tree { tree.pss_bytes = 0 }
+    for process in mut input.processes { process.sample.pss_bytes = 0 }
+
+    let spikes = events_of_kind(defaults(input), .SpikeRam)
+    assert spikes.len() == 1
+    assert spikes[0].pid == .Some(200)
+    assert spikes[0].value == .Some((160 * MIB).to_f64())
+}
+
+test "cpu and gpu spikes include responsible pid and logs" {
+    let input = empty_input()
+    for second in 0..=20 {
+        let t = second * TICK_MS
+        let cpu_step = second >= 10
+        let gpu_step = second >= 15
+        let tree = tree_at(t, 100 * MIB, if cpu_step { 62.0 } else { 12.0 })
+        tree.gpu_pct = .Some(if gpu_step { 90.0 } else { 5.0 })
+        input.tree.push(tree)
+
+        let parent = proc_at(t, 500, "parent", 60 * MIB)
+        parent.sample.cpu_pct = 10.0
+        input.processes.push(move parent)
+
+        let worker = proc_at(t, 501, "worker", 30 * MIB)
+        worker.sample.cpu_pct = if cpu_step { 52.0 } else { 2.0 }
+        input.processes.push(move worker)
+
+        let gpu_worker = proc_at(t, 502, "gpu-worker", 10 * MIB)
+        gpu_worker.sample.gpu_pct = .Some(if gpu_step { 88.0 } else { 2.0 })
+        input.processes.push(move gpu_worker)
+    }
+    input.logs = [
+        log_at(6_000, .Stdout, "too early cpu"), log_at(7_000, .Stdout, "cpu start"),
+        log_at(10_000, .Stderr, "cpu boom"), log_at(13_000, .Stdout, "cpu end"),
+        log_at(13_001, .Stdout, "gpu window only"), log_at(14_000, .Stdout, "gpu boom"),
+        log_at(18_000, .Stdout, "gpu end"), log_at(18_001, .Stdout, "too late gpu"),
+    ]
+
+    let events = defaults(input)
+    assert events.len() == 2
+
+    let cpu = events_of_kind(events, .SpikeCpu)
+    assert cpu.len() == 1
+    assert cpu[0].t_ms == 10_000
+    assert cpu[0].pid == .Some(501)
+    assert cpu[0].process_name == .Some("worker")
+    assert cpu[0].value == .Some(62.0)
+    assert log_times(cpu[0])? == [7_000, 10_000, 13_000]
+
+    let gpu = events_of_kind(events, .SpikeGpu)
+    assert gpu.len() == 1
+    assert gpu[0].t_ms == 15_000
+    assert gpu[0].pid == .Some(502)
+    assert gpu[0].process_name == .Some("gpu-worker")
+    assert gpu[0].value == .Some(90.0)
+    assert log_times(gpu[0])? == [13_000, 13_001, 14_000, 18_000]
+}
+
+test "spike cooldown suppresses duplicate events" {
+    let input = empty_input()
+    for second in 0..=12 {
+        input.tree.push(tree_at(second * TICK_MS, 100 * MIB, if second >= 5 { 70.0 } else { 5.0 }))
+    }
+
+    let spikes = events_of_kind(defaults(input), .SpikeCpu)
+    assert spikes.len() == 1
+    assert spikes[0].t_ms == 5_000
+}
+
+test "memory leak detects ramp after warmup and ignores warmup peak" {
+    let ramp_input = empty_input()
+    let peak_only_input = empty_input()
+    for second in 0..=72 {
+        let t = second * TICK_MS
+        let startup_peak = second <= 2
+        ramp_input.tree.push(tree_at(t, if startup_peak { 500 * MIB } else { ramp(100 * MIB, t) }, 5.0))
+        peak_only_input.tree.push(tree_at(t, if startup_peak { 500 * MIB } else { 100 * MIB }, 5.0))
+    }
+
+    let leaks = events_of_kind(defaults(ramp_input), .MemoryLeak)
+    assert leaks.len() == 1
+    let leak = leaks[0]
+    assert leak.pid == .None
+    assert leak.t_ms == 72_000
+    assert near(leak.value, 20.0, 0.5)
+    assert detail_f64(leak, "r2")? > 0.99
+    assert detail_u64(leak, "warmup_ms")? == 12_000
+    assert detail_str(leak, "scope")? == "tree"
+    assert detail_u64(leak, "sample_count")? == 61
+
+    assert events_of_kind(defaults(peak_only_input), .MemoryLeak).is_empty()
+}
+
+test "memory leak is detected per process and for tree totals" {
+    let input = empty_input()
+    for second in 0..=72 {
+        let t = second * TICK_MS
+        let child_pss = ramp(20 * MIB, t)
+        input.tree.push(tree_at(t, 80 * MIB + child_pss, 5.0))
+        input.processes.push(proc_at(t, 100, "parent", 80 * MIB))
+        input.processes.push(proc_at(t, 200, "child", child_pss))
+    }
+
+    let leaks = events_of_kind(defaults(input), .MemoryLeak)
+    assert leaks.len() == 2
+    // At equal times the event without a pid sorts first.
+    assert leaks[0].pid == .None
+    assert near(leaks[0].value, 20.0, 0.5)
+    assert leaks[1].pid == .Some(200)
+    assert leaks[1].process_name == .Some("child")
+    assert detail_str(leaks[1], "scope")? == "process"
+    assert near(leaks[1].value, 20.0, 0.5)
+}
+
+test "memory leak ignores sawtooth returning to baseline" {
+    let input = empty_input()
+    for second in 0..=110 {
+        let t = second * TICK_MS
+        let elapsed = if t < 12_000 { 0 } else { (t - 12_000) % 20_000 }
+        let growth = if elapsed < 10_000 { elapsed * 10 * MIB / 10_000 } else { 0 }
+        input.tree.push(tree_at(t, 100 * MIB + growth, 5.0))
+    }
+
+    let events = defaults(input)
+    assert events_of_kind(events, .MemoryLeak).is_empty()
+    assert events.is_empty()
+}
+
+test "monotonic fds detected and fluctuating fds ignored" {
+    let pattern: [u32; 10] = [10, 12, 14, 11, 13, 12, 15, 10, 14, 12]
+    let monotonic = empty_input()
+    let fluctuating = empty_input()
+    for second in 0..=30 {
+        let t = second * TICK_MS
+        monotonic.tree.push(tree_at(t, 50 * MIB, 5.0))
+        let growing = proc_at(t, 300, "server", 50 * MIB)
+        growing.sample.fds = 10 + second.to_u32()
+        monotonic.processes.push(move growing)
+
+        fluctuating.tree.push(tree_at(t, 50 * MIB, 5.0))
+        let churning = proc_at(t, 301, "server", 50 * MIB)
+        churning.sample.fds = pattern[second % 10]
+        fluctuating.processes.push(move churning)
+    }
+
+    let events = defaults(monotonic)
+    assert events.len() == 1
+    assert events[0].kind == .FdLeak
+    assert events[0].pid == .Some(300)
+    assert events[0].t_ms == 30_000
+    assert events[0].value == .Some(40.0)
+    assert detail_u64(events[0], "increase")? == 30
+    assert detail_u64(events[0], "start")? == 10
+    assert detail_u64(events[0], "end")? == 40
+
+    let quiet = defaults(fluctuating)
+    assert events_of_kind(quiet, .FdLeak).is_empty()
+    assert quiet.is_empty()
+}
+
+test "monotonic threads detected and fluctuating threads ignored" {
+    let pattern: [u32; 10] = [4, 8, 12, 9, 11, 7, 13, 8, 12, 6]
+    let monotonic = empty_input()
+    let fluctuating = empty_input()
+    for second in 0..=30 {
+        let t = second * TICK_MS
+        monotonic.tree.push(tree_at(t, 50 * MIB, 5.0))
+        let growing = proc_at(t, 400, "worker", 50 * MIB)
+        growing.sample.threads = 4 + (second / 2).to_u32()
+        monotonic.processes.push(move growing)
+
+        fluctuating.tree.push(tree_at(t, 50 * MIB, 5.0))
+        let churning = proc_at(t, 401, "worker", 50 * MIB)
+        churning.sample.threads = pattern[second % 10]
+        fluctuating.processes.push(move churning)
+    }
+
+    let events = defaults(monotonic)
+    assert events.len() == 1
+    assert events[0].kind == .ThreadLeak
+    assert events[0].pid == .Some(400)
+    assert events[0].t_ms == 30_000
+    assert events[0].value == .Some(19.0)
+    assert detail_u64(events[0], "increase")? == 15
+    assert detail_u64(events[0], "start")? == 4
+    assert detail_u64(events[0], "end")? == 19
+
+    let quiet = defaults(fluctuating)
+    assert events_of_kind(quiet, .ThreadLeak).is_empty()
+    assert quiet.is_empty()
+}
+
+test "config overrides thresholds and warmup range" {
+    let default = procscope.core.anomaly.AnomalyConfig {}
+    assert default.memory_leak_warmup_ms == 12_000
+    assert default.effective_memory_leak_warmup_ms() == 12_000
+    let short = procscope.core.anomaly.AnomalyConfig { memory_leak_warmup_ms: 5_000 }
+    assert short.effective_memory_leak_warmup_ms() == procscope.core.anomaly.MIN_MEMORY_LEAK_WARMUP_MS
+    let long = procscope.core.anomaly.AnomalyConfig { memory_leak_warmup_ms: 20_000 }
+    assert long.effective_memory_leak_warmup_ms() == procscope.core.anomaly.MAX_MEMORY_LEAK_WARMUP_MS
+    let valid = procscope.core.anomaly.AnomalyConfig { memory_leak_warmup_ms: 14_500 }
+    assert valid.effective_memory_leak_warmup_ms() == 14_500
+
+    let input = ram_step_input()
+    input.logs = [log_at(7_000, .Stdout, "a"), log_at(10_000, .Stdout, "b"), log_at(13_000, .Stdout, "c")]
+
+    let strict = procscope.core.anomaly.AnomalyConfig {
+        spike_min_delta_pct: 500.0, ram_spike_absolute_bytes: std.u64.MAX,
+    }
+    assert events_of_kind(procscope.core.anomaly.analyze(input, strict), .SpikeRam).is_empty()
+
+    let capped = procscope.core.anomaly.AnomalyConfig { max_logs_per_event: 1 }
+    let spikes = events_of_kind(procscope.core.anomaly.analyze(input, capped), .SpikeRam)
+    assert spikes.len() == 1
+    assert log_times(spikes[0])? == [7_000]
+}
+
+test "spike tie breaks to smallest pid" {
+    let input = empty_input()
+    for second in 0..=20 {
+        let t = second * TICK_MS
+        let child_ram = if second >= 10 { 50 * MIB } else { 20 * MIB }
+        input.tree.push(tree_at(t, 60 * MIB + 2 * child_ram, 5.0))
+        input.processes.push(proc_at(t, 100, "parent", 60 * MIB))
+        input.processes.push(proc_at(t, 201, "worker-a", child_ram))
+        input.processes.push(proc_at(t, 202, "worker-b", child_ram))
+    }
+
+    let spikes = events_of_kind(defaults(input), .SpikeRam)
+    assert spikes.len() == 1
+    assert spikes[0].pid == .Some(201)
+    assert spikes[0].process_name == .Some("worker-a")
+}
+
+test "analyze normalizes unsorted input" {
+    let sorted = ram_step_input()
+    sorted.logs = [log_at(6_000, .Stdout, "early"), log_at(10_000, .Stderr, "boom"), log_at(13_000, .Stdout, "late")]
+    let reversed = sorted.clone()
+    reversed.tree.reverse()
+    reversed.processes.reverse()
+    reversed.logs.reverse()
+
+    let from_sorted = defaults(sorted)
+    assert !from_sorted.is_empty()
+    assert std.json.encode(from_sorted) == std.json.encode(defaults(reversed))
+}
+
+test "count leak respects max drop tolerance" {
+    let input = empty_input()
+    for second in 0..=30 {
+        let t = second * TICK_MS
+        input.tree.push(tree_at(t, 50 * MIB, 5.0))
+
+        let fd_service = proc_at(t, 700, "fd-service", 25 * MIB)
+        fd_service.sample.fds = if second == 15 { 22 } else { 10 + second.to_u32() }
+        input.processes.push(move fd_service)
+
+        let thread_service = proc_at(t, 701, "thread-service", 25 * MIB)
+        thread_service.sample.threads = if second == 15 { 16 } else { 4 + second.to_u32() }
+        input.processes.push(move thread_service)
+    }
+
+    let tolerant = procscope.core.anomaly.AnomalyConfig { fd_leak_max_drop: 2, thread_leak_max_drop: 2 }
+    let events = procscope.core.anomaly.analyze(input, tolerant)
+    let fd_leaks = events_of_kind(events, .FdLeak)
+    let thread_leaks = events_of_kind(events, .ThreadLeak)
+    assert fd_leaks.len() == 1
+    assert fd_leaks[0].pid == .Some(700)
+    assert thread_leaks.len() == 1
+    assert thread_leaks[0].pid == .Some(701)
+
+    let strict = procscope.core.anomaly.AnomalyConfig { fd_leak_max_drop: 1, thread_leak_max_drop: 1 }
+    assert procscope.core.anomaly.analyze(input, strict).is_empty()
+}
+
+test "analysis is deterministic and sorted" {
+    let input = empty_input()
+    for second in 0..=45 {
+        let t = second * TICK_MS
+        let busy = second >= 10 && second < 35
+        input.tree.push(tree_at(t, 100 * MIB + second * 200_000, if busy { 65.0 } else { 5.0 }))
+        let process = proc_at(t, 600, "server", 100 * MIB)
+        process.sample.fds = 10 + second.to_u32()
+        process.sample.cpu_pct = if busy { 60.0 } else { 5.0 }
+        input.processes.push(move process)
+    }
+    input.logs = [log_at(10_000, .Stdout, "boom"), log_at(9_000, .Stderr, "before"), log_at(11_000, .Stdout, "after")]
+
+    let first = defaults(input)
+    assert !first.is_empty()
+    assert std.json.encode(first) == std.json.encode(defaults(input))
+    for i in 1..first.len() { assert first[i - 1].t_ms <= first[i].t_ms }
+    for event in first { assert event.kind is .SpikeCpu | .FdLeak | .MemoryLeak }
+}
+
+/// Messages and details recorded from the original Rust engine for the same input.
+test "messages and details match the recorded contract" {
+    let input = empty_input()
+    for second in 0..=45 {
+        let t = second * TICK_MS
+        // Non-finite readings are skipped; 40.25 and 30.25 are exact ties that round to even.
+        let cpu = if second == 3 { std.f64.NAN } else if second == 4 { std.f64.INFINITY } else if second < 10 { 10.0 } else { 40.25 }
+        let ram = if second < 12 { 20 * MIB } else { 20 * MIB + (second - 12) * MIB / 4 }
+        input.tree.push(tree_at(t, ram, cpu))
+        let process = proc_at(t, 7, "a\"b", ram)
+        process.sample.fds = 10 + second.to_u32()
+        // Without a finite previous value the spike has no responsible process.
+        process.sample.cpu_pct = if second == 9 { std.f64.NAN } else { cpu }
+        input.processes.push(move process)
+    }
+    input.logs = [procscope.core.model.LogLine { t_ms: 10_000, stream: .Stderr, pid: .Some(7), line: "q\"\\\n\u{1}é" }]
+
+    let events = defaults(input)
+    assert events.len() == 4
+    assert events[0].message == "CPU spike: 40.2% (baseline 10.0%, delta +30.2 pp)"
+    assert events[0].pid == .None
+    assert events[0].details == r#"{"absolute_threshold":80.0,"baseline":10.0,"delta":30.25,"delta_pct":302.5,"log_window_ms":3000,"logs":[{"line":"q\"\\\n\u0001é","pid":7,"stream":"stderr","t_ms":10000}],"mad":0.0,"metric":"cpu_pct","responsible_increase":null,"responsible_pid":null,"trigger":"relative"}"#
+    assert events[1].message == "Suspected memory leak: 15.00 MB/min (R² 1.00, 33.0 s)"
+    assert events[1].details == r#"{"baseline_margin_bytes":1048576,"duration_ms":33000,"end_bytes":29622272,"end_ms":45000,"metric":"pss_or_rss","pid":null,"process_name":null,"r2":1.0,"sample_count":34,"scope":"tree","slope_mb_per_min":14.999999999999996,"start_bytes":20971520,"start_ms":12000,"warmup_ms":12000}"#
+    assert events[2].message == events[1].message
+    assert events[2].details == r#"{"baseline_margin_bytes":1048576,"duration_ms":33000,"end_bytes":29622272,"end_ms":45000,"metric":"pss_or_rss","pid":7,"process_name":"a\"b","r2":1.0,"sample_count":34,"scope":"process","slope_mb_per_min":14.999999999999996,"start_bytes":20971520,"start_ms":12000,"warmup_ms":12000}"#
+    assert events[3].message == "Suspected FD leak: 10 -> 55 (+45) over 45.0 s"
+    assert events[3].details == r#"{"duration_ms":45000,"end":55,"increase":45,"max_drop":0,"metric":"fds","sample_count":46,"start":10}"#
+}
