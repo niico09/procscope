@@ -1,7 +1,7 @@
 # Feature: migrate procscope to Blood
 
 Objective: replace the Rust implementation with Blood (https://blood-lang.org/) at behavior parity.
-Branch: `feat/blood-migration`. Delivery: `ask-on-risk`, strategy not chosen yet (push, PR and merge stay with the owner).
+Branch: `feat/blood-migration`. Delivery: `single-pr` to `main`, authorized by the owner once every task is done (L8); merge stays with the owner.
 Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `blood lint`, `blood test`.
 
 ## Specs
@@ -32,6 +32,7 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - [ ] T11 (S6, S7) Integrate the dashboard: embed its Wasm assets in the `procscope` binary, serve them from `procscope ui`, and check it end to end against the real API. Depends on T9 and T10. Also fix the comparator gaps recorded in the Log.
 - [ ] T7 (S2) Parity check between the Rust and Blood binaries, with overhead measured.
 - [ ] T8 (S5) Remove Rust, update README, `CLAUDE.md` and `docs/plan.md`.
+- [ ] T12 (S1) Independent verification of the whole branch, then push `feat/blood-migration` and open one PR to `main`. Depends on every other task.
 
 ## Log
 
@@ -61,5 +62,6 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - T6 worker measurements, to be repeated in T7: CPU 3.5% (Blood) vs 3.9% (Rust) over 15 s, both above the 1% target; RSS 42 MB vs 36 MB; 600,000 log lines in 3.5 s vs 1.1 s, with identical stored output.
 - T6 differences: a non-UTF-8 `--db` exits with 2; malformed control messages carry Blood's JSON wording; `RUST_LOG` supports levels, `off` and `target=level` only, and lower-layer targets are named `procscope.proc...`; over-long socket paths fail with other wording; one task serves all control connections, so a mark waiting on a locked database delays the others.
 - Blood limit: `std.sys.Signals.open` must run before `PoolTasks` is provided, or SIGINT kills the process.
+- L8 (2026-12-24, owner, verbatim): "cuando termines todo, abrí el PR". Authorizes pushing the branch and opening the PR after T1-T11; adds T12.
 
 Sources: https://blood-lang.org/, https://github.com/anomalyco/blood/tree/v0.0.22
