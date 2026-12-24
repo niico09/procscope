@@ -1,0 +1,69 @@
+/// Resolution of an attach target from a process id or a name.
+namespace procscope.cli
+
+priv const OWN_PID: i32 = 1_000_000
+
+priv fn write_proc_entry(root: str, pid: i32, comm: str, ppid: i32, cmdline: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    write_file("$root/$pid/stat", "$pid ($comm) S $ppid $pid $pid 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0")?
+    write_file("$root/$pid/cmdline", cmdline)?
+}
+
+priv fn resolve(root: str, pid: Option<i32>, name: Option<str>) -> AttachTarget needs { std.sys.Fs } fails { Failure } {
+    resolve_target(procscope.proc.procfs.ProcSource.new(root), AttachRequest.of(pid, name)?, OWN_PID)?
+}
+
+test "resolves by pid and name" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        write_proc_entry(dir.path(), 500, "demo", 1, "demo\0--serve\0")?
+        let by_pid = resolve(dir.path(), .Some(500), .None)?
+        assert by_pid.pid == 500 && by_pid.name == "demo"
+        assert resolve(dir.path(), .None, .Some("demo"))?.pid == 500
+    }
+}
+
+test "matches cmdline tokens and basenames" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        write_proc_entry(dir.path(), 600, "python3", 1, "/usr/bin/python3\0worker-script\0")?
+        let by_token = resolve(dir.path(), .None, .Some("worker-script"))?
+        assert by_token.pid == 600 && by_token.name == "python3"
+        assert resolve(dir.path(), .None, .Some("/usr/bin/python3"))?.pid == 600
+    }
+}
+
+test "shared matching root resolves to the root" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        write_proc_entry(dir.path(), 700, "app", 1, "app\0")?
+        write_proc_entry(dir.path(), 701, "app", 700, "app\0--child\0")?
+        let target = resolve(dir.path(), .None, .Some("app"))?
+        assert target.pid == 700 && target.name == "app"
+    }
+}
+
+test "ambiguous name lists candidates" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        write_proc_entry(dir.path(), 800, "dup", 1, "dup\0--one\0")?
+        write_proc_entry(dir.path(), 801, "dup", 1, "dup\0--two\0")?
+        let .Err(error) = (try resolve(dir.path(), .None, .Some("dup"))) else { assert false; return }
+        let message = error.message()
+        for expected in ["800", "801", "dup", "--one", "--two"] { assert message.contains(expected) }
+    }
+}
+
+test "unknown pid or name errors" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert (try resolve(dir.path(), .Some(999), .None)) is .Err(_)
+        assert (try resolve(dir.path(), .None, .Some("missing"))) is .Err(_)
+        assert (try resolve(dir.path(), .None, .None)) is .Err(_)
+        assert (try resolve(dir.path(), .Some(1), .Some("x"))) is .Err(_)
+    }
+}

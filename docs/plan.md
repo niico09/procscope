@@ -11,8 +11,8 @@ Build a local, low-overhead metrics observer (RAM, CPU, GPU/VRAM) for desktop ap
 
 ## Confirmed decisions
 
-1. **Stack:** Rust + Vite/TypeScript + uPlot. Single binary with `axum` + `rust-embed`.
-2. **GPU/VRAM:** direct NVML through `dlopen` (`libnvidia-ml.so.1`, `nvml-wrapper`) for NVIDIA (e.g. RTX 3070), plus a fallback adapter using DRM `fdinfo` + `/sys/class/drm/card*/device/` for AMD (`amdgpu`), both behind a `GpuCollector` interface, degrading cleanly when no supported GPU is present.
+1. **Stack:** Blood 0.0.22 for everything, dashboard included (compiled to WebAssembly). Single binary. It replaced the original Rust + Vite/TypeScript + uPlot stack in December 2026.
+2. **GPU/VRAM:** direct NVML through `dlopen` (`libnvidia-ml.so.1`) for NVIDIA (e.g. RTX 3070), plus a fallback adapter using DRM `fdinfo` + `/sys/class/drm/card*/device/` for AMD (`amdgpu`), both behind a `GpuCollector` interface, degrading cleanly when no supported GPU is present.
 3. **Storage:** SQLite in WAL mode with batched flushes (~1 s).
 4. **Process tree:** in `run`, launch the target in its own process group (`setpgid`) plus a recursive PPID scan of `/proc` to capture re-parented subprocesses.
 5. **Leak detection:** memory leak slope in MB/min excluding an initial warmup of 10-15 s.
@@ -22,7 +22,7 @@ Build a local, low-overhead metrics observer (RAM, CPU, GPU/VRAM) for desktop ap
 
 - CachyOS (Linux, Hyprland on Wayland).
 - GPUs: NVIDIA GeForce RTX 3070 (driver 620.x, `libnvidia-ml.so.1` available) and an AMD Raphael integrated GPU (`amdgpu`).
-- Rust `1.99.0`, Node.js `v26.15.0`, `pnpm`.
+- Blood `0.0.22`, Clang, `wasm-ld`; Node.js `v26.15.0` and Chromium for the end-to-end check.
 
 Constraints:
 - Never install system packages without explicit owner approval.
@@ -45,7 +45,7 @@ Constraints:
 
 ## Metrics and collection
 
-The collector must introduce the lowest possible overhead (< 1% CPU, minimal memory) and measure the **whole process tree** (essential for Tauri/WebKitGTK, Electron or Godot apps that spawn renderer, GPU and worker processes):
+The collector must introduce the lowest possible overhead (target: < 1% CPU, minimal memory; not met yet, see Risks) and measure the **whole process tree** (essential for Tauri/WebKitGTK, Electron or Godot apps that spawn renderer, GPU and worker processes):
 
 - **Process tree:** dynamic discovery of the root PID and its descendants at each interval (200-500 ms configurable), recording subprocess spawn/exit. In `run`, the target starts in its own process group (`setpgid`); a recursive PPID scan of `/proc` also captures subprocesses re-parented elsewhere. Descendants previously seen in the tree stay tracked while alive.
 - **CPU:** total % of the tree and per-subprocess breakdown (`/proc/<pid>/stat` deltas relative to system ticks).
@@ -55,7 +55,7 @@ The collector must introduce the lowest possible overhead (< 1% CPU, minimal mem
 - **GPU and VRAM:** GPU utilization (%) and VRAM used by the process tree.
   - NVIDIA: NVML loaded dynamically with `dlopen` of `libnvidia-ml.so.1` (per-process memory and utilization), without linking NVML at build time.
   - AMD (`amdgpu`): DRM `fdinfo` of `/proc/<pid>/fdinfo/*` (e.g. `drm-memory-vram`, `drm-engine-*` deltas) and `/sys/class/drm/card*/device/` for device-level values.
-  - `GpuCollector` trait selects the available backend(s) and reports GPU metrics as unavailable when none is supported.
+  - `GpuCollector` selects the available backend(s) and reports GPU metrics as unavailable when none is supported.
 - **Process health:** thread count and open file descriptors (`/proc/<pid>/fd`) to catch FD or thread leaks.
 
 ## Automatic spike and anomaly detection
@@ -75,7 +75,7 @@ At the end of each run (and optionally live), a deterministic engine analyzes th
 
 ## Local web dashboard
 
-Vite + TypeScript + uPlot, served by `procscope ui [--port 4747]` from assets embedded in the binary with `rust-embed`, bound to localhost.
+Blood compiled to WebAssembly, served by `procscope ui [--port 4747]` from assets embedded in the binary, bound to localhost.
 
 - **Session list:** filterable by app, tag, branch/commit and date, with summary cards (`max RAM`, `max CPU`, `max GPU`, alerts).
 - **Session detail view:**
@@ -85,32 +85,38 @@ Vite + TypeScript + uPlot, served by `procscope ui [--port 4747]` from assets em
 - **`Run A vs. Run B` comparator:**
   - Overlay of curves aligned by relative time (`t=0`) and a comparison table of `p50`, `p95`, `max` and percentage delta to verify improvements or regressions after a code change.
 
-## Proposed layout
+## Layout
 
 ```
 procscope/
-  Cargo.toml                # workspace (or single crate) for the Rust binary
-  crates/procscope-core/    # /proc sampling, process tree, GpuCollector backends, SQLite, anomaly engine, diff statistics
-  crates/procscope-cli/     # procscope binary: run, attach, mark, diff, ui, export; axum server + rust-embed
-  ui/                       # Vite + TypeScript + uPlot dashboard
+  workspace.blood           # members, pinned toolchain and capability grants
+  packages/core/            # model, anomaly engine, diff statistics
+  packages/proc/            # /proc sampling, process tree
+  packages/gpu/             # GpuCollector backends
+  packages/store/           # SQLite storage and JSON export
+  packages/server/          # local HTTP server and JSON API
+  packages/cli/             # procscope binary: run, attach, mark, diff, ui, export
+  packages/dashboard/       # WebAssembly dashboard
   docs/plan.md
 ```
 
-The exact layout may be adjusted during implementation as long as the core stays testable without a GPU, without a browser and without real applications.
+The layout may change as long as the core stays testable without a GPU, without a browser and without real applications.
 
 ## Implementation phases
 
 | Phase | Scope | Verification |
 | --- | --- | --- |
-| 1 | Collector core: Cargo project, `/proc` readers (CPU, RSS/PSS, threads, FDs), process tree discovery (`setpgid` + recursive PPID scan), sampling loop with configurable interval, SQLite schema in WAL mode with batched flush, `procscope run` and `procscope attach`, git branch/commit auto-detection, JSON export | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets`, `cargo test --workspace` pass; a `run` of a small test program that spawns children records samples for the whole tree |
+| 1 | Collector core: `/proc` readers (CPU, RSS/PSS, threads, FDs), process tree discovery (`setpgid` + recursive PPID scan), sampling loop with configurable interval, SQLite schema in WAL mode with batched flush, `procscope run` and `procscope attach`, git branch/commit auto-detection, JSON export | `blood check` and the test suite pass; a `run` of a small test program that spawns children records samples for the whole tree |
 | 2 | GPU/VRAM (`GpuCollector`: NVML `dlopen`, AMD `fdinfo`/sysfs fallback, no-op), timestamped `stdout`/`stderr` capture, deterministic anomaly engine (spikes with +/-3 s log window, memory leak slope after 10-15 s warmup, FD/thread leaks), `procscope mark` over a local Unix socket, `procscope diff <runA> <runB>` (`p50`, `p95`, `max`, delta %) | Tests with synthetic series detect spikes and leaks deterministically; GPU backends degrade cleanly without a GPU; `diff` output verified on two recorded runs |
-| 3 | Local web dashboard: `axum` JSON API, `procscope ui [--port 4747]`, Vite + TypeScript + uPlot UI (filterable session list, synchronized charts with total/subprocess toggle, clickable markers with logs, `Run A vs. Run B` comparator aligned at `t=0`), assets embedded with `rust-embed`, build wiring so the binary embeds `ui/dist` | `pnpm --dir ui build` and `pnpm --dir ui test` pass; `cargo test --workspace` passes; `procscope ui` serves the dashboard from the single binary |
+| 3 | Local web dashboard: JSON API, `procscope ui [--port 4747]`, WebAssembly UI (filterable session list, synchronized charts with total/subprocess toggle, clickable markers with logs, `Run A vs. Run B` comparator aligned at `t=0`), build wiring so the binary embeds the assets | The test suite and `packages/dashboard/tools/e2e.mjs` pass; `procscope ui` serves the dashboard from the single binary |
 
 ## Risks and mitigations
 
 | Risk | Mitigation |
 | --- | --- |
 | Collector overhead distorts measurements | Read `/proc` directly, no external processes on the sampling path, batch SQLite writes, configurable interval |
+| Overhead is above the 1% target: about 5% of a core on a mixed workload at 250 ms, most of it kernel time reading `/proc` | Open. Reduce the reads per tick, for example the scan of every process on the system |
+| Blood is pre-alpha and may break or disappear | Pinned toolchain; the Rust implementation stays in the history up to commit `aac1c6d` |
 | Subprocesses escape the tree (re-parenting, double fork) | Own process group plus recursive PPID scan and tracking of previously seen descendants |
 | RSS double counts shared memory in WebKit/Chromium trees | Use PSS from `smaps_rollup` as the primary memory metric |
 | NVML missing or version differences | `dlopen` at runtime and clean degradation to unavailable GPU metrics |
@@ -124,10 +130,8 @@ The exact layout may be adjusted during implementation as long as the core stays
 - proc(5): https://man7.org/linux/man-pages/man5/proc.5.html
 - smaps_rollup: https://docs.kernel.org/filesystems/proc.html
 - NVML: https://docs.nvidia.com/deploy/nvml-api/index.html
-- nvml-wrapper: https://docs.rs/nvml-wrapper/
 - DRM client usage stats (fdinfo): https://docs.kernel.org/gpu/drm-usage-stats.html
 - SQLite WAL: https://www.sqlite.org/wal.html
-- axum: https://docs.rs/axum/
-- rust-embed: https://docs.rs/rust-embed/
-- uPlot: https://github.com/leeoniya/uPlot
+- Blood: https://blood-lang.org/
+- C23 `#embed`: https://en.cppreference.com/w/c/preprocessor/embed
 - setpgid(2): https://man7.org/linux/man-pages/man2/setpgid.2.html

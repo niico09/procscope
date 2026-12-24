@@ -1,0 +1,112 @@
+/// Database schema and its versioned migrations.
+///
+/// Versions live in `PRAGMA user_version` and each one is applied inside a transaction, so opening
+/// an existing database upgrades it deterministically. The text of a published migration never
+/// changes: `sqlite_schema` stores it verbatim in every recorded database.
+namespace procscope.store
+
+priv const MIGRATION_V1: str = r#"
+CREATE TABLE runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    app TEXT NOT NULL,
+    command TEXT NOT NULL,
+    tag TEXT,
+    mode TEXT NOT NULL CHECK (mode IN ('run', 'attach')),
+    interval_ms INTEGER NOT NULL,
+    git_branch TEXT,
+    git_commit TEXT,
+    started_at_ms INTEGER NOT NULL,
+    ended_at_ms INTEGER,
+    exit_code INTEGER,
+    summary TEXT
+);
+
+CREATE TABLE samples (
+    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    t_ms INTEGER NOT NULL,
+    rss INTEGER NOT NULL,
+    pss INTEGER NOT NULL,
+    cpu_pct REAL NOT NULL,
+    gpu_pct REAL,
+    vram INTEGER,
+    threads INTEGER NOT NULL,
+    fds INTEGER NOT NULL,
+    PRIMARY KEY (run_id, t_ms)
+);
+
+CREATE TABLE process_samples (
+    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    t_ms INTEGER NOT NULL,
+    pid INTEGER NOT NULL,
+    ppid INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    cmdline TEXT NOT NULL,
+    rss INTEGER NOT NULL,
+    pss INTEGER NOT NULL,
+    cpu_pct REAL NOT NULL,
+    gpu_pct REAL,
+    vram INTEGER,
+    threads INTEGER NOT NULL,
+    fds INTEGER NOT NULL,
+    PRIMARY KEY (run_id, t_ms, pid)
+);
+
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    t_ms INTEGER NOT NULL,
+    pid INTEGER,
+    process_name TEXT,
+    message TEXT NOT NULL,
+    value REAL,
+    details TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE logs (
+    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    t_ms INTEGER NOT NULL,
+    stream TEXT NOT NULL CHECK (stream IN ('stdout', 'stderr')),
+    pid INTEGER,
+    line TEXT NOT NULL
+);
+
+CREATE INDEX idx_samples_run_t_ms ON samples (run_id, t_ms);
+CREATE INDEX idx_process_samples_run_t_ms ON process_samples (run_id, t_ms);
+CREATE INDEX idx_process_samples_run_pid_t_ms ON process_samples (run_id, pid, t_ms);
+CREATE INDEX idx_events_run_t_ms ON events (run_id, t_ms);
+CREATE INDEX idx_logs_run_t_ms ON logs (run_id, t_ms);
+"#
+
+/// Every migration in order; the position plus one is the version it produces.
+priv const MIGRATIONS: [str; 1] = [MIGRATION_V1]
+
+/// Upgrades `db` to the newest schema, refusing databases from a newer version.
+///
+/// The version is read again under the write lock: another process may have migrated the same new
+/// file in between.
+priv fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError } {
+    let supported = MIGRATIONS.len().to_u32()
+    if schema_version(mut db)? == supported { return }
+    in_transaction(mut db, .Write) { mut tx =>
+        try {
+            let current = schema_version(mut tx)?
+            if current > supported { fail StoreError.UnsupportedSchema { found: current, supported } }
+            for index in current.to_u64()..MIGRATIONS.len() {
+                run_script(mut tx, MIGRATIONS[index])?
+                run_script(mut tx, "PRAGMA user_version = ${index + 1};")?
+            }
+        }
+    }?
+}
+
+priv fn schema_version(mut db: bsqlite.Database) -> u32 needs { std.sys.Fs } fails { StoreError } {
+    let version: u32 = 0
+    each_row(mut db, "PRAGMA user_version", []) { row =>
+        try {
+            version = u32_at(row, 0)?
+            true
+        }
+    }?
+    version
+}

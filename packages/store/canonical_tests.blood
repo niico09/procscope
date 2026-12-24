@@ -1,0 +1,80 @@
+/// Canonical JSON, case folding and retry timing: rules too fine to reach through a store.
+namespace procscope.store
+
+test "documents take sorted keys with the last duplicate winning" {
+    assert canonical_json(r#" {"b": [1, {"z": null, "a": true}], "a": "é\/", "b2": {}, "a": 2} "#)? ==
+        r#"{"a":2,"b":[1,{"a":true,"z":null}],"b2":{}}"#
+    assert sort_keys(r#"{"b":1.50,"a":-0}"#)? == r#"{"a":-0,"b":1.50}"#
+    assert (try canonical_json("{")) is .Err(.Json(_))
+}
+
+test "numbers print as serde_json prints them after reading them" {
+    // Expected values come from serde_json, including the unit lost in the first case.
+    let cases = [
+        ("17.123456789012345678e-3", "0.017123456789012344"),
+        ("123456789012345678901", "1.2345678901234567e+20"),
+        ("0.30000000000000004", "0.30000000000000004"),
+        ("1e-400", "0.0"),
+        ("-0", "-0.0"),
+        ("-9223372036854775808", "-9223372036854775808"),
+        ("-9223372036854775809", "-9.223372036854776e+18"),
+        ("18446744073709551615", "18446744073709551615"),
+        ("18446744073709551616", "1.8446744073709552e+19"),
+        ("18446744073709551615.5", "1.8446744073709552e+19"),
+        ("1844674407370955161605.25e-3", "1.8446744073709553e+18"),
+        ("0e99999999999", "0.0"),
+        ("1e-99999999999", "0.0"),
+        ("4.9e-324", "5e-324"),
+        ("2.2250738585072014e-308", "2.2250738585072014e-308"),
+        ("1.7976931348623157e308", "1.7976931348623157e+308"),
+        ("123456789012345678901234567890", "1.2345678901234568e+29"),
+        ("1.50", "1.5"),
+        ("100E+2", "10000.0"),
+    ]
+    for case in cases { assert canonical_json(case.0)? == case.1 }
+    assert (try canonical_json("1e400")) is .Err(.Json(_))
+}
+
+test "lowercase follows Unicode's special cases" {
+    assert to_lowercase("APLICACIÓN Ñ") == "aplicación ñ"
+    assert to_lowercase("İX") == "i\u{307}x"
+    assert to_lowercase("ΟΔΟΣ, ΣΑΣ. Σ") == "οδος, σας. σ"
+    assert to_lowercase("Α'Σ'Α") == "α'σ'α"
+}
+
+priv fn busy() -> StoreError { .Sqlite { cause: .Busy, message: "database is locked" } }
+
+test "a transient failure is retried until it clears" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        let started = std.sys.Clock.now()
+        let attempts: u64 = 0
+        let value = retry_busy() {
+            attempts += 1
+            if attempts < 4 { .Err(busy()) } else { .Ok(attempts) }
+        }?
+        assert value == 4
+        // Pauses of 1, 2 and 5 ms.
+        assert std.sys.Clock.now() - started == 8_000_000
+    }
+}
+
+test "retrying stops at the timeout, and at once for other failures" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        let started = std.sys.Clock.now()
+        let locked: Result<u64, StoreError> = try { retry_busy() { .Err(busy()) }? }
+        assert locked is .Err(.Sqlite { cause: .Busy, .. })
+        assert std.sys.Clock.now() - started == BUSY_TIMEOUT_NS
+        let attempts: u64 = 0
+        let refused: Result<u64, StoreError> = try {
+            retry_busy() {
+                attempts += 1
+                .Err(StoreError.NoDataDir)
+            }?
+        }
+        assert refused is .Err(.NoDataDir)
+        assert attempts == 1
+        assert std.sys.Clock.now() - started == BUSY_TIMEOUT_NS
+    }
+}

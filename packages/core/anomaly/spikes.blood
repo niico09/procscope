@@ -1,0 +1,216 @@
+/// RAM, CPU and GPU spike detection against a moving median/MAD baseline.
+namespace procscope.core.anomaly
+
+/// Tree metric watched for spikes.
+@derive(Copy)
+priv enum SpikeMetric { Ram, Cpu, Gpu }
+
+/// Every spike metric, in detection order.
+priv const SPIKE_METRICS: [SpikeMetric; 3] = [SpikeMetric.Ram, SpikeMetric.Cpu, SpikeMetric.Gpu]
+
+/// One tree value of a spike metric.
+@derive(Copy)
+priv struct Reading { t_ms: u64, value: f64 }
+
+/// Names and thresholds that specialize the shared spike algorithm for one metric.
+priv struct SpikeRule {
+    kind: procscope.core.model.EventKind,
+    name: str,
+    min_delta: f64,
+    absolute_threshold: f64,
+}
+
+/// Log line inside `details.logs`. Fields are alphabetical, the key order of recorded details.
+@derive(std.Json)
+priv struct LogDetail {
+    line: str,
+    pid: Option<i32>,
+    stream: procscope.core.model.LogStream,
+    t_ms: u64,
+}
+
+/// Evidence of a spike. Fields are alphabetical, the key order of recorded details.
+@derive(std.Json)
+priv struct SpikeDetails {
+    absolute_threshold: f64,
+    baseline: f64,
+    delta: f64,
+    delta_pct: Option<f64>,
+    log_window_ms: u64,
+    logs: Vec<LogDetail>,
+    mad: f64,
+    metric: str,
+    responsible_increase: Option<f64>,
+    responsible_pid: Option<i32>,
+    trigger: str,
+}
+
+priv fn spike_rule(metric: SpikeMetric, config: AnomalyConfig) -> SpikeRule {
+    match metric {
+        .Ram => SpikeRule {
+            kind: .SpikeRam, name: "ram_bytes", min_delta: config.ram_spike_min_delta_bytes.to_f64(),
+            absolute_threshold: config.ram_spike_absolute_bytes.to_f64(),
+        },
+        .Cpu => SpikeRule {
+            kind: .SpikeCpu, name: "cpu_pct", min_delta: config.cpu_spike_min_delta_pct_points,
+            absolute_threshold: config.cpu_spike_absolute_pct,
+        },
+        .Gpu => SpikeRule {
+            kind: .SpikeGpu, name: "gpu_pct", min_delta: config.gpu_spike_min_delta_pct_points,
+            absolute_threshold: config.gpu_spike_absolute_pct,
+        },
+    }
+}
+
+/// Value of `metric` for one process sample, `.None` when the metric is unavailable.
+priv fn process_value(sample: procscope.core.model.ProcessSample, metric: SpikeMetric) -> Option<f64> {
+    match metric {
+        .Ram => .Some(ram_bytes(sample.pss_bytes, sample.rss_bytes).to_f64()),
+        .Cpu => .Some(sample.cpu_pct),
+        .Gpu => sample.gpu_pct,
+    }
+}
+
+/// Tree series of `metric`, without the ticks where it is unavailable.
+priv fn tree_readings(tree: Vec<procscope.core.model.TreeSample>, metric: SpikeMetric) -> Vec<Reading> {
+    let readings: Vec<Reading> = []
+    for sample in tree {
+        let value: Option<f64> = match metric {
+            .Ram => .Some(ram_bytes(sample.pss_bytes, sample.rss_bytes).to_f64()),
+            .Cpu => .Some(sample.cpu_pct),
+            .Gpu => sample.gpu_pct,
+        }
+        if value is .Some(number) { readings.push(Reading { t_ms: sample.t_ms, value: number }) }
+    }
+    readings
+}
+
+/// Appends one event per spike of `metric` found in the chronological `series`.
+priv fn detect_spikes(
+    series: Vec<Reading>,
+    metric: SpikeMetric,
+    index: ProcessIndex,
+    logs: Vec<procscope.core.model.LogLine>,
+    config: AnomalyConfig,
+    mut events: Vec<procscope.core.model.NewEvent>,
+) {
+    let rule = spike_rule(metric, config)
+    let last_emitted: Option<u64> = .None
+    for i in 0..series.len() {
+        let reading = series[i]
+        if !reading.value.is_finite() { continue }
+        let window = baseline_window(series, i, config.spike_window_ms)
+        if window.is_empty() { continue }
+
+        let baseline = median(window)
+        let mad = median_absolute_deviation(window, baseline)
+        let delta = reading.value - baseline
+        if delta <= 0.0 { continue }
+
+        let relative = window.len() >= config.spike_min_samples
+            && delta >= config.spike_mad_k * mad
+            && delta >= rule.min_delta
+            && relative_pct_passes(baseline, delta, config.spike_min_delta_pct)
+        let absolute = reading.value >= rule.absolute_threshold
+        if !relative && !absolute { continue }
+        if last_emitted is .Some(previous) && reading.t_ms < previous.saturating_add(config.spike_cooldown_ms) {
+            continue
+        }
+
+        let pid: Option<i32> = .None
+        let process_name: Option<str> = .None
+        let increase: Option<f64> = .None
+        if find_responsible(index, reading.t_ms, metric) is .Some(found) {
+            pid = .Some(found.pid)
+            process_name = .Some(found.name.clone())
+            increase = .Some(found.increase)
+        }
+        let details = SpikeDetails {
+            absolute_threshold: rule.absolute_threshold,
+            baseline,
+            delta,
+            delta_pct: if baseline > 0.0 { .Some(delta / baseline * 100.0) } else { .None },
+            log_window_ms: config.log_window_ms,
+            logs: logs_in_window(logs, reading.t_ms, config.log_window_ms, config.max_logs_per_event),
+            mad,
+            metric: rule.name.clone(),
+            responsible_increase: increase,
+            responsible_pid: pid,
+            trigger: if relative && absolute { "relative_and_absolute" } else if relative { "relative" } else { "absolute" },
+        }
+        events.push(procscope.core.model.NewEvent {
+            kind: rule.kind,
+            t_ms: reading.t_ms,
+            pid,
+            process_name,
+            message: spike_message(metric, reading.value, baseline, delta),
+            value: .Some(reading.value),
+            details: std.json.encode(details),
+        })
+        last_emitted = .Some(reading.t_ms)
+    }
+}
+
+/// Finite values before position `at` that are at most `window_ms` older than it.
+priv fn baseline_window(series: Vec<Reading>, at: u64, window_ms: u64) -> Vec<f64> {
+    let window_start = series[at].t_ms.saturating_sub(window_ms)
+    let values: Vec<f64> = []
+    let i = at
+    while i > 0 && series[i - 1].t_ms >= window_start {
+        i -= 1
+        if series[i].value.is_finite() { values.push(series[i].value) }
+    }
+    values
+}
+
+priv fn spike_message(metric: SpikeMetric, value: f64, baseline: f64, delta: f64) -> str {
+    match metric {
+        .Ram => {
+            let value_mb = fixed(value / BYTES_PER_MB, 1)
+            let baseline_mb = fixed(baseline / BYTES_PER_MB, 1)
+            let delta_mb = fixed(delta / BYTES_PER_MB, 1)
+            "RAM spike: ${value_mb} MB (baseline ${baseline_mb} MB, delta +${delta_mb} MB)"
+        },
+        .Cpu => "CPU spike: ${percent_change(value, baseline, delta)}",
+        .Gpu => "GPU spike: ${percent_change(value, baseline, delta)}",
+    }
+}
+
+priv fn percent_change(value: f64, baseline: f64, delta: f64) -> str {
+    "${fixed(value, 1)}% (baseline ${fixed(baseline, 1)}%, delta +${fixed(delta, 1)} pp)"
+}
+
+/// Whether `delta` is large enough relative to `baseline`; a zero baseline passes any positive delta.
+priv fn relative_pct_passes(baseline: f64, delta: f64, min_delta_pct: f64) -> bool {
+    if baseline > 0.0 { delta / baseline * 100.0 >= min_delta_pct } else { delta > 0.0 }
+}
+
+/// Median of a non-empty list.
+priv fn median(values: Vec<f64>) -> f64 {
+    let sorted = values.clone()
+    procscope.core.stats.sort_total(mut sorted)
+    let middle = sorted.len() / 2
+    if sorted.len() % 2 == 0 { (sorted[middle - 1] + sorted[middle]) / 2.0 } else { sorted[middle] }
+}
+
+priv fn median_absolute_deviation(values: Vec<f64>, center: f64) -> f64 {
+    median([(value - center).abs() for value in values])
+}
+
+/// The first `max_lines` of the chronological `logs` within `half_window_ms` of `center_ms`.
+priv fn logs_in_window(
+    logs: Vec<procscope.core.model.LogLine>,
+    center_ms: u64,
+    half_window_ms: u64,
+    max_lines: u64,
+) -> Vec<LogDetail> {
+    let matched: Vec<LogDetail> = []
+    for log in logs {
+        if matched.len() >= max_lines { break }
+        let distance = if log.t_ms > center_ms { log.t_ms - center_ms } else { center_ms - log.t_ms }
+        if distance <= half_window_ms {
+            matched.push(LogDetail { line: log.line.clone(), pid: log.pid, stream: log.stream, t_ms: log.t_ms })
+        }
+    }
+    matched
+}

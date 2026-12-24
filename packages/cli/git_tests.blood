@@ -1,0 +1,67 @@
+/// Git metadata read from repository files.
+namespace procscope.cli
+
+priv const OBJECT_ID: str = "0123456789abcdef0123456789abcdef01234567"
+
+test "detects branch and commit from loose ref" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        write_file(dir.join(".git/HEAD")?, "ref: refs/heads/feature/demo\n")?
+        write_file(dir.join(".git/refs/heads/feature/demo")?, "$OBJECT_ID\n")?
+        let info = detect_git(dir.path())
+        assert info.branch == .Some("feature/demo")
+        assert info.commit == .Some(OBJECT_ID)
+    }
+}
+
+test "detects commit from packed refs" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        write_file(dir.join(".git/HEAD")?, "ref: refs/heads/main\n")?
+        write_file(
+            dir.join(".git/packed-refs")?,
+            "# pack-refs with: peeled fully-peeled sorted\n$OBJECT_ID refs/heads/main\n",
+        )?
+        let info = detect_git(dir.path())
+        assert info.branch == .Some("main")
+        assert info.commit == .Some(OBJECT_ID)
+    }
+}
+
+test "detects detached head without branch" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        write_file(dir.join(".git/HEAD")?, "$OBJECT_ID\n")?
+        let info = detect_git(dir.path())
+        assert info.branch.is_none()
+        assert info.commit == .Some(OBJECT_ID)
+    }
+}
+
+test "detects worktree gitdir and commondir" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        write_file(dir.join("repo/.git/HEAD")?, "ref: refs/heads/main\n")?
+        write_file(dir.join("repo/.git/refs/heads/wt-branch")?, "$OBJECT_ID\n")?
+        write_file(dir.join("repo/.git/worktrees/wt/HEAD")?, "ref: refs/heads/wt-branch\n")?
+        write_file(dir.join("repo/.git/worktrees/wt/commondir")?, "../..\n")?
+        write_file(dir.join("wt/.git")?, "gitdir: ../repo/.git/worktrees/wt\n")?
+        let info = detect_git(dir.join("wt")?)
+        assert info.branch == .Some("wt-branch")
+        assert info.commit == .Some(OBJECT_ID)
+    }
+}
+
+test "outside a repository branch and commit are null" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let info = detect_git(dir.path())
+        assert info.branch.is_none()
+        assert info.commit.is_none()
+    }
+}

@@ -1,0 +1,255 @@
+/// A live `run` or `attach`: its database row, its control socket and the loop that samples it.
+namespace procscope.cli
+
+/// Longest wait for the last output of a target that has ended. A grandchild that keeps a pipe open
+/// cannot delay the exit any further.
+priv const LOG_DRAIN_LIMIT_NS: u64 = 2_000_000_000
+
+/// What is stored about a new run, and where.
+priv struct SessionRequest {
+    app: str,
+    command: Vec<str>,
+    tag: Option<str>,
+    mode: procscope.core.model.RunMode,
+    interval_ns: u64,
+    db: Option<str>,
+    /// Directory whose git branch and commit are recorded.
+    directory: str,
+}
+
+/// Everything about a run in progress that stays fixed.
+priv struct LiveRun {
+    id: i64,
+    database: str,
+    interval_ns: u64,
+    /// Monotonic instant used as `t_ms = 0` for samples, logs and marks.
+    start_ns: u64,
+}
+
+/// A run in progress with the resources it owns.
+pub linear struct LiveSession {
+    run: LiveRun,
+    priv store: procscope.store.Store,
+    priv control: ControlSocket,
+    /// Tells the tasks beside the sampling loop to stop. It exists before the target does, so that
+    /// nothing can fail between launching a target and following it.
+    priv stop: StopSignal,
+}
+
+/// Creates the run and opens its control socket.
+///
+/// A failure after the run was created finishes it with an error summary, so no half-created row
+/// stays behind.
+pub fn LiveSession.start(request: SessionRequest) -> LiveSession
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.os.Libc, std.Log,
+    }
+    fails { Failure }
+{
+    let database = resolve_database(request.db)?
+    let store = open_database(database)?
+    errdefer procscope.store.Store.close(move store)
+    let stop = StopSignal.open() catch { error => fail io_context(error, "failed to create the stop signal") }
+    errdefer StopSignal.close(move stop)
+    let git = detect_git(request.directory)
+    let started_at_ms = unix_now_ms()
+    let start_ns = std.sys.Clock.now()
+    let id = store.create_run(procscope.core.model.RunMeta {
+        id: .None, app: request.app.clone(), command: request.command.clone(), tag: request.tag.clone(),
+        git_branch: git.branch, git_commit: git.commit, mode: request.mode,
+        interval_ms: request.interval_ns / 1_000_000, started_at_ms, ended_at_ms: .None, exit_code: .None,
+    }) catch { error => fail store_failure(error) }
+    let control = ControlSocket.open(id, database) catch {
+        error => {
+            finalize_failed_run(mut store, id, "failed to start control socket: ${error.message()}")
+            fail error
+        }
+    }
+    LiveSession {
+        run: LiveRun { id, database, interval_ns: request.interval_ns, start_ns }, store: move store, control: move control,
+        stop: move stop,
+    }
+}
+
+/// Ends a session whose target never started.
+pub fn LiveSession.abandon(move session: LiveSession, message: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.Log } {
+    let LiveSession { run, store, control, stop } = move session
+    stop.close()
+    finalize_failed_run(mut store, run.id, message)
+    control.close()
+    procscope.store.Store.close(move store)
+}
+
+/// One output stream captured from the target and the descriptor it is echoed to.
+@derive(Copy)
+priv struct CapturedStream {
+    stream: procscope.core.model.LogStream,
+    source: i32,
+    echo: i32,
+}
+
+/// The followed process and what is known about it.
+priv struct Followed {
+    /// Process id of the root of the tree.
+    root_pid: i32,
+    /// Process group whose members belong to the tree, besides the root's descendants.
+    group: Option<i32>,
+    /// Whether procscope launched it, and so must reap it.
+    is_child: bool,
+    /// Exit code of a child that was reaped.
+    exit_code: Option<i32> = .None,
+    /// Output streams that have not ended.
+    open_streams: u64 = 0,
+}
+
+/// Samples `target` until it ends or `signals` delivers SIGINT or SIGTERM, then stores the results.
+/// Answers procscope's exit code.
+///
+/// `output` lists the streams to capture meanwhile; they are closed before this returns.
+pub fn LiveSession.follow(
+    move session: LiveSession, source: procscope.proc.procfs.ProcSource, move target: Followed, output: Vec<CapturedStream>,
+    signals: std.sys.SignalWatcher,
+) -> i32
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.sys.ProcSys, std.os.Libc, std.Log,
+        procscope.gpu.Nvml, std.tasks.Tasks,
+    }
+    fails { Failure }
+{
+    let LiveSession { run, store, control, stop } = move session
+    defer {
+        stop.close()
+        for stream in output { close_raw(stream.source) }
+        control.close()
+        procscope.store.Store.close(move store)
+    }
+    let sampler = Sampler.new(
+        source.clone(), procscope.gpu.detect_gpu_collector(), procscope.store.BatchWriter.new(),
+        procscope.proc.tree.ProcessTree.new(target.root_pid, target.group), run.start_ns,
+    )
+    drive_with_tasks(run, mut store, move sampler, move target, output, control.fd(), signals, mut stop)?
+}
+
+/// Runs the sampling loop with the tasks that serve marks and relay output beside it, and stops them
+/// when it ends.
+priv fn drive_with_tasks(
+    run: LiveRun, mut store: procscope.store.Store, move sampler: Sampler, move target: Followed,
+    output: Vec<CapturedStream>, listener: i32, signals: std.sys.SignalWatcher, mut stop: StopSignal,
+) -> i32
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.sys.ProcSys, std.os.Libc, std.Log,
+        procscope.gpu.Nvml, std.tasks.Tasks,
+    }
+    fails { Failure }
+{
+    let marks = MarkTarget { database: run.database.clone(), run_id: run.id, start_ns: run.start_ns }
+    let stop_fd = stop.fd()
+    let relays = [
+        Relay { stream: s.stream, source: s.source, echo: s.echo, start_ns: run.start_ns, stop: stop_fd } for s in output
+    ]
+    let lines = std.sync.Channel.unbounded<LogMessage>()
+    defer std.sync.Channel.release(move lines)
+    let result = scope {
+        let server = fork { serve_marks(listener, stop_fd, marks) }
+        let first = fork { if relays.len() > 0 { relays[0].run(lines) } }
+        let second = fork { if relays.len() > 1 { relays[1].run(lines) } }
+        let driven = try drive(run, mut store, move sampler, move target, lines, signals)
+        stop.raise()
+        std.tasks.Task.join(move first)
+        std.tasks.Task.join(move second)
+        std.tasks.Task.join(move server)
+        driven
+    }
+    result?
+}
+
+/// Runs the sampling loop and finishes the run, whatever ended it.
+priv fn drive(
+    run: LiveRun, mut store: procscope.store.Store, move sampler: Sampler, move target: Followed,
+    lines: std.sync.Channel<LogMessage>, signals: std.sys.SignalWatcher,
+) -> i32
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.Log, procscope.gpu.Nvml } fails { Failure }
+{
+    let sampled = try sample_until_end(run, mut store, mut sampler, mut target, lines, signals)
+    let waited: std.Result<(), Failure> = if sampled is .Ok(.None) {
+        try wait_for_target(run, mut sampler, mut target, lines)
+    } else {
+        .Ok(())
+    }
+    store_queued_lines(run, mut sampler, mut target, lines)
+    let flushed = try Sampler.finish(move sampler, mut store)
+    let failure: Option<Failure> = match (sampled, waited) {
+        (.Err(error), _) => .Some(error.clone()),
+        (_, .Err(error)) => .Some(error.clone()),
+        _ => .None,
+    }
+    if failure is .Some(error) {
+        store.finish_run(run.id, unix_now_ms(), target.exit_code, .None) catch {
+            cause => log_warning("failed to finalize run ${run.id}", cause.message())
+        }
+        fail error
+    }
+    if flushed is .Err(error) { fail store_failure(error).context("failed to flush collected samples") }
+    analyze_and_finish(mut store, run.id, unix_now_ms(), target.exit_code) catch {
+        error => fail error.context("failed to analyze and finalize run")
+    }
+    match sampled {
+        .Ok(.Some(signal)) => 128 + signal.number(),
+        _ => target.exit_code ?? 0,
+    }
+}
+
+/// Samples at the run's interval until the target ends, answering `.None`, or until a signal asks
+/// procscope to stop. The target itself is never signalled.
+priv fn sample_until_end(
+    run: LiveRun, mut store: procscope.store.Store, mut sampler: Sampler, mut target: Followed,
+    lines: std.sync.Channel<LogMessage>, signals: std.sys.SignalWatcher,
+) -> Option<std.sys.Signal>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.Log, procscope.gpu.Nvml } fails { Failure }
+{
+    loop {
+        let outcome = sampler.tick(mut store, run.id)?
+        store_queued_lines(run, mut sampler, mut target, lines)
+        if target.is_child && target.exit_code is .None {
+            target.exit_code = reap(target.root_pid, false) catch {
+                error => fail io_context(error, "failed to check target status")
+            }
+        }
+        if if target.is_child { outcome.tree_empty } else { !outcome.root_alive } { return .None }
+        let signal = std.sys.Signals.wait(signals, .Some(run.interval_ns)) catch {
+            error => fail io_context(error, "failed to wait for signals")
+        }
+        if signal.is_some() { return signal }
+    }
+}
+
+/// Waits for a child that left the process tree to be reaped and for its last output.
+priv fn wait_for_target(run: LiveRun, mut sampler: Sampler, mut target: Followed, lines: std.sync.Channel<LogMessage>)
+    needs { std.sys.Clock, std.sys.ProcSys } fails { Failure }
+{
+    if !target.is_child { return }
+    if target.exit_code is .None {
+        target.exit_code = reap(target.root_pid, true) catch {
+            error => fail io_context(error, "failed to wait for target")
+        }
+    }
+    let deadline_ns = std.sys.Clock.now() + LOG_DRAIN_LIMIT_NS
+    while target.open_streams > 0 {
+        let left_ns = deadline_ns.saturating_sub(std.sys.Clock.now())
+        if left_ns == 0 { return }
+        let .Ok(message) = lines.recv_timeout(left_ns) else { return }
+        store_message(run, mut sampler, mut target, message)
+    }
+}
+
+/// Buffers every line captured so far.
+priv fn store_queued_lines(run: LiveRun, mut sampler: Sampler, mut target: Followed, lines: std.sync.Channel<LogMessage>) {
+    while lines.try_recv() is .Ok(message) { store_message(run, mut sampler, mut target, message) }
+}
+
+priv fn store_message(run: LiveRun, mut sampler: Sampler, mut target: Followed, message: LogMessage) {
+    match message {
+        .Line { line } => sampler.push_log(run.id, line),
+        .Done => target.open_streams -= 1,
+    }
+}

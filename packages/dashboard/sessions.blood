@@ -1,0 +1,146 @@
+/// State of the session list: loaded runs, filters and the A/B selection.
+namespace procscope.dashboard.sessions
+
+/// A text filter of the list.
+@derive(std.Eq, Copy)
+pub enum FilterField { App, Tag, Branch, Commit, From, To }
+
+/// Every filter, in display order.
+pub const FILTER_FIELDS: [FilterField; 6] = [
+    FilterField.App, FilterField.Tag, FilterField.Branch, FilterField.Commit, FilterField.From, FilterField.To,
+]
+
+/// The role a run plays in a comparison.
+@derive(std.Eq, Copy)
+pub enum Side { A, B }
+
+/// Runs chosen for a comparison; one run never holds both roles.
+@derive(std.Eq, Copy)
+pub struct Selection {
+    /// Reference run.
+    a: Option<i64> = .None
+    /// Compared run.
+    b: Option<i64> = .None
+}
+
+/// Text typed into each filter.
+@derive(std.Eq)
+pub struct FilterText {
+    /// Application name.
+    app: str = ""
+    /// Tag.
+    tag: str = ""
+    /// Git branch.
+    branch: str = ""
+    /// Git commit.
+    commit: str = ""
+    /// First day, as `YYYY-MM-DD`.
+    from_date: str = ""
+    /// Last day, as `YYYY-MM-DD`.
+    to_date: str = ""
+}
+
+/// User actions on the list.
+pub enum Msg {
+    /// A filter was edited.
+    Filter { field: FilterField, value: str },
+    /// A run was given a role.
+    Select { run_id: i64, side: Side },
+    /// Compare the selected runs.
+    Compare,
+    /// Open a run.
+    Open { run_id: i64 },
+}
+
+/// The page.
+pub struct SessionsPage {
+    /// Whether the runs arrived.
+    status: procscope.dashboard.command.Status
+    /// Every run, in API order.
+    runs: Vec<procscope.core.model.RunSummary>
+    /// Current filter text.
+    filters: FilterText
+    /// Current A/B selection.
+    selection: Selection
+}
+
+/// An empty page and the request that fills it.
+pub fn SessionsPage.open() -> (SessionsPage, Vec<procscope.dashboard.command.Command>) {
+    let page = SessionsPage { status: .Loading, runs: [], filters: FilterText {}, selection: Selection {} }
+    (page, [.Fetch { load: .Runs, endpoint: .Runs { query: procscope.dashboard.api.RunsQuery {} } }])
+}
+
+/// Accepts the run list.
+pub fn SessionsPage.loaded(mut page: SessionsPage, outcome: procscope.dashboard.command.Outcome) {
+    let decoded = try outcome.decode<Vec<procscope.core.model.RunSummary>>()
+    match move decoded {
+        .Ok(runs) => { page.runs = runs; page.status = .Ready }
+        .Err(error) => page.status = .Failed { message: error.message }
+    }
+}
+
+/// Applies a user action.
+pub fn SessionsPage.update(mut page: SessionsPage, move msg: Msg) -> Vec<procscope.dashboard.command.Command> {
+    match move msg {
+        .Filter { field, value } => { page.filters.set(field, move value); [] }
+        .Select { run_id, side } => { page.selection.choose(run_id, side); [] }
+        .Compare => if page.selection.pair() is .Some((a, b)) {
+            [.Navigate { route: .Compare { a: .Some(a), b: .Some(b) } }]
+        } else { [] }
+        .Open { run_id } => [.Navigate { route: .Detail { run_id } }]
+    }
+}
+
+/// The runs that pass every filter; dates are days in the viewer's `zone`.
+pub fn SessionsPage.visible(
+    page: SessionsPage, zone: procscope.dashboard.filters.Zone,
+) -> Vec<procscope.core.model.RunSummary> {
+    procscope.dashboard.filters.runs(page.runs, procscope.dashboard.filters.RunFilters {
+        app: page.filters.app.clone(), tag: page.filters.tag.clone()
+        branch: page.filters.branch.clone(), commit: page.filters.commit.clone()
+        range: procscope.dashboard.filters.date_range(page.filters.from_date, page.filters.to_date, zone)
+    })
+}
+
+/// Current text of a filter.
+pub fn FilterText.get(text: FilterText, field: FilterField) -> str {
+    match field {
+        .App => text.app.clone()
+        .Tag => text.tag.clone()
+        .Branch => text.branch.clone()
+        .Commit => text.commit.clone()
+        .From => text.from_date.clone()
+        .To => text.to_date.clone()
+    }
+}
+
+/// Replaces the text of a filter.
+pub fn FilterText.set(mut text: FilterText, field: FilterField, move value: str) {
+    match field {
+        .App => text.app = move value
+        .Tag => text.tag = move value
+        .Branch => text.branch = move value
+        .Commit => text.commit = move value
+        .From => text.from_date = move value
+        .To => text.to_date = move value
+    }
+}
+
+/// Gives `run_id` a role, taking the other one away from it.
+pub fn Selection.choose(mut selection: Selection, run_id: i64, side: Side) {
+    match side {
+        .A => {
+            if selection.b == .Some(run_id) { selection.b = .None }
+            selection.a = .Some(run_id)
+        }
+        .B => {
+            if selection.a == .Some(run_id) { selection.a = .None }
+            selection.b = .Some(run_id)
+        }
+    }
+}
+
+/// Both runs, once two different ones are chosen.
+pub fn Selection.pair(selection: Selection) -> Option<(i64, i64)> {
+    if selection.a is .Some(a) && selection.b is .Some(b) && a != b { .Some((a, b)) } else { .None }
+}

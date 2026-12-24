@@ -1,0 +1,71 @@
+/// Unicode-aware, case-insensitive substring matching for the text filters.
+///
+/// SQLite's `lower()` folds ASCII only, so the filters run here instead of in SQL.
+namespace procscope.store
+
+priv const CAPITAL_I_WITH_DOT: u32 = 0x130
+priv const COMBINING_DOT_ABOVE: u32 = 0x307
+priv const CAPITAL_SIGMA: u32 = 0x3A3
+priv const FINAL_SIGMA: u32 = 0x3C2
+
+/// Prepares a filter text for `passes`.
+priv fn lowered(filter: Option<str>) -> Option<str> {
+    match filter { .Some(text) => .Some(to_lowercase(text)), .None => .None }
+}
+
+/// Whether `value` contains the lowercased filter text, ignoring case. An absent filter passes
+/// everything.
+priv fn passes(filter: Option<str>, value: str) -> bool {
+    match filter { .Some(needle) => to_lowercase(value).contains(needle), .None => true }
+}
+
+/// Like `passes` for a value that may be missing, which only an absent filter accepts.
+priv fn passes_opt(filter: Option<str>, value: Option<str>) -> bool {
+    match value { .Some(text) => passes(filter, text), .None => filter.is_none() }
+}
+
+/// Unicode's full lowercase mapping. `std.text.lower` maps one scalar to one, which misses the two
+/// special cases handled here: a dotted capital I keeps its dot, and a sigma that ends a word takes
+/// its final form.
+priv fn to_lowercase(text: str) -> str {
+    if text.is_ascii() { return std.text.ascii_lower_str(text) }
+    let chars = [c for c in text.chars()]
+    let lower: str = ""
+    for index in 0..chars.len() {
+        let c = chars[index]
+        if c == CAPITAL_I_WITH_DOT {
+            lower.push("i")
+            lower.push_char(std.text.Char(COMBINING_DOT_ABOVE))
+        } else if c == CAPITAL_SIGMA && ends_word(chars, index) {
+            lower.push_char(std.text.Char(FINAL_SIGMA))
+        } else {
+            lower.push_char(std.text.lower_char(c))
+        }
+    }
+    lower
+}
+
+/// Whether the letter at `index` follows a cased letter and none follows it, looking through marks
+/// and punctuation that casing ignores.
+priv fn ends_word(chars: Vec<std.text.Char>, index: u64) -> bool {
+    let before = index
+    while before > 0 && ignores_case(chars[before - 1]) { before -= 1 }
+    if before == 0 || !has_case(chars[before - 1]) { return false }
+    let after = index + 1
+    while after < chars.len() && ignores_case(chars[after]) { after += 1 }
+    after == chars.len() || !has_case(chars[after])
+}
+
+priv fn has_case(c: std.text.Char) -> bool {
+    std.text.lower_char(c) != c || std.text.upper_char(c) != c
+}
+
+/// The common part of Unicode's `Case_Ignorable`: word-internal punctuation, modifiers and
+/// combining marks.
+priv fn ignores_case(c: std.text.Char) -> bool {
+    c == '\'' || c == '.' || c == ':' || c == '^' || c == '`' ||
+        c == 0xA8 || c == 0xAD || c == 0xAF || c == 0xB4 || c == 0xB7 || c == 0xB8 ||
+        (c >= 0x2B0 && c <= 0x36F) || (c >= 0x483 && c <= 0x489) || (c >= 0x1AB0 && c <= 0x1AFF) ||
+        (c >= 0x1DC0 && c <= 0x1DFF) || (c >= 0x200B && c <= 0x200F) || c == 0x2018 || c == 0x2019 ||
+        (c >= 0x20D0 && c <= 0x20F0) || (c >= 0xFE00 && c <= 0xFE0F) || (c >= 0xFE20 && c <= 0xFE2F)
+}

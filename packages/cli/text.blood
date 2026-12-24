@@ -1,0 +1,49 @@
+/// Text formatting shared by the messages.
+namespace procscope.cli
+
+/// `text` quoted with its control characters escaped, as Rust's `{:?}` prints it.
+priv fn rust_debug(text: str) -> str {
+    let out: str = "\""
+    for c in text.chars() {
+        if c == '"' {
+            out.push("\\\"")
+        } else if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == 0 {
+            out.push("\\0")
+        } else if c < 0x20 || (c >= 0x7f && c < 0xa0) {
+            out.push("\\u{")
+            out.push(std.text.fmt_hex_u64(c.to_u64(), 1))
+            out.push("}")
+        } else {
+            out.push_char(c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// `text` followed by spaces up to `width` bytes.
+priv fn pad_end(text: str, width: u64) -> str { std.text.concat(text, std.text.repeat(" ", width.saturating_sub(text.len))) }
+
+/// `text` preceded by spaces up to `width` bytes.
+priv fn pad_start(text: str, width: u64) -> str { std.text.concat(std.text.repeat(" ", width.saturating_sub(text.len)), text) }
+
+/// The last component of `path` as Rust's `Path::file_name` sees it: trailing slashes and `/.` do
+/// not count, and `/`, `..` and the empty path have none.
+priv fn file_name(path: str) -> Option<str> {
+    let name: Option<str> = .None
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        // A lone leading `.` is a component of its own, but it is not a name.
+        if part == "." { continue }
+        name = if part == ".." { .None } else { .Some(part.clone()) }
+    }
+    name
+}

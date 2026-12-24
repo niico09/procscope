@@ -1,0 +1,20 @@
+namespace procscope.dashboard.web
+
+test "content types follow the file extension" {
+    assert content_type_of("/index.html") == "text/html; charset=utf-8"
+    assert content_type_of("/vendor/blood-ui-web/host.js") == "text/javascript; charset=utf-8"
+    assert content_type_of("/style.css") == "text/css; charset=utf-8"
+    assert content_type_of("/icon.svg") == "image/svg+xml"
+    assert content_type_of("/surface.wasm") == "application/wasm"
+    for path in ["/vendor/blood-ui-web/ui.wgsl", "/vendor/blood-ui-web/LICENSE"] {
+        assert content_type_of(path) == "text/plain; charset=utf-8"
+    }
+}
+
+test "either the whole page is embedded or none of it" {
+    let found = provide { Embedded } { files()? }
+    if found.is_empty() { return }
+    for path in ["/index.html", "/main.js", "/surface.wasm"] {
+        assert found.find_index({ file => file.path == path && !file.bytes.is_empty() }) is .Some(_)
+    }
+}

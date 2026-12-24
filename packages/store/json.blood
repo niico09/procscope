@@ -1,0 +1,171 @@
+/// Canonical JSON, byte for byte what the recorded databases and exports already contain.
+///
+/// Documents written by earlier procscope versions went through `serde_json::Value`, which sorts
+/// object keys, keeps the last of duplicated keys and normalizes numbers. Diffs between exports and
+/// tools that hash them rely on that form, so this module reproduces it.
+namespace procscope.store
+
+/// What happens to number literals while a document is rewritten.
+@derive(Copy, std.Eq)
+priv enum Numbers {
+    /// Copied as written: the encoder already chose the text.
+    Keep,
+    /// Read and printed again, for text that comes out of the database.
+    Normalize,
+}
+
+/// Deepest nesting accepted when a document is embedded in an export.
+priv const MAX_DOCUMENT_DEPTH: u64 = 256
+
+/// Rewrites JSON text read from the database in canonical form.
+priv fn canonical_json(text: str) -> str fails { StoreError } {
+    rewrite(text, .Normalize)?
+}
+
+/// Sorts the keys of JSON text that `std.json` just encoded, for storing or exporting. Numbers are
+/// left alone: normalizing is for reading, and doing it twice could move a double twice.
+priv fn sort_keys(text: str) -> str fails { StoreError } {
+    rewrite(text, .Keep)?
+}
+
+priv fn rewrite(text: str, numbers: Numbers) -> str fails { StoreError } {
+    let value = try { std.json.decode_value_bytes(text, MAX_DOCUMENT_DEPTH)? } catch { bad => fail json_error(bad) }
+    let out = std.json.Writer.with_capacity(text.len())
+    write_value(mut out, value, numbers)?
+    out.finish()
+}
+
+priv fn json_error(bad: std.json.Bad) -> StoreError { .Json("$bad") }
+
+priv fn write_value(mut out: std.json.Writer, value: std.json.Value, numbers: Numbers) fails { StoreError } {
+    match value {
+        .Null => out.null(),
+        .Bool(flag) => out.bool(flag),
+        .Str(text) => out.str(text),
+        .Number(number) => {
+            let text = if numbers == .Keep { number.text.clone() } else { normalize_number(number.text)? }
+            try { out.raw(text)? } catch { bad => fail json_error(bad) }
+        }
+        .List(items) => {
+            out.begin_array()
+            for index in 0..items.len() { write_value(mut out, items.get(index), numbers)? }
+            out.end_array()
+        }
+        .Object { keys, values } => {
+            out.begin_object()
+            for index in sorted_members(keys) {
+                out.key(keys.get(index))
+                write_value(mut out, values.get(index), numbers)?
+            }
+            out.end_object()
+        }
+    }
+}
+
+/// Member positions in key order, keeping only the last of equal keys.
+priv fn sorted_members(keys: buf<str>) -> Vec<u64> {
+    let order: Vec<u64> = [index for index in 0..keys.len()]
+    order.sort_by { a, b =>
+        let by_key = keys.get(a).cmp(keys.get(b))
+        if by_key == .Equal { a.cmp(b) } else { by_key }
+    }
+    [order[at] for at in 0..order.len() if at + 1 == order.len() || keys.get(order[at]) != keys.get(order[at + 1])]
+}
+
+/// A decimal number read digit by digit: `significand * 10^exponent`.
+@derive(Copy)
+priv struct Decimal {
+    priv significand: u64 = 0,
+    priv exponent: i64 = 0,
+    /// Whether another digit no longer fits, so later ones only scale the value.
+    priv full: bool = false,
+}
+
+/// Reads one digit and tells whether it fit.
+priv fn Decimal.accept(mut decimal: Decimal, digit: u64) -> bool {
+    if decimal.full || decimal.significand > (std.u64.MAX - digit) / 10 { return false }
+    decimal.significand = decimal.significand * 10 + digit
+    true
+}
+
+/// Prints a number literal the way `serde_json` prints it after reading it.
+///
+/// Integers that fit 64 bits stay integers. Everything else becomes a double, read with the same
+/// fast algorithm: digits past the 64-bit significand are dropped and the scale is applied in one
+/// or two roundings, so a value may move by one unit in the last place. Reading it more precisely
+/// would change the bytes of existing exports.
+priv fn normalize_number(text: str) -> str fails { StoreError } {
+    let bytes = std.bytes.of_str(text)
+    let negative = bytes[0] == '-'
+    let at: u64 = if negative { 1 } else { 0 }
+    let decimal = Decimal {}
+    let is_float = false
+    while at < bytes.len() && std.text.is_ascii_digit(bytes[at]) {
+        if !decimal.accept(digit_at(bytes, at)) {
+            decimal.full = true
+            decimal.exponent += 1
+            is_float = true
+        }
+        at += 1
+    }
+    decimal.full = false
+    if at < bytes.len() && bytes[at] == '.' {
+        is_float = true
+        at += 1
+        while at < bytes.len() && std.text.is_ascii_digit(bytes[at]) {
+            if decimal.accept(digit_at(bytes, at)) { decimal.exponent -= 1 } else { decimal.full = true }
+            at += 1
+        }
+    }
+    if at < bytes.len() {
+        is_float = true
+        decimal.exponent += exponent_of(bytes, at + 1)
+    }
+    if !is_float && !negative { return "${decimal.significand}" }
+    if !is_float && decimal.significand > 0 && decimal.significand <= I64_MAX_AS_U64 + 1 {
+        return "-${decimal.significand}"
+    }
+    let magnitude = scale(decimal, text)?
+    std.json.encode(if negative { -magnitude } else { magnitude })
+}
+
+priv fn digit_at(bytes: Vec<u8>, at: u64) -> u64 { (bytes[at] - '0').to_u64() }
+
+/// Beyond this an exponent decides the result alone: every double is zero or out of range.
+priv const EXPONENT_LIMIT: i64 = 2_147_483_647
+
+/// The signed exponent starting at `from`, clamped to `EXPONENT_LIMIT`.
+priv fn exponent_of(bytes: Vec<u8>, from: u64) -> i64 {
+    let negative = bytes[from] == '-'
+    let at = if negative || bytes[from] == '+' { from + 1 } else { from }
+    let exponent: i64 = 0
+    while at < bytes.len() {
+        exponent = std.num.min(exponent * 10 + digit_at(bytes, at).to_i64(), EXPONENT_LIMIT)
+        at += 1
+    }
+    if negative { -exponent } else { exponent }
+}
+
+priv const LARGEST_POWER: i64 = 308
+
+priv fn scale(decimal: Decimal, text: str) -> f64 fails { StoreError } {
+    let value = decimal.significand.to_f64()
+    let exponent = decimal.exponent
+    while exponent < -LARGEST_POWER && value != 0.0 {
+        value /= power_of_ten(LARGEST_POWER)
+        exponent += LARGEST_POWER
+    }
+    if value == 0.0 { return 0.0 }
+    if exponent < 0 { return value / power_of_ten(-exponent) }
+    if exponent <= LARGEST_POWER {
+        let scaled = value * power_of_ten(exponent)
+        if scaled.is_finite() { return scaled }
+    }
+    fail StoreError.Json("number out of range: $text")
+}
+
+/// The double nearest to `10^exponent`, for exponents from 0 to 308.
+priv fn power_of_ten(exponent: i64) -> f64 {
+    // The literal is well formed and in range, so parsing it cannot fail.
+    std.num.parse_f64("1e$exponent") ?? std.f64.INFINITY
+}

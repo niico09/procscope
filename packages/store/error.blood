@@ -1,0 +1,93 @@
+/// Failures of the storage layer, worded as the SQLite library words them.
+namespace procscope.store
+
+/// Errors returned by the storage layer.
+pub enum StoreError {
+    /// The database engine refused an operation.
+    Sqlite { cause: bsqlite.Error, message: str },
+    /// A stored value does not have the type or spelling the schema promises.
+    BadRow { message: str },
+    /// Text that should be a JSON document is not one.
+    Json { message: str },
+    /// Filesystem error while creating the data directory.
+    Io { cause: std.sys.IoError },
+    /// Neither `XDG_DATA_HOME` nor the home directory could be resolved.
+    NoDataDir,
+    /// The database was created by a newer schema version.
+    UnsupportedSchema { found: u32, supported: u32 },
+    /// Requested run does not exist.
+    RunNotFound { run_id: i64 },
+    /// The database cannot use WAL mode; `mode` is the journal mode it kept.
+    WalModeUnavailable { mode: str },
+}
+
+/// Whether retrying the same operation might succeed later (another connection holds a lock).
+pub fn StoreError.is_transient(error: StoreError) -> bool {
+    error is .Sqlite { cause: .Busy, .. }
+}
+
+/// The message shown to the user.
+pub fn StoreError.message(error: StoreError) -> str {
+    match error {
+        .Sqlite { message, .. } => "sqlite error: $message",
+        .BadRow(message) => "sqlite error: $message",
+        .Json(message) => "json error: $message",
+        .Io(cause) => "io error: ${io_text(cause.kind)}",
+        .NoDataDir => "could not resolve the user data directory",
+        .UnsupportedSchema { found, supported } =>
+            "database schema version $found is newer than supported version $supported",
+        .RunNotFound(run_id) => "run $run_id not found",
+        .WalModeUnavailable(mode) => "failed to enable WAL journal mode (got \"$mode\")",
+    }
+}
+
+impl std.Show for StoreError {
+    fn show(x: Self, mut s: str) { s.push(x.message()) }
+}
+
+/// Wraps an engine failure, naming the violated constraint when `db` knows it.
+priv fn sqlite_error(db: bsqlite.Database, cause: bsqlite.Error) -> StoreError {
+    let message = match cause {
+        .Constraint => constraint_text(db.last_constraint_kind()),
+        _ => engine_text(cause),
+    }
+    .Sqlite { cause, message }
+}
+
+priv fn constraint_text(kind: Option<bsqlite.ConstraintKind>) -> str {
+    match kind {
+        .Some(.ForeignKey) => "FOREIGN KEY constraint failed",
+        .Some(.NotNull) => "NOT NULL constraint failed",
+        .Some(.Unique) | .Some(.PrimaryKey) | .Some(.RowId) => "UNIQUE constraint failed",
+        .Some(.Check) => "CHECK constraint failed",
+        _ => "constraint failed",
+    }
+}
+
+/// SQLite's own wording where the engine's differs.
+priv fn engine_text(cause: bsqlite.Error) -> str {
+    match cause {
+        .Io => "disk I/O error",
+        .Corrupt | .Truncated => "database disk image is malformed",
+        .InvalidHeader => "file is not a database",
+        _ => bsqlite.error_text(cause),
+    }
+}
+
+/// The operating system's text followed by its error number.
+priv fn io_text(kind: std.sys.IoKind) -> str {
+    let code: Option<i32> = match kind {
+        .NotFound => .Some(std.os.ENOENT),
+        .Denied => .Some(std.os.EACCES),
+        .Exists => .Some(std.os.EEXIST),
+        .NotDir => .Some(std.os.ENOTDIR),
+        .IsDir => .Some(std.os.EISDIR),
+        .Invalid => .Some(std.os.EINVAL),
+        .Other { code } => .Some(code),
+        _ => .None,
+    }
+    match code {
+        .Some(number) => "${kind.message()} (os error $number)",
+        .None => kind.message(),
+    }
+}

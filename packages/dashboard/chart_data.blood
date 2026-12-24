@@ -1,0 +1,162 @@
+/// Turns API series into aligned chart columns.
+namespace procscope.dashboard.chart_data
+
+/// Metrics that have a time series.
+@derive(std.Eq, Copy)
+pub enum SeriesMetric { Rss, Pss, Cpu, Gpu, Vram }
+
+/// What one line has at one time of the shared axis.
+@derive(std.Eq, Copy)
+pub enum Sample {
+    /// The recorded value.
+    Value(f64),
+    /// The series was sampled, but the metric was unavailable: the line has a gap here.
+    Unavailable,
+    /// Only other series were sampled at this time: the line goes on to its next sample.
+    NotSampled,
+}
+
+/// The finite number a line passes through, if any.
+pub fn Sample.point(sample: Sample) -> Option<f64> {
+    if sample is .Value(number) { procscope.dashboard.format.finite(.Some(number)) } else { .None }
+}
+
+/// Columns sharing one time axis.
+@derive(std.Eq)
+pub struct ChartData {
+    /// Milliseconds relative to the run start, ascending.
+    x: Vec<u64>
+    /// One sample per entry of `x` for every drawn line.
+    columns: Vec<Vec<Sample>>
+}
+
+/// The four charts of a session.
+@derive(std.Eq, Copy)
+pub enum ChartKey { Ram, Cpu, Gpu, Vram }
+
+/// Every session chart, in display order.
+pub const CHART_KEYS: [ChartKey; 4] = [ChartKey.Ram, ChartKey.Cpu, ChartKey.Gpu, ChartKey.Vram]
+
+/// Lines of one chart together with their legend.
+@derive(std.Eq)
+pub struct ChartDataset {
+    /// Chart heading.
+    title: str
+    /// Legend text per column.
+    labels: Vec<str>
+    /// Process behind each column; empty for tree totals.
+    pids: Vec<i32>
+    /// Aligned columns.
+    data: ChartData
+}
+
+/// The statistics row that shares this metric's label and unit.
+pub fn SeriesMetric.stat(metric: SeriesMetric) -> procscope.core.model.StatMetric {
+    match metric {
+        .Rss => .RssBytes
+        .Pss => .PssBytes
+        .Cpu => .CpuPct
+        .Gpu => .GpuPct
+        .Vram => .VramBytes
+    }
+}
+
+/// The metric whose unit labels the value axis of a session chart.
+pub fn ChartKey.axis_metric(key: ChartKey) -> SeriesMetric {
+    match key {
+        .Ram => .Rss
+        .Cpu => .Cpu
+        .Gpu => .Gpu
+        .Vram => .Vram
+    }
+}
+
+/// Whether the chart needs a GPU backend.
+pub fn ChartKey.needs_gpu(key: ChartKey) -> bool { key == .Gpu || key == .Vram }
+
+/// Values of `metric` as numbers, one per tick.
+pub fn column(series: procscope.core.model.Series, metric: SeriesMetric) -> Vec<Option<f64>> {
+    match metric {
+        .Rss => widen(series.rss_bytes)
+        .Pss => widen(series.pss_bytes)
+        .Cpu => series.cpu_pct.clone()
+        .Gpu => series.gpu_pct.clone()
+        .Vram => widen(series.vram_bytes)
+    }
+}
+
+/// Aligns `metric` of every series on the sorted union of their timestamps.
+///
+/// Ticks a series did not record are `.NotSampled`, unlike ticks it recorded without a value. Two
+/// runs, or two subprocesses, rarely share their ticks.
+pub fn align(list: [procscope.core.model.Series], metric: SeriesMetric) -> ChartData {
+    let x: Vec<u64> = []
+    for series in list { for t in series.t_ms { x.push(t) } }
+    x.sort()
+    x.dedup()
+
+    let columns: Vec<Vec<Sample>> = []
+    for series in list {
+        let samples = sampled(column(series, metric))
+        let by_time: Map<u64, Sample> = Map.new()
+        for i in 0..series.t_ms.len() {
+            by_time.insert(series.t_ms[i], if i < samples.len() { samples[i] } else { .Unavailable })
+        }
+        columns.push([by_time.get(t) ?? .NotSampled for t in x])
+    }
+    ChartData { x, columns }
+}
+
+/// The time axis of `series` followed by the selected metrics, unchanged.
+pub fn totals(series: procscope.core.model.Series, metrics: [SeriesMetric]) -> ChartData {
+    ChartData { x: series.t_ms.clone(), columns: [sampled(column(series, metric)) for metric in metrics] }
+}
+
+/// The tree-total dataset of one session chart.
+pub fn total_dataset(series: procscope.core.model.Series, key: ChartKey) -> ChartDataset {
+    let (title, labels, metrics): (str, Vec<str>, Vec<SeriesMetric>) = match key {
+        .Ram => ("Memory (RSS / PSS)", ["RSS", "PSS"], [.Rss, .Pss])
+        .Cpu => ("CPU %", ["CPU %"], [.Cpu])
+        .Gpu => ("GPU %", ["GPU %"], [.Gpu])
+        .Vram => ("VRAM", ["VRAM"], [.Vram])
+    }
+    ChartDataset { title, labels, pids: [], data: totals(series, metrics) }
+}
+
+/// The per-subprocess dataset of one session chart; memory uses PSS so lines add up to the tree.
+pub fn process_dataset(processes: [procscope.core.model.ProcessSeries], key: ChartKey) -> ChartDataset {
+    let (title, metric): (str, SeriesMetric) = match key {
+        .Ram => ("Memory (PSS per subprocess)", .Pss)
+        .Cpu => ("CPU % per subprocess", .Cpu)
+        .Gpu => ("GPU % per subprocess", .Gpu)
+        .Vram => ("VRAM per subprocess", .Vram)
+    }
+    ChartDataset {
+        title
+        labels: ["${process.name} (#${process.pid})" for process in processes]
+        pids: [process.pid for process in processes]
+        data: align([process.series.clone() for process in processes], metric)
+    }
+}
+
+/// Whether `series` holds no finite value of `metric`.
+pub fn is_metric_unavailable(series: procscope.core.model.Series, metric: SeriesMetric) -> bool {
+    for value in column(series, metric) {
+        if procscope.dashboard.format.finite(value) is .Some(_) { return false }
+    }
+    true
+}
+
+/// Whether `series` was recorded without a supported GPU.
+pub fn is_gpu_unavailable(series: procscope.core.model.Series) -> bool {
+    is_metric_unavailable(series, .Gpu) && is_metric_unavailable(series, .Vram)
+}
+
+/// The samples of a series on its own time axis.
+priv fn sampled(values: Vec<Option<f64>>) -> Vec<Sample> {
+    [if value is .Some(number) { .Value(number) } else { .Unavailable } for value in values]
+}
+
+priv fn widen(values: Vec<Option<u64>>) -> Vec<Option<f64>> {
+    [if value is .Some(number) { .Some(number.to_f64()) } else { .None } for value in values]
+}

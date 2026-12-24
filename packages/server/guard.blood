@@ -1,0 +1,44 @@
+/// Which requests may be answered at all.
+///
+/// The database holds command lines and captured logs, and every page open in the user's browser
+/// can send requests to a local port. Two checks keep those pages out: the `Host` header must name
+/// this server, which stops a foreign name that was made to resolve to 127.0.0.1, and requests the
+/// browser marks as coming from another site are refused.
+namespace procscope.server
+
+/// What the checks need from a request.
+priv struct Origin {
+    host: Option<str>,
+    path: str,
+    /// `Sec-Fetch-Site`, `Sec-Fetch-Mode` and `Sec-Fetch-Dest`, which browsers set and pages cannot.
+    site: Option<str>,
+    mode: Option<str>,
+    destination: Option<str>,
+}
+
+/// Fails unless the request was meant for the server on `port` and does not come from another site.
+priv fn check_origin(origin: Origin, port: u16) fails { ApiError } {
+    if !names_this_server(origin.host, port) {
+        fail forbidden("the Host header does not name this server")
+    }
+    if !is_cross_site(origin) || opens_the_page(origin) { return }
+    fail forbidden("requests from other sites are not allowed")
+}
+
+priv fn names_this_server(host: Option<str>, port: u16) -> bool {
+    let .Some(name) = host else { return false }
+    for own in ["127.0.0.1", "localhost", "[::1]"] {
+        if name.eq_ignore_ascii_case("$own:$port") || (port == 80 && name.eq_ignore_ascii_case(own)) { return true }
+    }
+    false
+}
+
+priv fn is_cross_site(origin: Origin) -> bool {
+    origin.site is .Some(site) && site.eq_ignore_ascii_case("cross-site")
+}
+
+/// Whether the user followed a link from another site to the page. It shows nothing to that site.
+priv fn opens_the_page(origin: Origin) -> bool {
+    let is_page = origin.path == "/" || origin.path == INDEX_PATH
+    is_page && origin.mode == .Some("navigate") && origin.destination == .Some("document")
+}

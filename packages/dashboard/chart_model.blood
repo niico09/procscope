@@ -1,0 +1,173 @@
+/// What a chart shows: its lines, legend and markers, ready to be painted.
+namespace procscope.dashboard.chart_model
+
+/// Line colors, reused in order.
+pub const SERIES_COLORS: [u32; 8] = [
+    0x4c9aff, 0x4cc38a, 0xe3b341, 0xf47067, 0xb083f0, 0x39c5cf, 0xf778ba, 0x9aa7b4,
+]
+
+priv const LINE_WIDTH: f64 = 1.5
+priv const HIGHLIGHT_WIDTH: f64 = 3.0
+priv const OVERLAY_WIDTH: f64 = 2.0
+priv const DIMMED_ALPHA: f64 = 0.45
+
+/// Metrics overlaid by the comparator, in display order.
+pub const OVERLAY_METRICS: [procscope.dashboard.chart_data.SeriesMetric; 5] = [
+    procscope.dashboard.chart_data.SeriesMetric.Rss, procscope.dashboard.chart_data.SeriesMetric.Pss,
+    procscope.dashboard.chart_data.SeriesMetric.Cpu, procscope.dashboard.chart_data.SeriesMetric.Gpu,
+    procscope.dashboard.chart_data.SeriesMetric.Vram,
+]
+
+/// Appearance and legend entry of one line.
+@derive(std.Eq)
+pub struct Line {
+    /// Legend text.
+    label: str
+    /// `0xRRGGBB`.
+    color: u32
+    /// Stroke width in pixels.
+    width: f64
+    /// Opacity; lines other than the highlighted one are dimmed.
+    alpha: f64
+    /// Whether this is the highlighted process.
+    highlighted: bool
+}
+
+/// A chart, or the reason there is none.
+@derive(std.Eq)
+pub struct ChartModel {
+    /// Heading.
+    title: str
+    /// Unit of the value axis.
+    axis: procscope.dashboard.chart_data.SeriesMetric
+    /// One entry per data column.
+    lines: Vec<Line>
+    /// Aligned samples.
+    data: procscope.dashboard.chart_data.ChartData
+    /// Text shown instead of the plot.
+    unavailable: Option<str> = .None
+    /// Identifies the drawn content, so an unchanged chart is not painted again.
+    fingerprint: u64 = 0
+}
+
+/// A vertical line at an event.
+@derive(std.Eq, Copy)
+pub struct Marker {
+    /// Event time.
+    t_ms: u64
+    /// `0xRRGGBB`.
+    color: u32
+}
+
+/// The charts of a session as tree totals. Without a GPU, the last two only say so.
+pub fn total_charts(samples: procscope.core.model.Series) -> Vec<ChartModel> {
+    let no_gpu = procscope.dashboard.chart_data.is_gpu_unavailable(samples)
+    [
+        if no_gpu && key.needs_gpu() { gpu_unavailable(key) }
+        else { session_chart(key, procscope.dashboard.chart_data.total_dataset(samples, key), .None) }
+        for key in procscope.dashboard.chart_data.CHART_KEYS
+    ]
+}
+
+/// The charts of a session with one line per subprocess, emphasizing `highlighted`.
+pub fn process_charts(
+    processes: [procscope.core.model.ProcessSeries], highlighted: Option<i32>,
+) -> Vec<ChartModel> {
+    let no_gpu = true
+    for process in processes {
+        if !procscope.dashboard.chart_data.is_gpu_unavailable(process.series) { no_gpu = false }
+    }
+    [
+        if no_gpu && key.needs_gpu() { gpu_unavailable(key) }
+        else { session_chart(key, procscope.dashboard.chart_data.process_dataset(processes, key), highlighted) }
+        for key in procscope.dashboard.chart_data.CHART_KEYS
+    ]
+}
+
+/// The overlays of two runs, one per metric that either of them recorded.
+pub fn overlay_charts(comparison: procscope.dashboard.contract.Comparison) -> Vec<ChartModel> {
+    [overlay_chart(comparison, metric) for metric in OVERLAY_METRICS]
+}
+
+/// Chart markers of events already chosen by [[procscope.dashboard.markers.select]].
+pub fn event_markers(events: [procscope.core.model.Event]) -> Vec<Marker> {
+    [Marker { t_ms: event.t_ms, color: marker_color(event.kind) } for event in events]
+}
+
+priv fn session_chart(
+    key: procscope.dashboard.chart_data.ChartKey, move dataset: procscope.dashboard.chart_data.ChartDataset,
+    highlighted: Option<i32>,
+) -> ChartModel {
+    let offset: u64 = match key { .Ram => 0, .Cpu => 1, .Gpu => 2, .Vram => 3 }
+    let lines: Vec<Line> = []
+    for i in 0..dataset.labels.len() {
+        let is_highlighted = if highlighted is .Some(pid) && i < dataset.pids.len() { dataset.pids[i] == pid } else { false }
+        lines.push(Line {
+            label: dataset.labels[i].clone()
+            color: SERIES_COLORS[(offset + i) % SERIES_COLORS.len()]
+            width: if is_highlighted { HIGHLIGHT_WIDTH } else { LINE_WIDTH }
+            alpha: if highlighted is .Some(_) && !is_highlighted { DIMMED_ALPHA } else { 1.0 }
+            highlighted: is_highlighted
+        })
+    }
+    let fingerprint = fingerprint(lines, dataset.data)
+    ChartModel { title: dataset.title.clone(), axis: key.axis_metric(), lines, data: dataset.data.clone(), fingerprint }
+}
+
+priv fn gpu_unavailable(key: procscope.dashboard.chart_data.ChartKey) -> ChartModel {
+    let title = procscope.dashboard.compare.metric_label(key.axis_metric().stat())
+    let reason = "$title unavailable for this run."
+    empty_chart(title, key.axis_metric(), reason)
+}
+
+priv fn overlay_chart(
+    comparison: procscope.dashboard.contract.Comparison, metric: procscope.dashboard.chart_data.SeriesMetric,
+) -> ChartModel {
+    let title = procscope.dashboard.compare.metric_label(metric.stat())
+    if procscope.dashboard.chart_data.is_metric_unavailable(comparison.a.samples, metric)
+        && procscope.dashboard.chart_data.is_metric_unavailable(comparison.b.samples, metric) {
+        return empty_chart(title, metric, "unavailable")
+    }
+    let data = procscope.dashboard.chart_data.align([comparison.a.samples.clone(), comparison.b.samples.clone()], metric)
+    let lines: Vec<Line> = [overlay_line("A", comparison.a.run, 0), overlay_line("B", comparison.b.run, 1)]
+    let fingerprint = fingerprint(lines, data)
+    ChartModel { title, axis: metric, lines, data, fingerprint }
+}
+
+/// Folds `value` into a running FNV-1a hash.
+pub fn mix(hash: u64, value: u64) -> u64 { (hash ^ value).wrapping_mul(1099511628211) }
+
+priv fn fingerprint(lines: [Line], data: procscope.dashboard.chart_data.ChartData) -> u64 {
+    let hash: u64 = 14695981039346656037
+    for t in data.x { hash = mix(hash, t) }
+    for column in data.columns {
+        for sample in column {
+            hash = mix(hash, match sample { .Value(number) => number.to_bits(), .Unavailable => 1, .NotSampled => 2 })
+        }
+    }
+    for line in lines { hash = mix(mix(mix(hash, line.color.to_u64()), line.width.to_bits()), line.alpha.to_bits()) }
+    hash
+}
+
+priv fn overlay_line(role: str, run: procscope.core.model.RunSummary, color: u64) -> Line {
+    Line {
+        label: "$role — ${run.app} #${run.id}", color: SERIES_COLORS[color], width: OVERLAY_WIDTH, alpha: 1.0
+        highlighted: false
+    }
+}
+
+priv fn empty_chart(title: str, axis: procscope.dashboard.chart_data.SeriesMetric, reason: str) -> ChartModel {
+    ChartModel {
+        title: title.clone(), axis, lines: []
+        data: procscope.dashboard.chart_data.ChartData { x: [], columns: [] }
+        unavailable: .Some(reason.clone())
+    }
+}
+
+priv fn marker_color(kind: procscope.core.model.EventKind) -> u32 {
+    match kind {
+        .Mark => 0x79b8ff
+        .MemoryLeak | .FdLeak | .ThreadLeak => 0xf47067
+        .SpikeRam | .SpikeCpu | .SpikeGpu | .Spawn | .Exit => 0xe3b341
+    }
+}

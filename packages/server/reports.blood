@@ -1,0 +1,62 @@
+/// Documents built from recorded runs, shared by the API and the command line.
+namespace procscope.server
+
+/// Largest indented document, in bytes. The formatter's own limit of 64 MiB is less than what a
+/// long recording needs.
+priv const MAX_EXPORT_BYTES: u64 = 4_294_967_296
+
+/// One side of a comparison.
+pub struct ComparedRun {
+    pub run: procscope.core.model.RunSummary,
+    /// Totals of the process tree.
+    pub samples: procscope.core.model.Series,
+    /// Detected peaks for each kind of `procscope.core.stats.alert_kinds`, in that order.
+    pub peaks: Vec<u64>,
+}
+
+/// Two runs and the statistics that compare them.
+pub struct Comparison {
+    /// The baseline.
+    pub a: ComparedRun,
+    pub b: ComparedRun,
+    pub table: Vec<procscope.core.model.StatRow>,
+}
+
+/// Why a run has no exported document.
+pub enum ExportError {
+    Store { cause: procscope.store.StoreError },
+    /// The document could not be indented.
+    Format { cause: std.json.Bad },
+}
+
+/// Compares run `run_a`, the baseline, with run `run_b`.
+pub fn load_comparison(mut store: procscope.store.Store, run_a: i64, run_b: i64) -> Comparison
+    needs { std.sys.Fs, std.sys.Clock } fails { procscope.store.StoreError }
+{
+    // Both runs are looked up first, so a missing one is reported before any series is read.
+    let first = store.get_run(run_a)?
+    let second = store.get_run(run_b)?
+    let a = compared_run(mut store, first)?
+    let b = compared_run(mut store, second)?
+    let table = procscope.core.stats.compare_runs(a.samples, b.samples, a.peaks, b.peaks)
+    Comparison { a, b, table }
+}
+
+priv fn compared_run(mut store: procscope.store.Store, run: procscope.core.model.RunSummary) -> ComparedRun
+    needs { std.sys.Fs, std.sys.Clock } fails { procscope.store.StoreError }
+{
+    let samples = store.tree_series(run.id)?
+    let peaks = procscope.core.stats.peaks_by_kind(store.events(run.id, [])?)
+    ComparedRun { run: run.clone(), samples, peaks }
+}
+
+/// The complete document of run `run_id`: indented JSON that ends in a newline.
+pub fn export_document(mut store: procscope.store.Store, run_id: i64) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { ExportError }
+{
+    let compact = store.export_run_json(run_id) catch { cause => fail ExportError.Store(cause) }
+    let options = std.json.PrettyOptions { max_output: MAX_EXPORT_BYTES }
+    let document = std.json.format_pretty_with(compact, options) catch { cause => fail ExportError.Format(cause) }
+    document.push("\n")
+    document
+}

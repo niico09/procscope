@@ -1,0 +1,47 @@
+/// Chart markers: which events become one, how a click finds it, and which logs surround it.
+namespace procscope.dashboard.markers
+
+/// Milliseconds of logs shown on each side of a marker.
+pub const LOG_WINDOW_MS: u64 = 3000
+
+/// Inclusive window of run-relative milliseconds.
+@derive(std.Eq, Copy)
+pub struct Window {
+    /// First millisecond.
+    from_ms: u64
+    /// Last millisecond.
+    to_ms: u64
+}
+
+/// Whether events of `kind` are drawn on the charts: spikes, leaks and user marks.
+pub fn is_marker(kind: procscope.core.model.EventKind) -> bool {
+    kind == .Mark || kind.is_alert()
+}
+
+/// The marker events sorted by time; events at the same time keep their order.
+pub fn select(events: [procscope.core.model.Event]) -> Vec<procscope.core.model.Event> {
+    let found = [event.clone() for event in events if is_marker(event.kind)]
+    found.sort_by_key({ event => event.t_ms })
+    found
+}
+
+/// The window of `around` milliseconds on each side of `t_ms`, clamped to the run start.
+pub fn log_window(t_ms: u64, around: u64 = LOG_WINDOW_MS) -> Window {
+    Window { from_ms: if t_ms > around { t_ms - around } else { 0 }, to_ms: t_ms + around }
+}
+
+/// Index of the nearest time within `tolerance_ms` of `t_ms`; a tie goes to the earlier time.
+pub fn nearest(times: [u64], t_ms: f64, tolerance_ms: f64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_distance = std.f64.INFINITY
+    for i in 0..times.len() {
+        let distance = (times[i].to_f64() - t_ms).abs()
+        if distance > tolerance_ms { continue }
+        let earlier_tie = if best is .Some(at) { distance == best_distance && times[i] < times[at] } else { false }
+        if distance < best_distance || earlier_tie {
+            best = .Some(i)
+            best_distance = distance
+        }
+    }
+    best
+}

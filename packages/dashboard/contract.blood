@@ -1,0 +1,56 @@
+/// Response bodies of the local HTTP API that `procscope.core.model` does not already define.
+///
+/// Field names are the JSON contract described in `docs/plan.md`.
+namespace procscope.dashboard.contract
+
+/// Body of `GET /api/runs/:id`.
+@derive(std.Json, std.Eq)
+pub struct RunDetail {
+    /// The recorded run.
+    run: procscope.core.model.RunSummary,
+    /// Every process observed during the run.
+    processes: Vec<procscope.core.model.ProcessInfo>,
+}
+
+/// Body of `GET /api/runs/:id/process-samples`.
+@derive(std.Json, std.Eq)
+pub struct ProcessSamples {
+    /// One series per process.
+    processes: Vec<procscope.core.model.ProcessSeries>,
+}
+
+/// One side of a comparison.
+@derive(std.Json, std.Eq)
+pub struct CompareSide {
+    /// The compared run.
+    run: procscope.core.model.RunSummary,
+    /// Tree totals per tick.
+    samples: procscope.core.model.Series,
+}
+
+/// Body of `GET /api/compare`.
+@derive(std.Json, std.Eq)
+pub struct Comparison {
+    /// Reference run.
+    a: CompareSide,
+    /// Compared run.
+    b: CompareSide,
+    /// Percentile statistics per metric.
+    table: Vec<procscope.core.model.StatRow>,
+}
+
+/// Body of every non-2xx response.
+@derive(std.Json, std.Eq)
+pub struct ErrorBody {
+    /// What went wrong.
+    error: ErrorDetail,
+}
+
+/// Payload of [[ErrorBody]].
+@derive(std.Json, std.Eq)
+pub struct ErrorDetail {
+    /// Stable error code.
+    code: str,
+    /// Human-readable description.
+    message: str,
+}

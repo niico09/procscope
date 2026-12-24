@@ -1,0 +1,180 @@
+/// Sampling of fake process trees with a clock the tests move.
+namespace procscope.cli
+
+priv fn write_proc(root: str, pid: i32, comm: str, ppid: i32, pgrp: i32, cmdline: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, NotFound }
+{
+    write_file("$root/$pid/stat", "$pid ($comm) S $ppid $pgrp $pgrp 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0")?
+    write_file("$root/$pid/cmdline", cmdline)?
+    write_file("$root/$pid/smaps_rollup", "Rss: 100 kB\nPss: 80 kB\n")?
+    write_file("$root/$pid/status", "VmRSS:\t100 kB\nThreads:\t2\n")?
+    write_file("$root/$pid/fd/0", "")?
+    write_file("$root/$pid/fd/1", "")?
+}
+
+priv fn write_cpu_stat(root: str, ticks: u64) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    write_file("$root/stat", "cpu  $ticks 0 $ticks 0 0 0 0 0 0 0\ncpu0 $ticks 0 $ticks 0 0 0 0 0 0 0\n")?
+}
+
+/// A sampler of the tree of `pid` that starts now and flushes every second.
+priv fn sampler_of(root: str, pid: i32, move gpu: procscope.gpu.GpuCollector) -> Sampler needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    Sampler.new(
+        procscope.proc.procfs.ProcSource.new(root), move gpu,
+        procscope.store.BatchWriter.with_interval_at(std.time.seconds(1), now_ns),
+        procscope.proc.tree.ProcessTree.new(pid, .Some(pid)), now_ns,
+    )
+}
+
+test "transient flush error keeps buffer and retries" {
+    provide { std.sys.Host } {
+        provide { std.Log.Null, std.sys.Clock.Test, procscope.gpu.Nvml.Unavailable(.Uninitialized) } {
+            let dir = temp_dir()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = dir.join("sessions.db")?
+            let root = dir.join("proc")?
+            write_cpu_stat(root, 100)?
+            write_proc(root, 910, "root", 1, 910, "root\0")?
+            let store = procscope.store.Store.open(path)?
+            defer procscope.store.Store.close(move store)
+            let run_id = store.create_run(run_meta("fixture"))?
+            let sampler = sampler_of(root, 910, procscope.gpu.GpuCollector.noop())
+            {
+                let blocker = bsqlite.Database.open_rw(path)?
+                defer bsqlite.Database.close(move blocker)
+                let _ = blocker.exec("BEGIN IMMEDIATE")?
+                std.sys.Clock.Test.advance(std.time.seconds(1))
+                assert !sampler.tick(mut store, run_id)?.tree_empty
+                // Buffered rows must not be persisted while the database is locked.
+                assert store.tree_series(run_id)?.t_ms.is_empty()
+                let _ = blocker.exec("ROLLBACK")?
+            }
+            // The store slept on this clock while it waited for the lock.
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.advance(std.time.seconds(2))
+            let _ = sampler.tick(mut store, run_id)?
+            Sampler.finish(move sampler, mut store)?
+            assert store.tree_series(run_id)?.t_ms == [1_000, 2_000]
+        }
+    }
+}
+
+test "ticks record samples and spawn exit events" {
+    provide { std.sys.Host } {
+        provide { std.Log.Null, std.sys.Clock.Test, procscope.gpu.Nvml.Unavailable(.Uninitialized) } {
+            let dir = temp_dir()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = dir.join("proc")?
+            write_cpu_stat(root, 100)?
+            write_proc(root, 900, "root", 1, 900, "root\0--flag\0")?
+            write_proc(root, 901, "child", 900, 900, "child\0--work\0")?
+            let store = procscope.store.Store.open(dir.join("sessions.db")?)?
+            defer procscope.store.Store.close(move store)
+            let run_id = store.create_run(run_meta("fixture"))?
+            let sampler = sampler_of(root, 900, procscope.gpu.GpuCollector.noop())
+
+            let first = sampler.tick(mut store, run_id)?
+            assert first.t_ms == 0
+            assert !first.tree_empty && first.root_alive
+            assert first.sample.rss_bytes == 200 * 1024
+            assert first.sample.pss_bytes == 160 * 1024
+            assert first.sample.threads == 4
+            assert first.sample.fds == 4
+
+            std.sys.Clock.Test.advance(std.time.millis(250))
+            std.sys.Fs.remove_tree("$root/901")?
+            let second = sampler.tick(mut store, run_id)?
+            assert second.t_ms == 250
+            assert !second.tree_empty && second.root_alive
+            assert second.sample.rss_bytes == 100 * 1024
+
+            std.sys.Clock.Test.advance(std.time.millis(250))
+            std.sys.Fs.remove_tree("$root/900")?
+            let third = sampler.tick(mut store, run_id)?
+            assert third.t_ms == 500
+            assert third.tree_empty && !third.root_alive
+            assert third.sample.rss_bytes == 0
+            Sampler.finish(move sampler, mut store)?
+
+            let series = store.tree_series(run_id)?
+            assert series.t_ms == [0, 250, 500]
+            assert series.rss_bytes == [.Some(200 * 1024), .Some(100 * 1024), .Some(0)]
+
+            let processes = store.run_processes(run_id)?
+            assert [process.pid for process in processes] == [900, 901]
+            assert processes[0].first_seen_ms == 0 && processes[0].last_seen_ms == 250 && processes[0].exited
+            assert processes[1].first_seen_ms == 0 && processes[1].last_seen_ms == 0 && processes[1].exited
+
+            let observed = ["${event.kind.as_str()} ${event.pid ?? 0}" for event in store.events(run_id, [])?]
+            for expected in ["spawn 900", "spawn 901", "exit 901", "exit 900"] { assert observed.contains(expected) }
+            assert observed.len() == 4
+            assert store.process_series(run_id, .None)?.len() == 2
+        }
+    }
+}
+
+test "gpu metrics fill process and tree totals" {
+    provide { std.sys.Host } {
+        provide { std.Log.Null, std.sys.Clock.Test, procscope.gpu.Nvml.Unavailable(.Uninitialized) } {
+            let dir = temp_dir()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = dir.join("proc")?
+            write_cpu_stat(root, 100)?
+            write_proc(root, 950, "root", 1, 950, "root\0")?
+            write_proc(root, 951, "child", 950, 950, "child\0")?
+            let store = procscope.store.Store.open(dir.join("sessions.db")?)?
+            defer procscope.store.Store.close(move store)
+            let run_id = store.create_run(run_meta("fixture"))?
+            let snapshot = procscope.gpu.GpuSnapshot.new()
+            snapshot.processes.insert(950, procscope.gpu.GpuProcessMetrics { gpu_pct: .Some(12.5), vram_bytes: .Some(1_024) })
+            snapshot.processes.insert(951, procscope.gpu.GpuProcessMetrics { gpu_pct: .Some(7.5), vram_bytes: .Some(2_048) })
+            snapshot.device_gpu_pct = .Some(99.0)
+            snapshot.device_vram_bytes = .Some(9_999)
+            let fake = procscope.gpu.GpuBackend.Fixed(procscope.gpu.FixedGpuBackend { name: "fake", snapshot })
+            let sampler = sampler_of(root, 950, procscope.gpu.GpuCollector.new([fake]))
+
+            let outcome = sampler.tick(mut store, run_id)?
+            assert outcome.sample.gpu_pct == .Some(20.0)
+            assert outcome.sample.vram_bytes == .Some(3_072)
+            Sampler.finish(move sampler, mut store)?
+
+            let series = store.tree_series(run_id)?
+            assert series.gpu_pct == [.Some(20.0)]
+            assert series.vram_bytes == [.Some(3_072)]
+            let processes = store.process_series(run_id, .None)?
+            assert [process.pid for process in processes] == [950, 951]
+            assert processes[0].series.gpu_pct == [.Some(12.5)]
+            assert processes[0].series.vram_bytes == [.Some(1_024)]
+            assert processes[1].series.gpu_pct == [.Some(7.5)]
+            assert processes[1].series.vram_bytes == [.Some(2_048)]
+        }
+    }
+}
+
+test "aggregate tree falls back to device gpu metrics" {
+    let sample = procscope.core.model.ProcessSample {
+        pid: 1, ppid: 0, name: "demo", cmdline: "demo", cpu_pct: 12.5, rss_bytes: 100, pss_bytes: 80, threads: 2, fds: 3,
+        gpu_pct: .None, vram_bytes: .None,
+    }
+    let snapshot = procscope.gpu.GpuSnapshot.new()
+    snapshot.device_gpu_pct = .Some(42.0)
+    snapshot.device_vram_bytes = .Some(1_024)
+    let total = aggregate_tree(0, [sample], snapshot)
+    assert total.rss_bytes == 100
+    assert total.pss_bytes == 80
+    assert total.cpu_pct == 12.5
+    assert total.threads == 2
+    assert total.fds == 3
+    assert total.gpu_pct == .Some(42.0)
+    assert total.vram_bytes == .Some(1_024)
+}
+
+test "events for tick translates spawn and exit" {
+    let events = events_for_tick(250, [.Spawn { pid: 10, ppid: 5, name: "worker" }, .Exit { pid: 11, name: "helper" }])
+    assert events.len() == 2
+    assert events[0].kind == .Spawn
+    assert events[0].t_ms == 250
+    assert events[0].pid == .Some(10)
+    assert events[1].kind == .Exit
+    assert events[1].pid == .Some(11)
+}

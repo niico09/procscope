@@ -1,0 +1,135 @@
+/// State of the A vs. B comparator: the run selectors, their overlays and the statistics table.
+namespace procscope.dashboard.comparator
+
+/// First entry of both selectors, meaning no run.
+pub const NO_RUN_LABEL: str = "Select run…"
+
+/// User actions on the page.
+@derive(Copy)
+pub enum Msg {
+    /// Open or close a selector.
+    ToggleMenu { side: procscope.dashboard.sessions.Side },
+    /// Choose an entry of [[ComparePage.options]].
+    Pick { side: procscope.dashboard.sessions.Side, index: u64 },
+    /// Open a run.
+    Open { run_id: i64 },
+    /// The pointer acted on one chart; overlays do not share cursor or zoom.
+    Chart { index: u64, gesture: procscope.dashboard.chart.Gesture },
+}
+
+/// The page.
+pub struct ComparePage {
+    /// Whether the run list arrived.
+    runs_status: procscope.dashboard.command.Status
+    /// Every run, in API order.
+    runs: Vec<procscope.core.model.RunSummary>
+    /// Chosen runs; an id missing from `runs` is dropped once they arrive.
+    selection: procscope.dashboard.sessions.Selection
+    /// Whether the comparison arrived; only meaningful with two different runs.
+    status: procscope.dashboard.command.Status
+    /// The comparison, once loaded.
+    comparison: Option<procscope.dashboard.contract.Comparison> = .None
+    /// One overlay per metric.
+    charts: Vec<procscope.dashboard.chart_model.ChartModel> = []
+    /// Cursor and zoom of each overlay.
+    chart_views: Vec<procscope.dashboard.chart.ChartView> = []
+    /// The open selector.
+    open_menu: Option<procscope.dashboard.sessions.Side> = .None
+}
+
+/// An empty page and the request that fills its selectors.
+pub fn ComparePage.open(a: Option<i64>, b: Option<i64>) -> (ComparePage, Vec<procscope.dashboard.command.Command>) {
+    let page = ComparePage {
+        runs_status: .Loading, runs: [], selection: procscope.dashboard.sessions.Selection { a, b }, status: .Loading
+    }
+    (page, [.Fetch { load: .Runs, endpoint: .Runs { query: procscope.dashboard.api.RunsQuery {} } }])
+}
+
+/// Accepts the run list or the comparison.
+pub fn ComparePage.loaded(
+    mut page: ComparePage, load: procscope.dashboard.command.Load, outcome: procscope.dashboard.command.Outcome,
+) -> Vec<procscope.dashboard.command.Command> {
+    match load {
+        .Runs => page.runs_loaded(outcome)
+        .Comparison => { page.comparison_loaded(outcome); [] }
+        .Run | .Samples | .ProcessSamples | .Events | .Logs | .MarkerLogs { .. } => []
+    }
+}
+
+/// Applies a user action. Choosing a run navigates, so the location always names the comparison.
+pub fn ComparePage.update(mut page: ComparePage, move msg: Msg) -> Vec<procscope.dashboard.command.Command> {
+    match move msg {
+        .ToggleMenu { side } => { page.open_menu = if page.open_menu == .Some(side) { .None } else { .Some(side) }; [] }
+        .Pick { side, index } => {
+            page.open_menu = .None
+            let run_id: Option<i64> = if index == 0 { .None } else { .Some(page.runs[index - 1].id) }
+            match side { .A => page.selection.a = run_id, .B => page.selection.b = run_id }
+            [.Navigate { route: .Compare { a: page.selection.a, b: page.selection.b } }]
+        }
+        .Open { run_id } => [.Navigate { route: .Detail { run_id } }]
+        .Chart { index, gesture } => { let _ = page.chart_views[index].apply(gesture); [] }
+    }
+}
+
+/// Entries of a selector: no run, then every run.
+pub fn ComparePage.options(page: ComparePage) -> Vec<str> {
+    let labels: Vec<str> = [NO_RUN_LABEL]
+    for run in page.runs { labels.push(option_label(run)) }
+    labels
+}
+
+/// Selected entry of [[ComparePage.options]].
+pub fn ComparePage.selected_index(page: ComparePage, side: procscope.dashboard.sessions.Side) -> u64 {
+    let chosen = match side { .A => page.selection.a, .B => page.selection.b }
+    let .Some(id) = chosen else { return 0 }
+    for i in 0..page.runs.len() { if page.runs[i].id == id { return i + 1 } }
+    0
+}
+
+priv fn option_label(run: procscope.core.model.RunSummary) -> str {
+    let tag = run.tag ?? "no tag"
+    let started = procscope.dashboard.format.date_time(run.started_at_ms)
+    "${run.app} #${run.id} — $tag — ${branch_commit(run)} — $started"
+}
+
+/// Branch and commit of a run on one line.
+pub fn branch_commit(run: procscope.core.model.RunSummary) -> str {
+    "${procscope.dashboard.format.or_missing(run.git_branch)} / ${procscope.dashboard.format.or_missing(run.git_commit)}"
+}
+
+priv fn ComparePage.runs_loaded(
+    mut page: ComparePage, outcome: procscope.dashboard.command.Outcome,
+) -> Vec<procscope.dashboard.command.Command> {
+    let decoded = try outcome.decode<Vec<procscope.core.model.RunSummary>>()
+    match move decoded {
+        .Ok(runs) => {
+            page.runs = runs
+            page.runs_status = .Ready
+        }
+        .Err(error) => { page.runs_status = .Failed { message: error.message }; return [] }
+    }
+    page.selection = procscope.dashboard.sessions.Selection {
+        a: page.known(page.selection.a), b: page.known(page.selection.b)
+    }
+    let .Some((a, b)) = page.selection.pair() else { return [] }
+    [.Fetch { load: .Comparison, endpoint: .Compare { a, b } }]
+}
+
+priv fn ComparePage.known(page: ComparePage, id: Option<i64>) -> Option<i64> {
+    let .Some(wanted) = id else { return .None }
+    for run in page.runs { if run.id == wanted { return id } }
+    .None
+}
+
+priv fn ComparePage.comparison_loaded(mut page: ComparePage, outcome: procscope.dashboard.command.Outcome) {
+    let decoded = try outcome.decode<procscope.dashboard.contract.Comparison>()
+    match move decoded {
+        .Ok(comparison) => {
+            page.charts = procscope.dashboard.chart_model.overlay_charts(comparison)
+            page.chart_views = [procscope.dashboard.chart.ChartView {} for _ in 0..page.charts.len()]
+            page.comparison = .Some(comparison)
+            page.status = .Ready
+        }
+        .Err(error) => page.status = .Failed { message: error.message }
+    }
+}

@@ -1,0 +1,86 @@
+/// The error every command reports, as a chain of causes from the outermost context to the root.
+namespace procscope.cli
+
+/// A failure with its context. The text is one line, `context: cause: root cause`.
+pub struct Failure {
+    /// Links from the outermost context to the root cause; never empty.
+    priv chain: Vec<str>,
+}
+
+/// A failure without a deeper cause.
+pub fn Failure.new(move message: str) -> Failure { Failure { chain: [message] } }
+
+/// The same failure seen from the operation `context` names.
+pub fn Failure.context(move failure: Failure, move context: str) -> Failure {
+    let chain: Vec<str> = [context]
+    for link in failure.chain { chain.push(link.clone()) }
+    Failure { chain }
+}
+
+/// The whole chain, as shown after `error: `.
+pub fn Failure.message(failure: Failure) -> str { std.text.join(failure.chain, ": ") }
+
+impl std.Show for Failure {
+    fn show(failure: Self, mut out: str) { out.push(failure.message()) }
+}
+
+/// The system's text for `kind` followed by its error number.
+priv fn os_error_text(kind: std.sys.IoKind) -> str {
+    let code: i32 = match kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Invalid => std.os.EINVAL,
+        .NotEmpty => std.os.ENOTEMPTY,
+        .BrokenPipe => std.os.EPIPE,
+        .WouldBlock => std.os.EAGAIN,
+        .Other { code } => code,
+        .TimedOut | .UnexpectedEof => return kind.message(),
+    }
+    "${kind.message()} (os error $code)"
+}
+
+/// A failed system call.
+priv fn io_failure(error: std.sys.IoError) -> Failure { Failure.new(os_error_text(error.kind)) }
+
+/// A failed system call, seen from the operation `context` names.
+priv fn io_context(error: std.sys.IoError, move context: str) -> Failure { io_failure(error).context(move context) }
+
+/// A storage failure with the causes the storage layer wraps, down to SQLite's result code.
+priv fn store_failure(error: procscope.store.StoreError) -> Failure {
+    let chain: Vec<str> = [error.message()]
+    match error {
+        .Io { cause } => chain.push(os_error_text(cause.kind)),
+        .Sqlite { cause, message } => {
+            chain.push(message.clone())
+            if sqlite_code_text(cause, message) is .Some(text) { chain.push(text) }
+        }
+        _ => {}
+    }
+    Failure { chain }
+}
+
+/// SQLite's result code and description, for the failures that name one result.
+priv fn sqlite_code_text(cause: bsqlite.Error, message: str) -> Option<str> {
+    match cause {
+        .Io if !message.starts_with("unable to open") => .Some("Error code 10: Some kind of disk I/O error occurred"),
+        .Io => .Some("Error code 14: Unable to open the database file"),
+        .Busy => .Some("Error code 5: The database file is locked"),
+        .Corrupt | .Truncated => .Some("Error code 11: The database disk image is malformed"),
+        .InvalidHeader => .Some("Error code 26: File opened that is not a database file"),
+        _ => .None,
+    }
+}
+
+/// A `/proc` failure with the system error it wraps.
+priv fn proc_failure(error: procscope.proc.procfs.ProcError) -> Failure {
+    let chain: Vec<str> = ["$error"]
+    match error {
+        .Io { kind, .. } => chain.push(os_error_text(kind)),
+        .NotText { .. } => chain.push("stream did not contain valid UTF-8"),
+        .Parse { .. } => {}
+    }
+    Failure { chain }
+}

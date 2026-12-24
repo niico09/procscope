@@ -1,0 +1,91 @@
+/// Request lines and connections of the control socket.
+namespace procscope.cli
+
+test "control lines are bounded and parsed per line" {
+    let reader = LineReader.new(64)
+    let data: [u8] = "{\"type\":\"mark\"}\nnext\n"
+    reader.feed(data)
+    reader.feed(data[0..0])
+    assert reader.next() == .Line { text: "{\"type\":\"mark\"}" }
+    assert reader.next() == .Line { text: "next" }
+    assert reader.next() == .End
+
+    let long_reader = LineReader.new(16)
+    let long: [u8] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    long_reader.feed(long)
+    assert long_reader.next() == .TooLong
+}
+
+test "a request that arrives in pieces waits for its end" {
+    let reader = LineReader.new(64)
+    let data: [u8] = "ab\ncd"
+    reader.feed(data[0..1])
+    assert reader.next() == .Incomplete
+    reader.feed(data[1..data.len()])
+    assert reader.next() == .Line { text: "ab" }
+    assert reader.next() == .Incomplete
+    reader.feed(data[0..0])
+    assert reader.next() == .Line { text: "cd" }
+    assert reader.next() == .End
+}
+
+priv fn set_nonblocking_raw(fd: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let socket = std.os.from_raw(fd)
+    let changed = try std.os.set_nonblocking(socket)
+    let _ = std.os.into_raw(move socket)
+    changed?
+}
+
+/// Serves one connection that sends `request`, and answers the first reply line.
+priv fn converse(target: MarkTarget, request: str) -> str
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { std.os.Errno, std.sys.IoError, std.Malformed }
+{
+    let (client, server) = std.os.unix_pair()?
+    defer std.os.close_quiet(move client)
+    let fd = std.os.into_raw(move server)
+    defer close_raw(fd)
+    set_nonblocking_raw(fd)?
+    let connection = Connection.new(fd, 1, std.sys.Clock.now())
+    std.os.send_all(client, request)?
+    // The whole request is already there, so one call reads it and writes the reply.
+    let _ = connection.advance(target)?
+    std.bytes.to_str(receive_line(client)?.view_of())?
+}
+
+test "oversized request is rejected without storing an event" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("sessions.db")?
+        let store = procscope.store.Store.open(path)?
+        defer procscope.store.Store.close(move store)
+        let run_id = store.create_run(run_meta("fixture"))?
+        let target = MarkTarget { database: path, run_id, start_ns: std.sys.Clock.now() }
+
+        let reply = std.json.Value.parse(converse(target, "${std.text.repeat("x", MAX_REQUEST_BYTES + 1)}\n")?)?
+        assert reply.get("ok")?.as_bool() == .Some(false)
+        assert (reply.get("error")?.as_str() ?? "").contains("exceeds")
+        assert store.events(run_id, [])?.is_empty()
+    }
+}
+
+test "a mark is stored and an unknown request is refused" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("sessions.db")?
+        let store = procscope.store.Store.open(path)?
+        defer procscope.store.Store.close(move store)
+        let run_id = store.create_run(run_meta("fixture"))?
+        let target = MarkTarget { database: path, run_id, start_ns: std.sys.Clock.now() }
+
+        assert marked_at(converse(target, mark_request_line("opened \"menu\""))?)? < 5_000
+        let events = store.events(run_id, [.Mark])?
+        assert events.len() == 1
+        assert events[0].message == "opened \"menu\""
+
+        let .Err(refusal) = (try marked_at(converse(target, "{\"type\":\"stop\"}\n")?)) else { assert false; return }
+        assert refusal.message().starts_with("mark rejected: ")
+        assert store.events(run_id, [])?.len() == 1
+    }
+}

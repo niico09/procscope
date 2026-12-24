@@ -1,0 +1,126 @@
+/// Port of `ui/tests/apiClient.test.ts`.
+///
+/// The TypeScript client returned any JSON untouched, so its tests used partial bodies. Here the
+/// partial body goes through [[read_body]], and a complete fixture through the typed [[decode]].
+namespace procscope.dashboard.api
+
+priv fn ok(body: str) -> Reply { Reply { status: 200, body: body.clone() } }
+
+priv fn failure(reply: Reply) -> ApiError {
+    let _ = read_body(reply) catch { error => return error }
+    ApiError { message: "expected a failure", status: 0, code: .Unknown }
+}
+
+test "run filters are serialized and empty values are omitted" {
+    let query = RunsQuery {
+        app: .Some("fire fox"), tag: .Some(""), branch: .None, commit: .Some("abc123")
+        from_ms: .Some(0), to_ms: .Some(1000), limit: .Some(200)
+    }
+    assert Endpoint.Runs { query }.url() == "/api/runs?app=fire+fox&commit=abc123&from_ms=0&to_ms=1000&limit=200"
+    let partial = "[{\"id\":1,\"app\":\"firefox\"},{\"id\":2,\"app\":\"godot\"}]"
+    assert read_body(ok(partial))? == partial
+    let runs = procscope.dashboard.fixtures.runs()
+    assert decode<Vec<procscope.core.model.RunSummary>>(ok(std.json.encode(runs)))? == runs
+}
+
+test "run detail is requested by id" {
+    assert Endpoint.Run { id: 7 }.url() == "/api/runs/7"
+    let partial = "{\"run\":{\"id\":7},\"processes\":[{\"pid\":70,\"name\":\"demo\"}]}"
+    assert read_body(ok(partial))? == partial
+    let detail = procscope.dashboard.fixtures.run_detail()
+    assert decode<procscope.dashboard.contract.RunDetail>(ok(std.json.encode(detail)))? == detail
+}
+
+test "tree samples are decoded with their missing values" {
+    assert Endpoint.Samples { id: 7 }.url() == "/api/runs/7/samples"
+    let body = "{\"t_ms\":[0,250],\"rss_bytes\":[100,null],\"pss_bytes\":[80,90],\"cpu_pct\":[10,20],\"gpu_pct\":[null,null],\"vram_bytes\":[null,null],\"threads\":[2,3],\"fds\":[4,5]}"
+    let samples = decode<procscope.core.model.Series>(ok(body))?
+    assert samples == procscope.core.model.Series {
+        t_ms: [0, 250], rss_bytes: [.Some(100), .None], pss_bytes: [.Some(80), .Some(90)]
+        cpu_pct: [.Some(10.0), .Some(20.0)], gpu_pct: [.None, .None], vram_bytes: [.None, .None]
+        threads: [.Some(2), .Some(3)], fds: [.Some(4), .Some(5)]
+    }
+}
+
+test "process samples accept an optional pid filter" {
+    assert Endpoint.ProcessSamples { id: 7, pid: .Some(71) }.url() == "/api/runs/7/process-samples?pid=71"
+    assert Endpoint.ProcessSamples { id: 7, pid: .None }.url() == "/api/runs/7/process-samples"
+    let partial = "{\"processes\":[{\"pid\":71,\"name\":\"worker\",\"series\":{\"t_ms\":[0]}}]}"
+    assert read_body(ok(partial))? == partial
+    let samples = procscope.dashboard.fixtures.process_samples()
+    assert decode<procscope.dashboard.contract.ProcessSamples>(ok(std.json.encode(samples)))? == samples
+}
+
+test "event kind filters are joined with commas" {
+    let kinds: Vec<procscope.core.model.EventKind> = [.SpikeRam, .Mark]
+    assert Endpoint.Events { id: 7, kinds: kinds.clone() }.url() == "/api/runs/7/events?kind=spike_ram%2Cmark"
+    assert Endpoint.Events { id: 7, kinds: [] }.url() == "/api/runs/7/events"
+    assert kinds == [procscope.core.model.EventKind.SpikeRam, procscope.core.model.EventKind.Mark]
+    let partial = "[{\"id\":1,\"kind\":\"spike_ram\",\"t_ms\":500}]"
+    assert read_body(ok(partial))? == partial
+    let events = decode<Vec<procscope.core.model.Event>>(ok(std.json.encode(procscope.dashboard.fixtures.events())))?
+    assert [event.id for event in events] == [4, 3, 1, 7, 8, 2, 6, 9, 5]
+    assert events[2].details == "{\"pct\":45}"
+}
+
+test "logs support every filter" {
+    let query = LogsQuery {
+        from_ms: .Some(0), to_ms: .Some(1000), stream: .Some(.Stderr), q: .Some("GPU memory"), limit: .Some(1000)
+    }
+    assert Endpoint.Logs { id: 7, query }.url() == "/api/runs/7/logs?from_ms=0&to_ms=1000&stream=stderr&q=GPU+memory&limit=1000"
+    let body = "[{\"t_ms\":400,\"stream\":\"stderr\",\"pid\":71,\"line\":\"GPU memory high\"}]"
+    assert decode<Vec<procscope.core.model.LogLine>>(ok(body))? == [
+        procscope.core.model.LogLine { t_ms: 400, stream: .Stderr, pid: .Some(71), line: "GPU memory high" }
+    ]
+}
+
+test "two runs are compared by id" {
+    assert Endpoint.Compare { a: 1, b: 2 }.url() == "/api/compare?a=1&b=2"
+    let partial = "{\"a\":{\"run\":{\"id\":1},\"samples\":{\"t_ms\":[0]}},\"b\":{\"run\":{\"id\":2},\"samples\":{\"t_ms\":[0]}},\"table\":[{\"metric\":\"rss_bytes\",\"delta_pct\":{\"p50\":10,\"p95\":20,\"max\":30}}]}"
+    assert read_body(ok(partial))? == partial
+    let comparison = procscope.dashboard.fixtures.comparison()
+    assert decode<procscope.dashboard.contract.Comparison>(ok(std.json.encode(comparison)))? == comparison
+}
+
+test "a run export is passed through as JSON text" {
+    assert Endpoint.Export { id: 7 }.url() == "/api/runs/7/export"
+    let body = "{\"run\":{\"id\":7},\"samples\":{\"t_ms\":[0,250]},\"logs\":[]}"
+    assert read_body(ok(body))? == body
+}
+
+test "a 404 error body becomes an ApiError" {
+    let body = "{\"error\":{\"code\":\"not_found\",\"message\":\"run 999 not found\"}}"
+    assert failure(Reply { status: 404, body }) == ApiError { message: "run 999 not found", status: 404, code: .NotFound }
+}
+
+test "a 400 bad_request error body becomes an ApiError" {
+    let body = "{\"error\":{\"code\":\"bad_request\",\"message\":\"invalid query parameter\"}}"
+    assert failure(Reply { status: 400, body }) == ApiError { message: "invalid query parameter", status: 400, code: .BadRequest }
+}
+
+test "a 500 internal error body becomes an ApiError" {
+    let body = "{\"error\":{\"code\":\"internal\",\"message\":\"storage failure\"}}"
+    assert failure(Reply { status: 500, body }) == ApiError { message: "storage failure", status: 500, code: .Internal }
+}
+
+test "a malformed error body has code unknown" {
+    let error = failure(Reply { status: 404, body: "{\"error\":{\"code\":\"not_found\"}}" })
+    assert error.status == 404 && error.code == .Unknown
+    assert error.message == "Request failed with HTTP 404: malformed error response"
+}
+
+test "a non-JSON error body has code unknown" {
+    let error = failure(Reply { status: 500, body: "storage exploded" })
+    assert error.status == 500 && error.code == .Unknown
+    assert error.message.contains("500")
+}
+
+test "invalid JSON in a success response has code unknown" {
+    let error = failure(ok("{not json"))
+    assert error.status == 200 && error.code == .Unknown
+    assert error.message == "Invalid JSON in successful HTTP 200 response"
+}
+
+test "an empty successful response body is rejected" {
+    assert failure(ok("")) == ApiError { message: "Empty response body", status: 200, code: .Unknown }
+}

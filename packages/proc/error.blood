@@ -1,0 +1,38 @@
+/// Failures raised by the `/proc` readers.
+namespace procscope.proc.procfs
+
+/// Error raised when a `/proc` entry cannot be read or parsed.
+@derive(std.Eq)
+pub enum ProcError {
+    /// The underlying file could not be read (for example EACCES or ENOENT).
+    Io { path: str, kind: std.sys.IoKind },
+    /// The file was read, but it is not UTF-8 text.
+    NotText { path: str },
+    /// The file was readable but did not match the expected `/proc` format.
+    Parse { path: str, message: str },
+}
+
+impl std.Show for ProcError {
+    fn show(error: Self, mut out: str) {
+        match error {
+            .Io { path, kind } => out.push("failed to read $path: ${describe_io(kind)}"),
+            .NotText { path } => out.push("failed to read $path: stream did not contain valid UTF-8"),
+            .Parse { path, message } => out.push("failed to parse $path: $message"),
+        }
+    }
+}
+
+/// The system's text for `kind`, with its errno when a read or a listing can report it.
+priv fn describe_io(kind: std.sys.IoKind) -> str {
+    let code: i32 = match kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Invalid => std.os.EINVAL,
+        .WouldBlock => std.os.EAGAIN,
+        .Other { code } => code,
+        .Exists | .NotEmpty | .TimedOut | .BrokenPipe | .UnexpectedEof => return kind.message(),
+    }
+    "${kind.message()} (os error $code)"
+}

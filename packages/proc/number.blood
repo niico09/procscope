@@ -1,0 +1,55 @@
+/// Decimal parsing over borrowed bytes, so the sampling path never copies a field to read it.
+namespace procscope.proc.procfs
+
+/// Why a field is not the integer it should be.
+@derive(Copy, std.Eq)
+priv enum BadInt { Empty, InvalidDigit, TooLarge, TooSmall }
+
+impl std.Show for BadInt {
+    fn show(error: Self, mut out: str) {
+        out.push(match error {
+            .Empty => "cannot parse integer from empty string",
+            .InvalidDigit => "invalid digit found in string",
+            .TooLarge => "number too large to fit in target type",
+            .TooSmall => "number too small to fit in target type",
+        })
+    }
+}
+
+/// `digits` as an unsigned number with an optional leading `+`.
+priv fn parse_u64(digits: [u8]) -> u64 fails { BadInt } {
+    if digits.len() == 0 { fail .Empty }
+    let at: u64 = if digits[0] == '+' { 1 } else { 0 }
+    let value = try {
+        std.bytes.parse_u64(digits, 10, mut at)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidDigit,
+        std.Overflow {} => fail .TooLarge,
+    }
+    if at != digits.len() { fail .InvalidDigit }
+    value
+}
+
+/// `digits` as a `u32`, refusing values that do not fit.
+priv fn parse_u32(digits: [u8]) -> u32 fails { BadInt } {
+    let value = parse_u64(digits)?
+    if value > std.u32.MAX.to_u64() { fail .TooLarge }
+    value.to_u32()
+}
+
+/// `digits` as an `i32` with an optional sign, refusing values that do not fit.
+priv fn parse_i32(digits: [u8]) -> i32 fails { BadInt } {
+    let max: u64 = std.i32.MAX.to_u64()
+    if digits.len() < 2 || digits[0] != '-' {
+        let value = parse_u64(digits)?
+        if value > max { fail .TooLarge }
+        return value.to_i32()
+    }
+    if digits[1] == '+' { fail .InvalidDigit }
+    let magnitude = try { parse_u64(digits[1..])? } catch {
+        BadInt.TooLarge => fail .TooSmall,
+        error => fail error,
+    }
+    if magnitude > max + 1 { fail .TooSmall }
+    (0 - magnitude.to_i64()).to_i32()
+}

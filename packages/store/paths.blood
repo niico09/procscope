@@ -1,0 +1,33 @@
+/// Default database location, following the XDG base directory specification.
+namespace procscope.store
+
+/// Resolves the default database path, `$XDG_DATA_HOME/procscope/sessions.db` or
+/// `~/.local/share/procscope/sessions.db`, and creates its directory.
+pub fn default_path() -> str needs { std.sys.Env, std.sys.Fs } fails { StoreError } {
+    let path = default_path_without_create()?
+    create_parent_dir(path)?
+    path
+}
+
+/// Resolves the default database path without creating any directory.
+///
+/// Read-only callers such as `procscope mark` use it: failing to create an unwritable home
+/// directory must not stop them from matching a live control socket or reporting that no live run
+/// exists.
+pub fn default_path_without_create() -> str needs { std.sys.Env } fails { StoreError } {
+    let data_home = match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(dir) if dir.starts_with("/") => dir,
+        _ => match std.sys.home_dir() {
+            .Some(home) => std.path.join(home, ".local/share"),
+            .None => fail StoreError.NoDataDir,
+        },
+    }
+    std.path.join(data_home, "procscope/sessions.db")
+}
+
+/// Creates the missing parent directories of `path`; a bare file name has none.
+priv fn create_parent_dir(path: str) needs { std.sys.Fs } fails { StoreError } {
+    let parent = std.path.parent(path) ?? ""
+    if parent.is_empty() { return }
+    try { std.sys.Fs.make_dir_all(parent)? } catch { cause => fail StoreError.Io(cause) }
+}

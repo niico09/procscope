@@ -1,0 +1,103 @@
+/// The files of the web page, held in memory.
+///
+/// A request can only name a path that is in the bundle, so no part of a URL ever reaches the
+/// filesystem.
+namespace procscope.server
+
+/// The page every bundle must have. It also answers for `/`.
+pub const INDEX_PATH: str = "/index.html"
+
+/// One file of the page.
+pub struct Asset {
+    /// Absolute URL path, such as `/index.html`.
+    pub path: str,
+    /// Value of its `Content-Type` header.
+    pub content_type: str,
+    pub bytes: Vec<u8>,
+}
+
+/// Why a set of assets cannot be served.
+pub enum AssetError {
+    /// There is no `/index.html`.
+    MissingIndex,
+    /// The path is relative, belongs to the API or has characters a route cannot hold.
+    BadPath { path: str },
+    /// Two assets have the same path.
+    Duplicate { path: str },
+}
+
+/// What is wrong with the set, for the person who built it.
+pub fn AssetError.message(error: AssetError) -> str {
+    match error {
+        .MissingIndex => "there is no $INDEX_PATH",
+        .BadPath(path) => "$path is not a path a page can have",
+        .Duplicate(path) => "$path is there twice",
+    }
+}
+
+/// A checked set of assets.
+pub struct AssetBundle {
+    /// Unique, valid paths; one of them is `INDEX_PATH`.
+    priv assets: Vec<Asset>,
+}
+
+/// Checks `assets` and keeps them.
+pub fn AssetBundle.new(move assets: Vec<Asset>) -> AssetBundle fails { AssetError } {
+    let has_index = false
+    for index in 0..assets.len() {
+        let path = assets[index].path
+        if !is_servable(path) { fail AssetError.BadPath(path.clone()) }
+        for earlier in 0..index {
+            if assets[earlier].path == path { fail AssetError.Duplicate(path.clone()) }
+        }
+        if path == INDEX_PATH { has_index = true }
+    }
+    if !has_index { fail AssetError.MissingIndex }
+    AssetBundle { assets }
+}
+
+/// The page of a build without the dashboard.
+pub fn AssetBundle.placeholder() -> AssetBundle {
+    let page: [u8] = PLACEHOLDER_PAGE
+    AssetBundle {
+        assets: [Asset { path: INDEX_PATH, content_type: "text/html; charset=utf-8", bytes: [byte for byte in page] }],
+    }
+}
+
+/// How many assets there are.
+priv fn asset_count(bundle: AssetBundle) -> u64 { bundle.assets.len() }
+
+/// The path of the asset at `index`.
+priv fn asset_path(bundle: AssetBundle, index: u64) -> str { bundle.assets[index].path.clone() }
+
+/// Answers with the asset at `index`, or `None` when there is no such asset.
+priv fn asset_response(bundle: AssetBundle, index: u64) -> Option<http.Response> {
+    if index >= bundle.assets.len() { return .None }
+    let asset = bundle.assets[index]
+    // The page belongs to this build of the program, so the browser asks again every time.
+    .Some(http.Response.bytes(200, asset.bytes.clone()).with_content_type(asset.content_type).with_header("Cache-Control", "no-cache"))
+}
+
+/// Letters, digits and `-._~` in segments that are not empty, outside `/api`.
+priv fn is_servable(path: str) -> bool {
+    if !path.starts_with("/") || path == "/api" || path.starts_with("/api/") || path.contains("//") { return false }
+    if path.len < 2 || path.ends_with("/") || path.contains("/.") { return false }
+    let bytes: [u8] = path
+    for byte in bytes {
+        let is_letter = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+        let is_mark = byte == '/' || byte == '-' || byte == '.' || byte == '_' || byte == '~'
+        if !is_letter && !is_mark && !std.text.is_ascii_digit(byte) { return false }
+    }
+    true
+}
+
+priv const PLACEHOLDER_PAGE: str = """
+    <!doctype html>
+    <html lang="en">
+    <head><meta charset="utf-8"><title>procscope</title></head>
+    <body>
+    <h1>procscope</h1>
+    <p>This build has no dashboard. <code>packages/dashboard/tools/build.sh</code> builds one that does. The JSON API is available under <a href="/api/runs">/api/runs</a>.</p>
+    </body>
+    </html>
+    """

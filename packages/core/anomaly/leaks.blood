@@ -1,0 +1,221 @@
+/// Memory leak detection by linear regression, and FD/thread leak detection by monotonic growth.
+namespace procscope.core.anomaly
+
+/// Milliseconds in one minute.
+priv const MS_PER_MINUTE: f64 = 60_000.0
+/// Smallest variance the regression divides by (`2^-52`, the machine epsilon of `f64`).
+priv const MIN_VARIANCE: f64 = 2.220446049250313e-16
+
+/// One RAM value of the tree or of a process.
+@derive(Copy)
+priv struct RamReading { t_ms: u64, bytes: u64 }
+
+/// Process a memory series belongs to.
+priv struct ProcessRef { pid: i32, name: str }
+
+/// Least-squares line quality.
+@derive(Copy)
+priv struct Fit { slope: f64, r2: f64 }
+
+/// Evidence of a memory leak. Fields are alphabetical, the key order of recorded details.
+@derive(std.Json)
+priv struct MemoryLeakDetails {
+    baseline_margin_bytes: u64,
+    duration_ms: u64,
+    end_bytes: u64,
+    end_ms: u64,
+    metric: str,
+    pid: Option<i32>,
+    process_name: Option<str>,
+    r2: f64,
+    sample_count: u64,
+    scope: str,
+    slope_mb_per_min: f64,
+    start_bytes: u64,
+    start_ms: u64,
+    warmup_ms: u64,
+}
+
+/// Evidence of an FD or thread leak. Fields are alphabetical, the key order of recorded details.
+@derive(std.Json)
+priv struct CountLeakDetails {
+    duration_ms: u64,
+    end: u32,
+    increase: u32,
+    max_drop: u32,
+    metric: str,
+    sample_count: u64,
+    start: u32,
+}
+
+/// Per-process counter watched for monotonic growth.
+@derive(Copy)
+priv enum CountMetric { Fds, Threads }
+
+/// Names and limits that specialize the shared monotonic-growth check for one counter.
+priv struct CountRule {
+    kind: procscope.core.model.EventKind,
+    name: str,
+    label: str,
+    min_duration_ms: u64,
+    min_increase: u32,
+    max_drop: u32,
+}
+
+/// Checks the RAM series of one process, named after its last sample.
+priv fn detect_process_memory_leak(
+    series: [procscope.core.model.TimedProcessSample],
+    config: AnomalyConfig,
+    mut events: Vec<procscope.core.model.NewEvent>,
+) {
+    if series.len() == 0 { return }
+    let last = series[series.len() - 1].sample
+    let ram: Vec<RamReading> = [
+        RamReading { t_ms: row.t_ms, bytes: ram_bytes(row.sample.pss_bytes, row.sample.rss_bytes) } for row in series
+    ]
+    detect_memory_leak(ram, .Some(ProcessRef { pid: last.pid, name: last.name.clone() }), config, mut events)
+}
+
+/// Appends an event when the chronological `series` grows steadily after the warmup.
+priv fn detect_memory_leak(
+    series: Vec<RamReading>,
+    process: Option<ProcessRef>,
+    config: AnomalyConfig,
+    mut events: Vec<procscope.core.model.NewEvent>,
+) {
+    let warmup_ms = config.effective_memory_leak_warmup_ms()
+    let settled: Vec<RamReading> = [reading for reading in series if reading.t_ms >= warmup_ms]
+    if settled.len() < 2 { return }
+    let first = settled[0]
+    let last = settled[settled.len() - 1]
+    let duration_ms = last.t_ms - first.t_ms
+    if duration_ms < config.memory_leak_min_duration_ms { return }
+    if last.bytes.to_f64() <= first.bytes.to_f64() + config.memory_leak_baseline_margin_bytes.to_f64() { return }
+
+    let fit = fit_line(
+        [(reading.t_ms - first.t_ms).to_f64() / MS_PER_MINUTE for reading in settled],
+        [reading.bytes.to_f64() / BYTES_PER_MB for reading in settled],
+    )
+    if fit.slope < config.memory_leak_min_slope_mb_per_min || fit.r2 < config.memory_leak_min_r2 { return }
+
+    let pid: Option<i32> = .None
+    let process_name: Option<str> = .None
+    if process is .Some(owner) {
+        pid = .Some(owner.pid)
+        process_name = .Some(owner.name.clone())
+    }
+    let details = MemoryLeakDetails {
+        baseline_margin_bytes: config.memory_leak_baseline_margin_bytes,
+        duration_ms,
+        end_bytes: last.bytes,
+        end_ms: last.t_ms,
+        metric: "pss_or_rss",
+        pid,
+        process_name: process_name.clone(),
+        r2: fit.r2,
+        sample_count: settled.len(),
+        scope: if pid.is_some() { "process" } else { "tree" },
+        slope_mb_per_min: fit.slope,
+        start_bytes: first.bytes,
+        start_ms: first.t_ms,
+        warmup_ms,
+    }
+    let slope = fixed(fit.slope, 2)
+    let r2 = fixed(fit.r2, 2)
+    events.push(procscope.core.model.NewEvent {
+        kind: .MemoryLeak,
+        t_ms: last.t_ms,
+        pid,
+        process_name,
+        message: "Suspected memory leak: ${slope} MB/min (R² ${r2}, ${seconds(duration_ms)} s)",
+        value: .Some(fit.slope),
+        details: std.json.encode(details),
+    })
+}
+
+/// Formats milliseconds as seconds with one decimal.
+priv fn seconds(duration_ms: u64) -> str { fixed(duration_ms.to_f64() / 1000.0, 1) }
+
+/// Sums from `-0.0`, the additive identity that keeps the sign of an all-negative-zero sum.
+priv fn sum(values: Vec<f64>) -> f64 {
+    let total: f64 = -0.0
+    for value in values { total += value }
+    total
+}
+
+/// Least-squares fit of `ys` against `xs` (same length); a degenerate `xs` has no slope.
+priv fn fit_line(xs: Vec<f64>, ys: Vec<f64>) -> Fit {
+    let count = xs.len().to_f64()
+    if count < 2.0 { return Fit { slope: 0.0, r2: 0.0 } }
+    let mean_x = sum(xs) / count
+    let mean_y = sum(ys) / count
+    let sxx = sum([(x - mean_x) * (x - mean_x) for x in xs])
+    if sxx <= MIN_VARIANCE { return Fit { slope: 0.0, r2: 0.0 } }
+    let sxy = sum([(xs[i] - mean_x) * (ys[i] - mean_y) for i in 0..xs.len()])
+    let slope = sxy / sxx
+    let intercept = mean_y - slope * mean_x
+    let residual: f64 = 0.0
+    let total: f64 = 0.0
+    for i in 0..xs.len() {
+        let error = ys[i] - (intercept + slope * xs[i])
+        let deviation = ys[i] - mean_y
+        residual += error * error
+        total += deviation * deviation
+    }
+    Fit { slope, r2: if total > MIN_VARIANCE { 1.0 - residual / total } else { 0.0 } }
+}
+
+priv fn count_rule(metric: CountMetric, config: AnomalyConfig) -> CountRule {
+    match metric {
+        .Fds => CountRule {
+            kind: .FdLeak, name: "fds", label: "FD", min_duration_ms: config.fd_leak_min_duration_ms,
+            min_increase: config.fd_leak_min_increase, max_drop: config.fd_leak_max_drop,
+        },
+        .Threads => CountRule {
+            kind: .ThreadLeak, name: "threads", label: "thread", min_duration_ms: config.thread_leak_min_duration_ms,
+            min_increase: config.thread_leak_min_increase, max_drop: config.thread_leak_max_drop,
+        },
+    }
+}
+
+priv fn count_value(row: procscope.core.model.TimedProcessSample, metric: CountMetric) -> u32 {
+    match metric {
+        .Fds => row.sample.fds,
+        .Threads => row.sample.threads,
+    }
+}
+
+/// Appends an event when a counter of one process only grows, up to the allowed drop per step.
+priv fn detect_count_leak(
+    series: [procscope.core.model.TimedProcessSample],
+    metric: CountMetric,
+    config: AnomalyConfig,
+    mut events: Vec<procscope.core.model.NewEvent>,
+) {
+    if series.len() < 2 { return }
+    let rule = count_rule(metric, config)
+    for i in 1..series.len() {
+        let drop = count_value(series[i - 1], metric).saturating_sub(count_value(series[i], metric))
+        if drop > rule.max_drop { return }
+    }
+
+    let last = series[series.len() - 1]
+    let start = count_value(series[0], metric)
+    let end = count_value(last, metric)
+    let increase = end.saturating_sub(start)
+    let duration_ms = last.t_ms - series[0].t_ms
+    if duration_ms < rule.min_duration_ms || increase < rule.min_increase { return }
+
+    let details = CountLeakDetails {
+        duration_ms, end, increase, max_drop: rule.max_drop, metric: rule.name.clone(), sample_count: series.len(), start,
+    }
+    events.push(procscope.core.model.NewEvent {
+        kind: rule.kind,
+        t_ms: last.t_ms,
+        pid: .Some(last.sample.pid),
+        process_name: .Some(last.sample.name.clone()),
+        message: "Suspected ${rule.label} leak: $start -> $end (+$increase) over ${seconds(duration_ms)} s",
+        value: .Some(end.to_f64()),
+        details: std.json.encode(details),
+    })
+}

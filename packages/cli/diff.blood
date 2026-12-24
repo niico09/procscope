@@ -1,0 +1,94 @@
+/// `procscope diff`: terminal comparison of two recorded runs.
+namespace procscope.cli
+
+priv const TABLE_HEADERS: [str; 10] = [
+    "Metric", "A p50", "A p95", "A max", "B p50", "B p95", "B max", "delta% p50", "delta% p95", "delta% max",
+]
+
+/// Prints the comparison of run `run_a` (the baseline) with run `run_b`.
+priv fn diff_runs(db: Option<str>, run_a: i64, run_b: i64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failure }
+{
+    let store = open_database(resolve_database(db)?)?
+    let loaded = try procscope.server.load_comparison(mut store, run_a, run_b)
+    procscope.store.Store.close(move store)
+    match loaded {
+        .Ok(comparison) => print(render_diff(comparison))?,
+        .Err(error) => fail store_failure(error),
+    }
+}
+
+priv fn render_diff(comparison: procscope.server.Comparison) -> str {
+    let a = comparison.a
+    let b = comparison.b
+    let table = render_table(comparison.table)
+    let text: str = "Diff run #${a.run.id} (${a.run.app}) vs run #${b.run.id} (${b.run.app})\n\n$table\n\nDetected peaks by kind (A / B):\n"
+    let kinds = procscope.core.stats.alert_kinds()
+    for index in 0..kinds.len() {
+        text.push("  ${pad_end(kinds[index].as_str(), 12)} ${a.peaks[index]} / ${b.peaks[index]}\n")
+    }
+    text
+}
+
+priv fn metric_label(metric: procscope.core.model.StatMetric) -> str {
+    match metric {
+        .RssBytes => "RAM RSS",
+        .PssBytes => "RAM PSS",
+        .CpuPct => "CPU %",
+        .GpuPct => "GPU %",
+        .VramBytes => "VRAM",
+        .PeakCount => "Peaks",
+    }
+}
+
+priv fn format_stat(metric: procscope.core.model.StatMetric, value: Option<f64>) -> str {
+    let number = value ?? std.f64.NAN
+    if !number.is_finite() { return "n/a" }
+    match metric {
+        .RssBytes | .PssBytes | .VramBytes => "${std.text.fmt_f64_fixed_ties_even(number / 1_048_576.0, 1)} MB",
+        .CpuPct | .GpuPct => "${std.text.fmt_f64_fixed_ties_even(number, 1)}%",
+        .PeakCount => std.text.fmt_f64_fixed_ties_even(number.round(), 0),
+    }
+}
+
+priv fn format_delta(value: Option<f64>) -> str {
+    let number = value ?? std.f64.NAN
+    if !number.is_finite() { return "n/a" }
+    let rounded = (number * 10.0).round() / 10.0
+    if rounded == 0.0 { return "0.0%" }
+    let sign = if rounded > 0.0 { "+" } else { "" }
+    "$sign${std.text.fmt_f64_fixed_ties_even(rounded, 1)}%"
+}
+
+priv fn row_cells(row: procscope.core.model.StatRow) -> Vec<str> {
+    [
+        metric_label(row.metric),
+        format_stat(row.metric, row.a.p50), format_stat(row.metric, row.a.p95), format_stat(row.metric, row.a.max),
+        format_stat(row.metric, row.b.p50), format_stat(row.metric, row.b.p95), format_stat(row.metric, row.b.max),
+        format_delta(row.delta_pct.p50), format_delta(row.delta_pct.p95), format_delta(row.delta_pct.max),
+    ]
+}
+
+/// The rows in metric order, whatever order they come in, as aligned columns.
+priv fn render_table(rows: Vec<procscope.core.model.StatRow>) -> str {
+    let table: Vec<Vec<str>> = [[header.clone() for header in TABLE_HEADERS]]
+    for metric in procscope.core.model.STAT_METRICS {
+        for row in rows { if row.metric == metric { table.push(row_cells(row)) } }
+    }
+    let widths: Vec<u64> = [0 for _ in TABLE_HEADERS]
+    for cells in table {
+        for index in 0..cells.len() { widths[index] = std.num.max(widths[index], cells[index].len) }
+    }
+    let rule = std.text.join([std.text.repeat("-", width) for width in widths], "-+-")
+    // The header is aligned to the left; in the body only the metric name is.
+    let header = std.text.join([pad_end(table[0][index], widths[index]) for index in 0..widths.len()], " | ")
+    let lines: Vec<str> = [header, rule]
+    for at in 1..table.len() {
+        let cells = [
+            if index == 0 { pad_end(table[at][index], widths[index]) } else { pad_start(table[at][index], widths[index]) }
+            for index in 0..widths.len()
+        ]
+        lines.push(std.text.join(cells, " | "))
+    }
+    std.text.join(lines, "\n")
+}

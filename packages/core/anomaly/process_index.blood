@@ -1,0 +1,68 @@
+/// Per-process series and the attribution of a spike to the process that caused it.
+namespace procscope.core.anomaly
+
+/// Half-open range of one process's samples inside `ProcessIndex.samples`.
+@derive(Copy)
+priv struct SeriesRange { start: u64, end: u64 }
+
+/// Process samples sorted by pid then time, with one range per pid in ascending pid order.
+priv struct ProcessIndex {
+    samples: Vec<procscope.core.model.TimedProcessSample>,
+    ranges: Vec<SeriesRange>,
+}
+
+/// Process whose metric grew the most at a spike tick.
+priv struct Responsible { pid: i32, name: str, increase: f64 }
+
+/// Builds the index from samples in any order; samples of one pid and tick keep their input order.
+priv fn index_processes(processes: Vec<procscope.core.model.TimedProcessSample>) -> ProcessIndex {
+    let samples = processes.clone()
+    samples.sort_by { a, b =>
+        if a.sample.pid == b.sample.pid { a.t_ms.cmp(b.t_ms) } else { a.sample.pid.cmp(b.sample.pid) }
+    }
+    let ranges: Vec<SeriesRange> = []
+    let start: u64 = 0
+    for i in 0..samples.len() {
+        let end = i + 1
+        if end == samples.len() || samples[end].sample.pid != samples[i].sample.pid {
+            ranges.push(SeriesRange { start, end })
+            start = end
+        }
+    }
+    ProcessIndex { samples, ranges }
+}
+
+/// First position in `range` whose sample is not earlier than `tick_ms`, or `range.end`.
+priv fn first_at_or_after(index: ProcessIndex, range: SeriesRange, tick_ms: u64) -> u64 {
+    let low = range.start
+    let high = range.end
+    while low < high {
+        let middle = low + (high - low) / 2
+        if index.samples[middle].t_ms < tick_ms { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Finds the pid with the largest positive increase of `metric` at `tick_ms` compared with that
+/// process's previous sample. Ties go to the smallest pid.
+priv fn find_responsible(index: ProcessIndex, tick_ms: u64, metric: SpikeMetric) -> Option<Responsible> {
+    let best: Option<u64> = .None
+    let best_increase: f64 = 0.0
+    for range in index.ranges {
+        let at = first_at_or_after(index, range, tick_ms)
+        if at == range.end || index.samples[at].t_ms != tick_ms { continue }
+        let .Some(current) = process_value(index.samples[at].sample, metric) else { continue }
+        // A process without a previous sample grows from zero, so a new child is attributed.
+        let previous = if at == range.start { 0.0 } else {
+            process_value(index.samples[at - 1].sample, metric) ?? 0.0
+        }
+        let increase = current - previous
+        if increase.is_finite() && increase > best_increase {
+            best = .Some(at)
+            best_increase = increase
+        }
+    }
+    let .Some(at) = best else { return .None }
+    let sample = index.samples[at].sample
+    .Some(Responsible { pid: sample.pid, name: sample.name.clone(), increase: best_increase })
+}

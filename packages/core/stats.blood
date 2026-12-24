@@ -1,0 +1,126 @@
+/// Summary statistics (`p50`, `p95`, `max` and delta %) shared by `diff` and `/api/compare`.
+///
+/// All functions are deterministic and pure. Missing (`.None`) and non-finite samples are ignored; an
+/// empty series produces `.None` for every statistic.
+///
+/// Percentiles use linear interpolation between the two closest sorted ranks: for `n` sorted finite
+/// values and a percentile `p` in `[0, 100]`, the fractional rank is `r = (p / 100) * (n - 1)`, and the
+/// result is `v[floor(r)] + (v[ceil(r)] - v[floor(r)]) * (r - floor(r))`. Thus `p = 0` is the minimum,
+/// `p = 100` is the maximum, and a single value returns that value for every percentile.
+namespace procscope.core.stats
+
+/// Maps the bits of `value` to an integer that sorts like IEEE 754 `totalOrder`.
+priv fn total_order_key(value: f64) -> i64 {
+    let bits = value.to_bits()
+    let magnitude_mask: u64 = if bits >> 63 == 1 { 0x7fff_ffff_ffff_ffff } else { 0 }
+    (bits ^ magnitude_mask).to_i64()
+}
+
+/// Sorts `values` ascending in IEEE 754 total order, so `-0.0` precedes `0.0` and NaN has a fixed place.
+pub fn sort_total(mut values: Vec<f64>) {
+    values.sort_by { a, b => total_order_key(a).cmp(total_order_key(b)) }
+}
+
+/// Computes a deterministic percentile with linear interpolation over the finite values in `values`.
+///
+/// `percentile` is clamped to `[0, 100]`; a NaN percentile or an empty (or all non-finite) input
+/// returns `.None`.
+pub fn percentile(values: [f64], percentile: f64) -> Option<f64> {
+    if percentile.is_nan() { return .None }
+    let sorted: Vec<f64> = [value for value in values if value.is_finite()]
+    if sorted.is_empty() { return .None }
+    sort_total(mut sorted)
+    let rank = (percentile.clamp(0.0, 100.0) / 100.0) * (sorted.len() - 1).to_f64()
+    let lower = rank.floor().to_u64()
+    let upper = rank.ceil().to_u64()
+    if lower == upper { return .Some(sorted[lower]) }
+    let fraction = rank - lower.to_f64()
+    .Some(sorted[lower] + (sorted[upper] - sorted[lower]) * fraction)
+}
+
+/// Computes `p50`, `p95` and `max` over a series column.
+pub fn series_stats(values: [Option<f64>]) -> procscope.core.model.SeriesStats {
+    let present: Vec<f64> = []
+    for value in values {
+        if value is .Some(number) { present.push(number) }
+    }
+    stats_from_values(present)
+}
+
+/// Computes `p50`, `p95` and `max` over an optional integer (byte count) column.
+pub fn series_stats_u64(values: [Option<u64>]) -> procscope.core.model.SeriesStats {
+    let present: Vec<f64> = []
+    for value in values {
+        if value is .Some(number) { present.push(number.to_f64()) }
+    }
+    stats_from_values(present)
+}
+
+/// Computes `p50`, `p95` and `max` over the finite values in `values`.
+pub fn stats_from_values(values: [f64]) -> procscope.core.model.SeriesStats {
+    // Rank 100 is exactly the greatest finite value in total order.
+    procscope.core.model.SeriesStats {
+        p50: percentile(values, 50.0),
+        p95: percentile(values, 95.0),
+        max: percentile(values, 100.0),
+    }
+}
+
+/// `(b - a) / a * 100`, or `.None` when either side is missing or not finite, or `a` is zero.
+priv fn delta_pct(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    let .Some(base) = a else { return .None }
+    let .Some(other) = b else { return .None }
+    if !base.is_finite() || !other.is_finite() || base == 0.0 { return .None }
+    .Some((other - base) / base * 100.0)
+}
+
+/// Builds one comparison row, deriving the change of each statistic.
+priv fn stat_row(
+    metric: procscope.core.model.StatMetric,
+    a: procscope.core.model.SeriesStats,
+    b: procscope.core.model.SeriesStats,
+) -> procscope.core.model.StatRow {
+    let delta = procscope.core.model.SeriesStats {
+        p50: delta_pct(a.p50, b.p50),
+        p95: delta_pct(a.p95, b.p95),
+        max: delta_pct(a.max, b.max),
+    }
+    procscope.core.model.StatRow { metric, a, b, delta_pct: delta }
+}
+
+/// Computes stats over per-kind peak counts.
+priv fn peak_stats(counts: [u64]) -> procscope.core.model.SeriesStats {
+    let values: Vec<f64> = [count.to_f64() for count in counts]
+    stats_from_values(values)
+}
+
+/// Builds the six comparison rows (`rss_bytes`, `pss_bytes`, `cpu_pct`, `gpu_pct`, `vram_bytes`,
+/// `peak_count`) in stable order.
+///
+/// `delta_pct` is `(b - a) / a * 100` for each statistic, or `.None` when the baseline `a` is `0`,
+/// `.None` (unavailable) or the value is not finite.
+pub fn compare_runs(
+    a: procscope.core.model.Series,
+    b: procscope.core.model.Series,
+    peaks_a: [u64],
+    peaks_b: [u64],
+) -> Vec<procscope.core.model.StatRow> {
+    [
+        stat_row(.RssBytes, series_stats_u64(a.rss_bytes), series_stats_u64(b.rss_bytes)),
+        stat_row(.PssBytes, series_stats_u64(a.pss_bytes), series_stats_u64(b.pss_bytes)),
+        stat_row(.CpuPct, series_stats(a.cpu_pct), series_stats(b.cpu_pct)),
+        stat_row(.GpuPct, series_stats(a.gpu_pct), series_stats(b.gpu_pct)),
+        stat_row(.VramBytes, series_stats_u64(a.vram_bytes), series_stats_u64(b.vram_bytes)),
+        stat_row(.PeakCount, peak_stats(peaks_a), peak_stats(peaks_b)),
+    ]
+}
+
+/// The event kinds that count as peaks, in display order.
+pub fn alert_kinds() -> Vec<procscope.core.model.EventKind> {
+    [kind for kind in procscope.core.model.EVENT_KINDS if kind.is_alert()]
+}
+
+/// How many of `events` there are for each kind of `alert_kinds`, in that order.
+pub fn peaks_by_kind(events: [procscope.core.model.Event]) -> Vec<u64> {
+    [[event.id for event in events if event.kind == kind].len() for kind in alert_kinds()]
+}

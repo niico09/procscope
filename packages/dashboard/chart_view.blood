@@ -1,0 +1,242 @@
+/// Paints a [[procscope.dashboard.chart_model.ChartModel]] and turns pointer input into gestures.
+namespace procscope.dashboard.chart_view
+
+/// Height of a chart, including its time axis.
+pub const CHART_H: f32 = 200.0
+priv const GUTTER_W: f32 = 74.0
+priv const RIGHT_PAD: f32 = 10.0
+priv const TOP_PAD: f32 = 8.0
+priv const AXIS_H: f32 = 24.0
+priv const TICK_LABEL_W: f32 = 64.0
+priv const TICK_LABEL_H: f32 = 14.0
+/// A canvas drops strokes past this many, so longer drawings span several canvases.
+priv const STROKES_PER_CANVAS: u64 = 256
+/// Side of the square that stands for an isolated sample.
+priv const DOT_PX: f64 = 4.0
+priv const AXIS_FONT_PT: f32 = 11.0
+
+/// A colored line in chart pixels.
+@derive(std.Eq, Copy)
+pub struct Stroke {
+    /// Geometry.
+    at: procscope.dashboard.chart.Segment
+    /// `0xRRGGBB`.
+    color: u32
+    /// Opacity.
+    alpha: f64
+    /// Width in pixels.
+    width: f64
+}
+
+/// A chart card of the given outer content width: title, plot and legend.
+///
+/// `markers` are drawn over the lines. Pointer input over the plot arrives as gestures.
+pub fn chart(
+    model: procscope.dashboard.chart_model.ChartModel, view: procscope.dashboard.chart.ChartView,
+    markers: [procscope.dashboard.chart_model.Marker], width: f32,
+    mut v: ui.View<procscope.dashboard.chart.Gesture>,
+) {
+    procscope.dashboard.widgets.label(mut v, "title", model.title, 13.0, ui.FACE_BOLD, procscope.dashboard.widgets.TEXT)
+    if model.unavailable is .Some(reason) { unavailable(mut v, reason); return }
+    let layout = procscope.dashboard.chart.layout(model.data, plot_width(width), plot_height(), view)
+    if layout is .Some(plot) { interactive_plot(model, view, plot, markers, width, mut v) }
+    else { v.spacer("plot", .Fill, .Fixed { pt: CHART_H }) }
+    legend(model, width, mut v)
+}
+
+/// Everything that stays put while the pointer moves: grid, lines and markers, back to front.
+pub fn strokes(
+    model: procscope.dashboard.chart_model.ChartModel, plot: procscope.dashboard.chart.Plot,
+    markers: [procscope.dashboard.chart_model.Marker],
+) -> Vec<Stroke> {
+    let out: Vec<Stroke> = []
+    let grid = procscope.dashboard.widgets.BORDER
+    for t in procscope.dashboard.chart.ticks(plot.x, 1.0) { out.push(vertical(plot, plot.x_px(t), grid, 1.0)) }
+    for value in value_ticks(model, plot) {
+        let y = plot.y_px(value)
+        let at = procscope.dashboard.chart.Segment { x0: 0.0, y0: y, x1: plot.w, y1: y }
+        out.push(Stroke { at, color: grid, alpha: 1.0, width: 1.0 })
+    }
+    for i in 0..model.lines.len() {
+        let line = model.lines[i]
+        for segment in procscope.dashboard.chart.segments(model.data.x, model.data.columns[i], plot) {
+            let is_dot = segment.x0 == segment.x1 && segment.y0 == segment.y1
+            let at = if is_dot { dot(segment) } else { segment }
+            let width = if is_dot { DOT_PX.max(line.width) } else { line.width }
+            out.push(Stroke { at, color: line.color, alpha: line.alpha, width })
+        }
+    }
+    for marker in markers {
+        let x = plot.x_px(marker.t_ms.to_f64())
+        if x >= 0.0 && x <= plot.w { out.push(vertical(plot, x, marker.color, 1.0)) }
+    }
+    out
+}
+
+/// Horizontal offset of `t_ms` inside the plot of an unzoomed chart `width` points wide.
+pub fn time_x(model: procscope.dashboard.chart_model.ChartModel, width: f32, t_ms: u64) -> Option<f32> {
+    let whole = procscope.dashboard.chart.ChartView {}
+    let .Some(plot) = procscope.dashboard.chart.layout(model.data, plot_width(width), plot_height(), whole) else { return .None }
+    .Some(GUTTER_W + plot.x_px(t_ms.to_f64()).to_f32())
+}
+
+priv fn plot_width(width: f32) -> f64 { (width - GUTTER_W - RIGHT_PAD).to_f64() }
+priv fn plot_height() -> f64 { (CHART_H - TOP_PAD - AXIS_H).to_f64() }
+
+priv fn value_ticks(
+    model: procscope.dashboard.chart_model.ChartModel, plot: procscope.dashboard.chart.Plot,
+) -> Vec<f64> {
+    procscope.dashboard.chart.ticks(plot.y, procscope.dashboard.chart.tick_unit(model.axis, plot.y))
+}
+
+priv fn vertical(plot: procscope.dashboard.chart.Plot, x: f64, color: u32, alpha: f64) -> Stroke {
+    let at = procscope.dashboard.chart.Segment { x0: x, y0: 0.0, x1: x, y1: plot.h }
+    Stroke { at, color, alpha, width: 1.0 }
+}
+
+priv fn dot(point: procscope.dashboard.chart.Segment) -> procscope.dashboard.chart.Segment {
+    procscope.dashboard.chart.Segment { x0: point.x0 - DOT_PX / 2.0, y0: point.y0, x1: point.x0 + DOT_PX / 2.0, y1: point.y0 }
+}
+
+/// The plot in two layers, so that moving the pointer repaints only the cursor.
+priv fn interactive_plot(
+    model: procscope.dashboard.chart_model.ChartModel, view: procscope.dashboard.chart.ChartView,
+    plot: procscope.dashboard.chart.Plot, markers: [procscope.dashboard.chart_model.Marker], width: f32,
+    mut v: ui.View<procscope.dashboard.chart.Gesture>,
+) {
+    let size = ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: CHART_H } }
+    v.stack("plot", size) { mut v =>
+        v.col_rev("static", static_revision(model, plot, markers), size) { mut v =>
+            v.stack("layers", size) { mut v =>
+                axis_labels(model, plot, mut v)
+                paint_strokes(strokes(model, plot, markers), width, mut v)
+            }
+        }
+        cursor(view, plot, width, mut v)
+    }
+    v.describe(0u8, model.title)
+    v.on_input { move event => gesture(event, plot) }
+}
+
+/// Changes whenever the static layer would look different.
+priv fn static_revision(
+    model: procscope.dashboard.chart_model.ChartModel, plot: procscope.dashboard.chart.Plot,
+    markers: [procscope.dashboard.chart_model.Marker],
+) -> u64 {
+    let revision = model.fingerprint
+    for edge in [plot.w, plot.x.min, plot.x.max] { revision = procscope.dashboard.chart_model.mix(revision, edge.to_bits()) }
+    for marker in markers { revision = procscope.dashboard.chart_model.mix(revision, marker.t_ms) }
+    revision
+}
+
+/// The gesture an input event stands for. Events outside the plot, such as over an axis, use the
+/// nearest edge, and a wheel is left to the page.
+pub fn gesture(event: ui.InputEvent, plot: procscope.dashboard.chart.Plot) -> ui.Reply<procscope.dashboard.chart.Gesture> {
+    let x = (event.x - GUTTER_W).to_f64().max(0.0).min(plot.w)
+    let t_ms = plot.time_at(x)
+    match event.kind {
+        .Down { button, clicks } => if button != ui.Button.Left { .Pass }
+            else if clicks >= 2u32 { .Send(.Reset) } else { .Send(.Press { t_ms }) }
+        .Move => .Send(.Hover { t_ms })
+        .Up { button } => if button == ui.Button.Left { .Send(.Release { t_ms, ms_per_px: plot.ms_per_px() }) } else { .Pass }
+        .Leave | .Cancel => .Send(.Leave)
+        _ => .Pass
+    }
+}
+
+priv fn axis_labels(
+    model: procscope.dashboard.chart_model.ChartModel, plot: procscope.dashboard.chart.Plot,
+    mut v: ui.View<procscope.dashboard.chart.Gesture>,
+) {
+    let color = procscope.dashboard.widgets.ink(procscope.dashboard.widgets.MUTED)
+    let centered = ui.Font.aligned(AXIS_FONT_PT, ui.FACE_REGULAR, .Center)
+    let right = ui.Font.aligned(AXIS_FONT_PT, ui.FACE_REGULAR, .Right)
+    for t in procscope.dashboard.chart.ticks(plot.x, 1.0) {
+        let x = GUTTER_W + plot.x_px(t).to_f32()
+        let at = ui.Rect.new(x - TICK_LABEL_W / 2.0, CHART_H - AXIS_H + 6.0, TICK_LABEL_W, TICK_LABEL_H)
+        let _ = v.paint_text(procscope.dashboard.chart.time_label(t), ui.PaintText { at, color, font: centered })
+    }
+    for value in value_ticks(model, plot) {
+        let y = TOP_PAD + plot.y_px(value).to_f32()
+        let at = ui.Rect.new(0.0, y - TICK_LABEL_H / 2.0, GUTTER_W - 8.0, TICK_LABEL_H)
+        let content = procscope.dashboard.compare.metric_value(model.axis.stat(), .Some(value))
+        let _ = v.paint_text(content, ui.PaintText { at, color, font: right })
+    }
+}
+
+priv fn paint_strokes(all: Vec<Stroke>, width: f32, mut v: ui.View<procscope.dashboard.chart.Gesture>) {
+    let start: u64 = 0
+    while start < all.len() {
+        let end = std.num.min<u64>(start + STROKES_PER_CANVAS, all.len())
+        v.canvas_static("strokes$start", ui.Size { w: width, h: CHART_H }) { mut c =>
+            for i in start..end { paint_stroke(mut c, all[i]) }
+        }
+        start = end
+    }
+}
+
+priv fn paint_stroke(mut c: ui.canvas.Ctx, stroke: Stroke) {
+    let ink = ui.Color.from_rgb(stroke.color, stroke.alpha.to_f32())
+    c.line(
+        ui.canvas.Pt.new(GUTTER_W + stroke.at.x0.to_f32(), TOP_PAD + stroke.at.y0.to_f32()),
+        ui.canvas.Pt.new(GUTTER_W + stroke.at.x1.to_f32(), TOP_PAD + stroke.at.y1.to_f32()),
+        ui.canvas.StrokeStyle { ink, width: stroke.width.to_f32() },
+    )
+}
+
+/// The cursor line and the window being dragged.
+priv fn cursor(
+    view: procscope.dashboard.chart.ChartView, plot: procscope.dashboard.chart.Plot, width: f32,
+    mut v: ui.View<procscope.dashboard.chart.Gesture>,
+) {
+    v.stack("cursor", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: CHART_H } }) { mut v =>
+        v.decorative()
+        if view.selection() is .Some(window) {
+            let from = plot.x_px(window.min).max(0.0).to_f32()
+            let to = plot.x_px(window.max).min(plot.w).to_f32()
+            let at = ui.Rect.new(GUTTER_W + from, TOP_PAD, (to - from).max(0.0), plot.h.to_f32())
+            let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.from_rgb(procscope.dashboard.widgets.ACCENT, 0.2) })
+        }
+        let .Some(t_ms) = view.cursor else { return }
+        let x = plot.x_px(t_ms)
+        if x < 0.0 || x > plot.w { return }
+        let at = ui.Rect.new(GUTTER_W + x.to_f32(), TOP_PAD, 1.0, plot.h.to_f32())
+        let _ = v.paint_rect(ui.PaintRect { at, fill: procscope.dashboard.widgets.ink(procscope.dashboard.widgets.MUTED) })
+    }
+}
+
+priv fn legend(
+    model: procscope.dashboard.chart_model.ChartModel, width: f32, mut v: ui.View<procscope.dashboard.chart.Gesture>,
+) {
+    let widths: Vec<f32> = [procscope.dashboard.widgets.text_width(line.label, 11.0) + 15.0 for line in model.lines]
+    v.col("legend", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        let rows = procscope.dashboard.widgets.wrap(widths, 12.0, width)
+        for n in 0..rows.len() {
+            v.row_ix(n, ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                for i in rows[n].0..rows[n].1 { legend_item(i, model.lines[i], mut v) }
+            }
+        }
+    }
+}
+
+priv fn legend_item(
+    index: u64, line: procscope.dashboard.chart_model.Line, mut v: ui.View<procscope.dashboard.chart.Gesture>,
+) {
+    v.row("line$index", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+        let swatch = v.style(ui.Style { bg: .Some(procscope.dashboard.widgets.ink(line.color)), radius: 2.0 })
+        v.rect("swatch", ui.Box { style: swatch, w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 } })
+        let face = if line.highlighted { ui.FACE_BOLD } else { ui.FACE_REGULAR }
+        let color = if line.highlighted { procscope.dashboard.widgets.TEXT } else { procscope.dashboard.widgets.MUTED }
+        procscope.dashboard.widgets.label(mut v, "label", line.label, 11.0, face, color)
+    }
+}
+
+priv fn unavailable(mut v: ui.View<procscope.dashboard.chart.Gesture>, reason: str) {
+    let style = v.style(ui.Style {
+        bg: .Some(procscope.dashboard.widgets.ink(procscope.dashboard.widgets.SURFACE_2)), radius: 6.0, border_w: 1.0
+        border: .Some(procscope.dashboard.widgets.ink(procscope.dashboard.widgets.BORDER))
+    })
+    v.col("unavailable", ui.Box { style, w: .Fill, h: .Fixed { pt: 120.0 }, align: .Center, justify: .Center }) { mut v =>
+        procscope.dashboard.widgets.label(mut v, "reason", reason, 13.0, ui.FACE_REGULAR, procscope.dashboard.widgets.MUTED)
+    }
+}

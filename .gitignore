@@ -1,14 +1,8 @@
-# Rust
+# Build output, also of the former Rust and TypeScript versions
+/procscope
 target/
-**/*.rs.bk
-
-# Node / dashboard
 node_modules/
 dist/
-.vite/
-*.tsbuildinfo
-pnpm-debug.log*
-npm-debug.log*
 
 # SQLite databases
 *.db
@@ -38,3 +32,6 @@ Thumbs.db
 *~
 .idea/
 .vscode/
+
+# Blood
+.blood/

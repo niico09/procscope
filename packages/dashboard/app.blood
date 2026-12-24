@@ -1,0 +1,174 @@
+/// The application shell: routing, request bookkeeping and dispatch to the current page.
+///
+/// The shell performs no I/O. It turns the commands of a page into [[procscope.dashboard.host]]
+/// messages and routes every answer back to the page that asked, dropping those whose page is gone.
+namespace procscope.dashboard.app
+
+/// The mounted page.
+pub enum Page {
+    /// The session list.
+    Sessions(procscope.dashboard.sessions.SessionsPage),
+    /// One run.
+    Detail(procscope.dashboard.detail.DetailPage),
+    /// Two runs.
+    Compare(procscope.dashboard.comparator.ComparePage),
+    /// No page: the location is not known yet, or the mounted page is being updated.
+    Vacant,
+}
+
+/// Something the mounted page has to react to.
+priv enum PageEvent {
+    /// The user acted on it.
+    Acted { msg: Msg },
+    /// One of its requests ended.
+    Loaded { load: procscope.dashboard.command.Load, outcome: procscope.dashboard.command.Outcome },
+}
+
+/// User actions.
+pub enum Msg {
+    /// A navigation link.
+    Go { route: procscope.dashboard.router.Route },
+    /// An action on the session list.
+    Sessions(procscope.dashboard.sessions.Msg),
+    /// An action on the session detail.
+    Detail(procscope.dashboard.detail.Msg),
+    /// An action on the comparator.
+    Compare(procscope.dashboard.comparator.Msg),
+}
+
+/// A request in flight.
+@derive(std.Eq, Copy)
+priv struct Pending { id: u64, load: procscope.dashboard.command.Load }
+
+/// The whole application state.
+pub struct App {
+    /// The mounted page.
+    page: Page
+    /// The viewer's time zone.
+    zone: procscope.dashboard.filters.Zone
+    priv hash: str
+    priv pending: Vec<Pending>
+    priv next_id: u64
+    priv outbox: Vec<procscope.dashboard.host.Outbound>
+}
+
+/// An application showing the page of `hash`, with its requests waiting in the outbox.
+pub fn App.open(hash: str) -> App {
+    let app = App.idle()
+    app.show(hash)
+    app
+}
+
+/// An application with no page, waiting for the host to deliver the first location.
+pub fn App.idle() -> App {
+    App { page: .Vacant, zone: procscope.dashboard.filters.Zone {}, hash: "", pending: [], next_id: 1, outbox: [] }
+}
+
+/// The current route.
+pub fn App.route(app: App) -> procscope.dashboard.router.Route { procscope.dashboard.router.parse(app.hash) }
+
+/// Applies a message from the host.
+pub fn App.receive(mut app: App, move message: procscope.dashboard.host.Inbound) {
+    match move message {
+        .Hash { hash } => app.show(hash)
+        .Zone { changes } => app.zone = procscope.dashboard.filters.Zone { changes }
+        .Response { id, status, body } => {
+            app.settle(id, .Answered { reply: procscope.dashboard.api.Reply { status, body } })
+        }
+        .Failure { id, message: reason } => app.settle(id, .Broken { message: reason })
+    }
+}
+
+/// Applies a user action; an action on a page that is no longer mounted is dropped.
+pub fn App.update(mut app: App, move msg: Msg) {
+    if msg is .Go { route } { app.navigate(route) } else { app.dispatch(.Acted { msg }) }
+}
+
+/// Removes and returns the messages waiting for the host, oldest first.
+pub fn App.take_outbox(mut app: App) -> Vec<procscope.dashboard.host.Outbound> {
+    std.mem.take(mut app.outbox)
+}
+
+/// Mounts the page of `hash`, abandoning the requests of the previous one.
+priv fn App.show(mut app: App, hash: str) {
+    for request in app.pending { app.outbox.push(.Cancel { id: request.id }) }
+    app.pending.clear()
+    app.hash = hash.clone()
+    let (page, commands): (Page, Vec<procscope.dashboard.command.Command>) = match procscope.dashboard.router.parse(hash) {
+        .Sessions => { let (page, commands) = procscope.dashboard.sessions.SessionsPage.open(); (.Sessions(page), commands) }
+        .Detail { run_id } => { let (page, commands) = procscope.dashboard.detail.DetailPage.open(run_id); (.Detail(page), commands) }
+        .Compare { a, b } => { let (page, commands) = procscope.dashboard.comparator.ComparePage.open(a, b); (.Compare(page), commands) }
+    }
+    app.page = page
+    app.run(move commands)
+}
+
+/// Hands an outcome to the page that requested it; an unknown id belongs to an abandoned page.
+priv fn App.settle(mut app: App, id: u64, move outcome: procscope.dashboard.command.Outcome) {
+    let found: Option<procscope.dashboard.command.Load> = .None
+    for request in app.pending { if request.id == id { found = .Some(request.load) } }
+    let .Some(load) = found else { return }
+    app.pending = [request for request in app.pending if request.id != id]
+
+    app.dispatch(.Loaded { load, outcome })
+}
+
+priv fn App.dispatch(mut app: App, move event: PageEvent) {
+    let (page, commands) = react(std.mem.replace<Page>(mut app.page, .Vacant), move event)
+    app.page = page
+    app.run(move commands)
+}
+
+/// The page after `event`, and what it asks for in return.
+priv fn react(move page: Page, move event: PageEvent) -> (Page, Vec<procscope.dashboard.command.Command>) {
+    match move page {
+        .Sessions(held) => {
+            let sessions = move held
+            let commands: Vec<procscope.dashboard.command.Command> = match move event {
+                .Loaded { outcome, .. } => { sessions.loaded(outcome); [] }
+                .Acted { msg: .Sessions(msg) } => sessions.update(move msg)
+                .Acted { .. } => []
+            }
+            (.Sessions(sessions), commands)
+        }
+        .Detail(held) => {
+            let detail = move held
+            let commands: Vec<procscope.dashboard.command.Command> = match move event {
+                .Loaded { load, outcome } => { detail.loaded(load, outcome); [] }
+                .Acted { msg: .Detail(msg) } => detail.update(move msg)
+                .Acted { .. } => []
+            }
+            (.Detail(detail), commands)
+        }
+        .Compare(held) => {
+            let comparator = move held
+            let commands: Vec<procscope.dashboard.command.Command> = match move event {
+                .Loaded { load, outcome } => comparator.loaded(load, outcome)
+                .Acted { msg: .Compare(msg) } => comparator.update(move msg)
+                .Acted { .. } => []
+            }
+            (.Compare(comparator), commands)
+        }
+        .Vacant => (.Vacant, [])
+    }
+}
+
+priv fn App.run(mut app: App, move commands: Vec<procscope.dashboard.command.Command>) {
+    for command in commands {
+        match command {
+            .Fetch { load, endpoint } => {
+                let id = app.next_id
+                app.next_id += 1
+                app.pending.push(Pending { id, load })
+                app.outbox.push(.Fetch { id, url: endpoint.url() })
+            }
+            .Navigate { route } => app.navigate(route)
+        }
+    }
+}
+
+/// Asks the host for another location; the page changes when the host reports it.
+priv fn App.navigate(mut app: App, route: procscope.dashboard.router.Route) {
+    let hash = route.to_hash()
+    if hash != app.hash { app.outbox.push(.Navigate { hash }) }
+}

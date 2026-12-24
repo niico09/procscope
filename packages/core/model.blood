@@ -1,0 +1,418 @@
+/// Domain types shared by the collector, storage, anomaly engine and CLI.
+///
+/// Field names and enum spellings are the JSON and SQLite contract: renaming one is a breaking
+/// change for recorded databases, exports and the dashboard.
+namespace procscope.core.model
+
+/// Metrics collected for a single process on one sampling tick.
+@derive(std.Json, std.Eq)
+pub struct ProcessSample {
+    /// Process identifier.
+    pid: i32,
+    /// Parent process identifier reported by `/proc/<pid>/stat`.
+    ppid: i32,
+    /// Short process name (`comm`), which may contain spaces and parentheses.
+    name: str,
+    /// Full command line joined with spaces (empty for kernel threads and zombies).
+    cmdline: str,
+    /// CPU usage percentage consistent with `top` (100% is one core).
+    cpu_pct: f64,
+    /// Resident set size in bytes.
+    rss_bytes: u64,
+    /// Proportional set size in bytes, falling back to RSS when unavailable.
+    pss_bytes: u64,
+    /// Number of threads.
+    threads: u32,
+    /// Number of open file descriptors.
+    fds: u32,
+    /// GPU utilization percentage, when a GPU backend reports it.
+    gpu_pct: Option<f64>,
+    /// VRAM used in bytes, when a GPU backend reports it.
+    vram_bytes: Option<u64>,
+}
+
+/// Aggregated metrics for the whole process tree on one sampling tick.
+@derive(std.Json, std.Eq, Copy)
+pub struct TreeSample {
+    /// Milliseconds relative to the run start.
+    t_ms: u64,
+    /// Total resident set size in bytes.
+    rss_bytes: u64,
+    /// Total proportional set size in bytes.
+    pss_bytes: u64,
+    /// Total CPU usage percentage across the tree.
+    cpu_pct: f64,
+    /// Total GPU utilization percentage, when available.
+    gpu_pct: Option<f64>,
+    /// Total VRAM used in bytes, when available.
+    vram_bytes: Option<u64>,
+    /// Total number of threads in the tree.
+    threads: u64,
+    /// Total number of open file descriptors in the tree.
+    fds: u64,
+}
+
+/// Process tree membership change detected between two scans.
+@derive(std.Json, std.Eq)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum ProcessEvent {
+    /// A process entered the tracked tree; `ppid` is its parent at spawn time.
+    Spawn { pid: i32, ppid: i32, name: str },
+    /// A tracked process disappeared or exited; `name` is the last one seen.
+    Exit { pid: i32, name: str },
+}
+
+/// Whether a run launched its target or attached to an existing process.
+@derive(std.Json, std.Eq, Copy)
+@std.Json(rename_all: "snake_case")
+pub enum RunMode { Run, Attach }
+
+/// Every supported run mode.
+pub const RUN_MODES: [RunMode; 2] = [RunMode.Run, RunMode.Attach]
+
+/// String stored in SQLite and exposed by the JSON contract.
+pub fn RunMode.as_str(mode: RunMode) -> str {
+    match mode {
+        .Run => "run",
+        .Attach => "attach",
+    }
+}
+
+/// Parses the stored representation of a run mode.
+pub fn RunMode.parse(value: str) -> Option<RunMode> {
+    for mode in RUN_MODES {
+        if mode.as_str() == value { return .Some(mode) }
+    }
+    .None
+}
+
+/// Metadata describing a recorded or live run.
+@derive(std.Json, std.Eq)
+pub struct RunMeta {
+    /// Database identifier, absent until the run is persisted.
+    id: Option<i64>,
+    /// Application name (executable basename or attached process name).
+    app: str,
+    /// Command and arguments used to launch or identify the target.
+    command: Vec<str>,
+    /// Optional user-provided label.
+    tag: Option<str>,
+    /// Git branch at run start, when available.
+    git_branch: Option<str>,
+    /// Git commit at run start, when available.
+    git_commit: Option<str>,
+    /// Launch or attach mode.
+    mode: RunMode,
+    /// Sampling interval in milliseconds.
+    interval_ms: u64,
+    /// Unix epoch milliseconds when the run started.
+    started_at_ms: u64,
+    /// Unix epoch milliseconds when the run ended.
+    ended_at_ms: Option<u64>,
+    /// Target exit code, when the run launched the target and it exited.
+    exit_code: Option<i32>,
+}
+
+/// Summary row returned by run lists and details.
+@derive(std.Json, std.Eq)
+pub struct RunSummary {
+    /// Database identifier.
+    id: i64,
+    /// Application name (executable basename or attached process name).
+    app: str,
+    /// Command and arguments used to launch or identify the target.
+    command: Vec<str>,
+    /// Optional user-provided label.
+    tag: Option<str>,
+    /// Git branch at run start, when available.
+    git_branch: Option<str>,
+    /// Git commit at run start, when available.
+    git_commit: Option<str>,
+    /// Launch or attach mode.
+    mode: RunMode,
+    /// Sampling interval in milliseconds.
+    interval_ms: u64,
+    /// Unix epoch milliseconds when the run started.
+    started_at_ms: u64,
+    /// Unix epoch milliseconds when the run ended.
+    ended_at_ms: Option<u64>,
+    /// Target exit code, when available.
+    exit_code: Option<i32>,
+    /// Maximum tree RSS in bytes across all samples.
+    max_rss_bytes: Option<u64>,
+    /// Maximum tree PSS in bytes across all samples.
+    max_pss_bytes: Option<u64>,
+    /// Maximum tree CPU percentage across all samples.
+    max_cpu_pct: Option<f64>,
+    /// Maximum tree GPU percentage across all samples.
+    max_gpu_pct: Option<f64>,
+    /// Maximum tree VRAM in bytes across all samples.
+    max_vram_bytes: Option<u64>,
+    /// Number of events of kind `spike_*` or `*_leak`.
+    alert_count: u64,
+}
+
+/// Aggregated metadata for a process observed during a run.
+@derive(std.Json, std.Eq)
+pub struct ProcessInfo {
+    /// Process identifier.
+    pid: i32,
+    /// Parent process identifier last observed.
+    ppid: i32,
+    /// Short process name last observed.
+    name: str,
+    /// Command line last observed.
+    cmdline: str,
+    /// First sample timestamp relative to run start.
+    first_seen_ms: u64,
+    /// Last sample timestamp relative to run start.
+    last_seen_ms: u64,
+    /// Whether an `exit` event was recorded for this process.
+    exited: bool,
+}
+
+/// Time series with one value per observed tick; unavailable metrics are `.None`.
+@derive(std.Json, std.Eq)
+pub struct Series {
+    /// Milliseconds relative to run start.
+    t_ms: Vec<u64>,
+    /// Resident set size in bytes.
+    rss_bytes: Vec<Option<u64>>,
+    /// Proportional set size in bytes.
+    pss_bytes: Vec<Option<u64>>,
+    /// CPU percentage.
+    cpu_pct: Vec<Option<f64>>,
+    /// GPU utilization percentage.
+    gpu_pct: Vec<Option<f64>>,
+    /// VRAM used in bytes.
+    vram_bytes: Vec<Option<u64>>,
+    /// Thread count.
+    threads: Vec<Option<u64>>,
+    /// Open file descriptor count.
+    fds: Vec<Option<u64>>,
+}
+
+/// A series without rows.
+pub fn Series.new() -> Series {
+    Series { t_ms: [], rss_bytes: [], pss_bytes: [], cpu_pct: [], gpu_pct: [], vram_bytes: [], threads: [], fds: [] }
+}
+
+/// Appends one observed row, keeping every column the same length.
+pub fn Series.push_row(mut series: Series, row: TreeSample) {
+    series.t_ms.push(row.t_ms)
+    series.rss_bytes.push(.Some(row.rss_bytes))
+    series.pss_bytes.push(.Some(row.pss_bytes))
+    series.cpu_pct.push(.Some(row.cpu_pct))
+    series.gpu_pct.push(row.gpu_pct)
+    series.vram_bytes.push(row.vram_bytes)
+    series.threads.push(.Some(row.threads))
+    series.fds.push(.Some(row.fds))
+}
+
+/// Time series for one process of a run.
+@derive(std.Json, std.Eq)
+pub struct ProcessSeries {
+    /// Process identifier.
+    pid: i32,
+    /// Process name last observed.
+    name: str,
+    /// Per-process metrics.
+    series: Series,
+}
+
+/// Kinds of events stored for a run.
+@derive(std.Json, std.Eq, std.Hash, Copy)
+@std.Json(rename_all: "snake_case")
+pub enum EventKind { SpikeRam, SpikeCpu, SpikeGpu, MemoryLeak, FdLeak, ThreadLeak, Mark, Spawn, Exit }
+
+/// Every event kind, in declaration order.
+pub const EVENT_KINDS: [EventKind; 9] = [
+    EventKind.SpikeRam, EventKind.SpikeCpu, EventKind.SpikeGpu, EventKind.MemoryLeak, EventKind.FdLeak,
+    EventKind.ThreadLeak, EventKind.Mark, EventKind.Spawn, EventKind.Exit,
+]
+
+/// String stored in SQLite and exposed by the JSON contract.
+pub fn EventKind.as_str(kind: EventKind) -> str {
+    match kind {
+        .SpikeRam => "spike_ram",
+        .SpikeCpu => "spike_cpu",
+        .SpikeGpu => "spike_gpu",
+        .MemoryLeak => "memory_leak",
+        .FdLeak => "fd_leak",
+        .ThreadLeak => "thread_leak",
+        .Mark => "mark",
+        .Spawn => "spawn",
+        .Exit => "exit",
+    }
+}
+
+/// Parses the stored representation of an event kind.
+pub fn EventKind.parse(value: str) -> Option<EventKind> {
+    for kind in EVENT_KINDS {
+        if kind.as_str() == value { return .Some(kind) }
+    }
+    .None
+}
+
+/// Whether this event contributes to `RunSummary.alert_count`.
+pub fn EventKind.is_alert(kind: EventKind) -> bool {
+    match kind {
+        .SpikeRam | .SpikeCpu | .SpikeGpu | .MemoryLeak | .FdLeak | .ThreadLeak => true,
+        .Mark | .Spawn | .Exit => false,
+    }
+}
+
+/// Stored event belonging to a run.
+@derive(std.Json)
+pub struct Event {
+    /// Database identifier.
+    id: i64,
+    /// Event kind.
+    kind: EventKind,
+    /// Milliseconds relative to run start.
+    t_ms: u64,
+    /// Related process identifier, when applicable.
+    pid: Option<i32>,
+    /// Related process name, when applicable.
+    process_name: Option<str>,
+    /// Human-readable description.
+    message: str,
+    /// Optional numeric value (for example a slope or peak).
+    value: Option<f64>,
+    /// Structured details, as JSON object text embedded verbatim.
+    @std.Json(raw: true)
+    details: str,
+}
+
+/// Event to insert; the database assigns its identifier.
+@derive(std.Json)
+pub struct NewEvent {
+    /// Event kind.
+    kind: EventKind,
+    /// Milliseconds relative to run start.
+    t_ms: u64,
+    /// Related process identifier, when applicable.
+    pid: Option<i32> = .None,
+    /// Related process name, when applicable.
+    process_name: Option<str> = .None,
+    /// Human-readable description.
+    message: str,
+    /// Optional numeric value (for example a slope or peak).
+    value: Option<f64> = .None,
+    /// Structured details, as JSON object text embedded verbatim.
+    @std.Json(raw: true)
+    details: str = "{}",
+}
+
+/// Output stream of a captured log line.
+@derive(std.Json, std.Eq, Copy)
+@std.Json(rename_all: "snake_case")
+pub enum LogStream { Stdout, Stderr }
+
+/// Every supported log stream.
+pub const LOG_STREAMS: [LogStream; 2] = [LogStream.Stdout, LogStream.Stderr]
+
+/// String stored in SQLite and exposed by the JSON contract.
+pub fn LogStream.as_str(stream: LogStream) -> str {
+    match stream {
+        .Stdout => "stdout",
+        .Stderr => "stderr",
+    }
+}
+
+/// Parses the stored representation of a log stream.
+pub fn LogStream.parse(value: str) -> Option<LogStream> {
+    for stream in LOG_STREAMS {
+        if stream.as_str() == value { return .Some(stream) }
+    }
+    .None
+}
+
+/// Captured log line with its timestamp relative to run start.
+@derive(std.Json, std.Eq)
+pub struct LogLine {
+    /// Milliseconds relative to run start.
+    t_ms: u64,
+    /// Output stream.
+    stream: LogStream,
+    /// Process that wrote the line, when known.
+    pid: Option<i32>,
+    /// Line text without the trailing newline.
+    line: str,
+}
+
+/// Row key of the p50/p95/max comparison table.
+@derive(std.Json, std.Eq, Copy)
+@std.Json(rename_all: "snake_case")
+pub enum StatMetric { RssBytes, PssBytes, CpuPct, GpuPct, VramBytes, PeakCount }
+
+/// Every metric row, in the stable table order.
+pub const STAT_METRICS: [StatMetric; 6] = [
+    StatMetric.RssBytes, StatMetric.PssBytes, StatMetric.CpuPct, StatMetric.GpuPct, StatMetric.VramBytes,
+    StatMetric.PeakCount,
+]
+
+/// String used in JSON payloads.
+pub fn StatMetric.as_str(metric: StatMetric) -> str {
+    match metric {
+        .RssBytes => "rss_bytes",
+        .PssBytes => "pss_bytes",
+        .CpuPct => "cpu_pct",
+        .GpuPct => "gpu_pct",
+        .VramBytes => "vram_bytes",
+        .PeakCount => "peak_count",
+    }
+}
+
+/// Parses the JSON representation of a metric row key.
+pub fn StatMetric.parse(value: str) -> Option<StatMetric> {
+    for metric in STAT_METRICS {
+        if metric.as_str() == value { return .Some(metric) }
+    }
+    .None
+}
+
+/// Summary statistics for one column of a run; `.None` when it has no values.
+@derive(std.Json, std.Eq, Copy)
+pub struct SeriesStats {
+    /// Median (50th percentile).
+    p50: Option<f64> = .None,
+    /// 95th percentile.
+    p95: Option<f64> = .None,
+    /// Maximum observed value.
+    max: Option<f64> = .None,
+}
+
+/// One row of the run A vs. run B comparison table.
+@derive(std.Json, std.Eq, Copy)
+pub struct StatRow {
+    /// Metric represented by this row.
+    metric: StatMetric,
+    /// Run A statistics.
+    a: SeriesStats,
+    /// Run B statistics.
+    b: SeriesStats,
+    /// Percentage change `(b - a) / a * 100` for each statistic.
+    delta_pct: SeriesStats,
+}
+
+/// A [[ProcessSample]] paired with the tick it was collected at.
+@derive(std.Json, std.Eq)
+pub struct TimedProcessSample {
+    /// Milliseconds relative to the run start.
+    t_ms: u64,
+    /// Metrics of the process on this tick.
+    @std.Json(flatten: true)
+    sample: ProcessSample,
+}
+
+/// All series fed to the anomaly engine.
+@derive(std.Json, std.Eq)
+pub struct AnalysisInput {
+    /// Tree totals per tick.
+    tree: Vec<TreeSample>,
+    /// Per-process samples with their tick timestamps.
+    processes: Vec<TimedProcessSample>,
+    /// Captured application logs, used for spike correlation windows.
+    logs: Vec<LogLine>,
+}

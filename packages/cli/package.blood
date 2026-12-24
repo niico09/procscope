@@ -1,0 +1,14 @@
+Package {
+    name: "procscope.cli"
+    entry: "procscope.cli.main"
+    deps: [
+        Dep { name: "procscope.core" }
+        Dep { name: "procscope.proc" }
+        Dep { name: "procscope.gpu", allow_ffi: true }
+        Dep { name: "procscope.store", caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "procscope.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "procscope.dashboard.web", allow_ffi: true }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    ffi: Ffi {}
+}

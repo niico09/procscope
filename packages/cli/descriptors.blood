@@ -1,0 +1,99 @@
+/// Working with raw file descriptors: pipes, waiting for readiness, and a way to stop a waiting
+/// task.
+namespace procscope.cli
+
+/// A pipe whose ends are not inherited by child processes, as `(read, write)`.
+priv fn open_pipe() -> (i32, i32) needs { std.sys.ProcSys } fails { std.sys.IoError } {
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe2(mut ends, std.os.O_CLOEXEC) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "pipe")
+    }
+    (ends.read, ends.write)
+}
+
+/// Closes a descriptor whose data was already handled, so a failure loses nothing.
+priv fn close_raw(fd: i32) needs { std.os.Libc } { std.os.close_quiet(std.os.from_raw(fd)) }
+
+/// Reads once into `buffer` and answers how many bytes arrived; 0 is the end of the data.
+priv fn read_some(fd: i32, mut buffer: [u8]) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    let source = std.os.from_raw(fd)
+    let got = try std.os.read(source, mut buffer)
+    let _ = std.os.into_raw(move source)
+    match got {
+        .Ok(count) => count,
+        .Err(std.os.Errno { code }) => fail std.sys.io_of(code, ""),
+    }
+}
+
+/// A pipe that tells waiting tasks to stop: closing its write end makes the read end ready for all
+/// of them, for good.
+pub linear struct StopSignal {
+    priv read: i32,
+    priv write: Option<i32>,
+}
+
+/// A signal nobody has raised.
+pub fn StopSignal.open() -> StopSignal needs { std.sys.ProcSys } fails { std.sys.IoError } {
+    let (read, write) = open_pipe()?
+    StopSignal { read, write: .Some(write) }
+}
+
+/// The descriptor to wait on. It becomes ready when the signal is raised.
+pub fn StopSignal.fd(stop: StopSignal) -> i32 { stop.read }
+
+/// Raises the signal. Raising it again does nothing.
+pub fn StopSignal.raise(mut stop: StopSignal) needs { std.os.Libc } {
+    if stop.write is .Some(fd) { close_raw(fd) }
+    stop.write = .None
+}
+
+/// Frees the signal once no task waits on it.
+pub fn StopSignal.close(move stop: StopSignal) needs { std.os.Libc } {
+    stop.raise()
+    let StopSignal { read, .. } = move stop
+    close_raw(read)
+}
+
+priv const STOP_TOKEN: std.sys.Token = std.sys.Token { raw: 0 }
+priv const WATCHED_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// Why a wait ended.
+@derive(std.Eq, Copy)
+priv enum Wake { Ready, Stopped }
+
+/// Waits for one descriptor or for the stop signal, whichever comes first.
+pub struct Watch {
+    priv poller: std.sys.Poller,
+    priv events: Vec<std.sys.PollEvent>,
+    /// The kernel cannot queue this kind of descriptor, a regular file for example, because it
+    /// never makes anyone wait.
+    priv always_ready: bool,
+}
+
+/// Watches `fd` for `flag` and `stop_fd` for the stop signal.
+pub fn Watch.open(fd: i32, flag: std.sys.InterestFlag, stop_fd: i32) -> Watch
+    needs { std.sys.Poll } fails { std.sys.IoError }
+{
+    let poller = std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register(mut poller, stop_fd, STOP_TOKEN, std.sys.Interest.of(.Readable))?
+    let watched = try std.sys.Poll.register(mut poller, fd, WATCHED_TOKEN, std.sys.Interest.of(flag))
+    Watch { poller, events: [], always_ready: watched is .Err(_) }
+}
+
+/// Waits until the descriptor is ready, has failed or hung up, or the stop signal is raised. The
+/// stop signal wins when both happened.
+pub fn Watch.wait(mut watch: Watch) -> Wake needs { std.sys.Poll } fails { std.sys.IoError } {
+    let limit: Option<u64> = if watch.always_ready { .Some(0) } else { .None }
+    loop {
+        let _ = std.sys.Poll.wait(mut watch.poller, mut watch.events, limit)?
+        for event in watch.events { if event.token.raw == STOP_TOKEN.raw { return .Stopped } }
+        if watch.always_ready || !watch.events.is_empty() { return .Ready }
+    }
+}
+
+/// Stops watching. The descriptors stay open.
+pub fn Watch.close(mut watch: Watch) needs { std.sys.Poll } {
+    // Only the kernel's queue is freed, so a failure has no consequence worth reporting.
+    let _ = try std.sys.Poll.close(mut watch.poller)
+}

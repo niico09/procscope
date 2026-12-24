@@ -1,0 +1,230 @@
+/// AMD `amdgpu` DRM fdinfo and sysfs backend.
+///
+/// For every tracked PID, the backend reads `/proc/<pid>/fdinfo/*`, keeps files whose `drm-driver`
+/// is `amdgpu`, and deduplicates entries by `drm-client-id` so duplicated file descriptors for one
+/// client are counted once. VRAM comes from `drm-memory-vram`; GPU utilization comes from the delta
+/// of `drm-engine-gfx` (nanoseconds) between two samples divided by the monotonic wall-clock delta.
+/// Device-wide values come from `/sys/class/drm/card*/device/gpu_busy_percent` and
+/// `/sys/class/drm/card*/device/mem_info_vram_used`.
+///
+/// Missing, malformed or unknown keys are treated as unavailable (`.None`). The `/proc` and `/sys`
+/// roots and the clock are injectable for deterministic tests.
+///
+/// Sources:
+/// - DRM client usage stats (fdinfo): <https://docs.kernel.org/gpu/drm-usage-stats.html>
+namespace procscope.gpu
+
+/// AMD backend reading DRM `fdinfo` and `amdgpu` sysfs counters.
+pub struct AmdDrmGpuCollector {
+    priv proc_root: str,
+    priv sys_root: str,
+    priv last_time_ns: Option<u64>,
+    priv previous_engine_ns: Map<EngineKey, u64>,
+}
+
+/// A DRM client of one process: its id, or the descriptor name when the driver reports no id.
+@derive(std.Eq, std.Hash)
+priv enum ClientKey { Id(u64), Fd(str) }
+
+/// Identifies one engine counter across samples.
+@derive(std.Eq, std.Hash)
+priv struct EngineKey { pid: i32, client: ClientKey }
+
+@derive(Copy)
+priv struct ClientStats { vram_bytes: Option<u64> = .None, gfx_engine_ns: Option<u64> = .None }
+
+@derive(std.Eq)
+priv struct DrmFdInfo {
+    driver: Option<str> = .None,
+    client_id: Option<u64> = .None,
+    vram_bytes: Option<u64> = .None,
+    gfx_engine_ns: Option<u64> = .None,
+}
+
+/// Creates a collector using the real `/proc` and `/sys` roots.
+pub fn AmdDrmGpuCollector.new() -> AmdDrmGpuCollector { AmdDrmGpuCollector.with_roots("/proc", "/sys") }
+
+/// Creates a collector with injectable `/proc` and `/sys` roots.
+pub fn AmdDrmGpuCollector.with_roots(proc_root: str, sys_root: str) -> AmdDrmGpuCollector {
+    AmdDrmGpuCollector { proc_root: proc_root.clone(), sys_root: sys_root.clone(), last_time_ns: .None, previous_engine_ns: Map.new() }
+}
+
+/// Whether some `/sys/class/drm/card*/device/driver` points to the `amdgpu` driver.
+pub fn AmdDrmGpuCollector.is_available(sys_root: str) -> bool needs { std.sys.Fs } {
+    for card in card_devices(sys_root) {
+        let target = std.sys.Fs.read_link("$card/device/driver") ?? ""
+        if target.contains("amdgpu") { return true }
+    }
+    false
+}
+
+/// Samples the given pids at the current monotonic time.
+pub fn AmdDrmGpuCollector.sample(mut collector: AmdDrmGpuCollector, pids: [i32]) -> GpuSnapshot needs { std.sys.Fs, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let wall_delta_ns: Option<u64> = match collector.last_time_ns {
+        .Some(last) if now_ns > last => .Some(now_ns - last),
+        _ => .None,
+    }
+
+    let snapshot = GpuSnapshot.new()
+    let next_engine_ns: Map<EngineKey, u64> = Map.new()
+    for pid in pids {
+        let clients = collect_pid_clients(collector.proc_root, pid)
+        let metrics = accumulate_pid_metrics(pid, clients, collector.previous_engine_ns, wall_delta_ns, mut next_engine_ns)
+        if has_metrics(metrics) { snapshot.processes.insert(pid, metrics) }
+    }
+    read_sysfs_device_metrics(collector.sys_root, mut snapshot)
+
+    collector.previous_engine_ns = move next_engine_ns
+    collector.last_time_ns = .Some(now_ns)
+    snapshot
+}
+
+/// Parses one DRM fdinfo file. Unknown keys are ignored and malformed or missing known keys remain
+/// `.None`.
+priv fn parse_fdinfo(content: str) -> DrmFdInfo {
+    let info = DrmFdInfo {}
+    for line in content.lines() {
+        let colon = line.find(":") ?? line.len()
+        if colon == line.len() { continue }
+        let value = line[colon + 1..].trim()
+        match line[..colon].trim() {
+            "drm-driver" => { info.driver = .Some(value) }
+            "drm-client-id" => { info.client_id = parse_u64(value) }
+            "drm-memory-vram" => { info.vram_bytes = parse_memory_bytes(value) }
+            "drm-engine-gfx" => { info.gfx_engine_ns = parse_duration_ns(value) }
+            _ => {}
+        }
+    }
+    info
+}
+
+/// An unsigned decimal, absent when malformed or out of range.
+priv fn parse_u64(text: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+/// Parses a DRM memory size such as `2048 kB` or `3 MiB` into bytes.
+///
+/// Binary multiples are used for the DRM units (`kB`/`KiB` = 1024, `MiB`/`MB` = 1024^2, ...). A
+/// value without a suffix is treated as bytes.
+priv fn parse_memory_bytes(value: str) -> Option<u64> {
+    let (number, unit) = split_number_and_unit(value)?
+    let multiplier: u64 = match unit {
+        "" | "b" => 1,
+        "kb" | "kib" => 1_024,
+        "mb" | "mib" => 1_048_576,
+        "gb" | "gib" => 1_073_741_824,
+        "tb" | "tib" => 1_099_511_627_776,
+        _ => { return .None }
+    }
+    (try number.checked_mul(multiplier)).ok()
+}
+
+/// Parses a DRM engine timestamp such as `123456789 ns` into nanoseconds.
+priv fn parse_duration_ns(value: str) -> Option<u64> {
+    let (number, unit) = split_number_and_unit(value)?
+    let multiplier: u64 = match unit {
+        "" | "ns" => 1,
+        "us" => 1_000,
+        "ms" => 1_000_000,
+        "s" => 1_000_000_000,
+        _ => { return .None }
+    }
+    (try number.checked_mul(multiplier)).ok()
+}
+
+/// Splits a numeric prefix from its optional lowercased unit, accepting both `"12 kB"` and
+/// `"12kB"`.
+priv fn split_number_and_unit(value: str) -> Option<(u64, str)> {
+    let trimmed = value.trim()
+    let digit_end: u64 = 0
+    while digit_end < trimmed.len() && is_ascii_digit(trimmed.byte(digit_end)) { digit_end += 1 }
+    if digit_end == 0 { return .None }
+    let number = parse_u64(trimmed[..digit_end])?
+    .Some((number, std.text.ascii_lower_str(trimmed[digit_end..].trim())))
+}
+
+priv fn is_ascii_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+/// `amdgpu` clients of one process; empty when the process is gone or unreadable.
+priv fn collect_pid_clients(proc_root: str, pid: i32) -> Map<ClientKey, ClientStats> needs { std.sys.Fs } {
+    let clients: Map<ClientKey, ClientStats> = Map.new()
+    let fdinfo_dir = "$proc_root/$pid/fdinfo"
+    for entry in std.sys.Fs.list(fdinfo_dir) ?? [] {
+        // Descriptors can close between the listing and the read.
+        let parsed = parse_fdinfo(std.sys.Fs.read_text("$fdinfo_dir/${entry.name}") ?? "")
+        if parsed.driver != .Some("amdgpu") { continue }
+        let key: ClientKey = match parsed.client_id {
+            .Some(client_id) => .Id(client_id),
+            .None => .Fd(entry.name.clone()),
+        }
+        let known = clients.lookup(key) ?? ClientStats {}
+        clients.insert(move key, ClientStats {
+            vram_bytes: max_opt_u64(known.vram_bytes, parsed.vram_bytes),
+            gfx_engine_ns: max_opt_u64(known.gfx_engine_ns, parsed.gfx_engine_ns),
+        })
+    }
+    clients
+}
+
+/// Sums the clients of one process and records their engine counters in `next_engine_ns`.
+priv fn accumulate_pid_metrics(
+    pid: i32,
+    clients: Map<ClientKey, ClientStats>,
+    previous_engine_ns: Map<EngineKey, u64>,
+    wall_delta_ns: Option<u64>,
+    mut next_engine_ns: Map<EngineKey, u64>,
+) -> GpuProcessMetrics {
+    let metrics = GpuProcessMetrics {}
+    clients.for_each { client, stats =>
+        metrics.vram_bytes = sum_opt_u64(metrics.vram_bytes, stats.vram_bytes)
+        if stats.gfx_engine_ns is .Some(current_ns) {
+            let key = EngineKey { pid, client: client.clone() }
+            metrics.gpu_pct = sum_opt_f64(metrics.gpu_pct, engine_pct(previous_engine_ns.lookup(key), current_ns, wall_delta_ns))
+            next_engine_ns.insert(move key, current_ns)
+        }
+    }
+    metrics
+}
+
+/// Share of the wall-clock delta an engine was busy, absent on the first sample or when the counter
+/// went backwards.
+priv fn engine_pct(previous_ns: Option<u64>, current_ns: u64, wall_delta_ns: Option<u64>) -> Option<f64> {
+    let .Some(previous) = previous_ns else { return .None }
+    let .Some(wall_ns) = wall_delta_ns else { return .None }
+    if current_ns < previous { return .None }
+    .Some((current_ns - previous).to_f64() / wall_ns.to_f64() * 100.0)
+}
+
+/// Sorted paths of the `card<N>` directories, which exclude connectors such as `card0-DP-1`.
+priv fn card_devices(sys_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let drm_dir = "$sys_root/class/drm"
+    let cards: Vec<str> = []
+    for entry in std.sys.Fs.list(drm_dir) ?? [] {
+        if is_card_name(entry.name) { cards.push("$drm_dir/${entry.name}") }
+    }
+    cards.sort()
+    cards
+}
+
+priv fn is_card_name(name: str) -> bool {
+    if !name.starts_with("card") || name.len() == 4 { return false }
+    for i in 4..name.len() {
+        if !is_ascii_digit(name.byte(i)) { return false }
+    }
+    true
+}
+
+/// Fills the device-wide metrics: mean busy percentage and total used VRAM over all cards.
+priv fn read_sysfs_device_metrics(sys_root: str, mut snapshot: GpuSnapshot) needs { std.sys.Fs } {
+    let gpu_values: Vec<f64> = []
+    for card in card_devices(sys_root) {
+        let busy = std.sys.Fs.read_text("$card/device/gpu_busy_percent") ?? ""
+        // `mean_opt_f64` skips non-finite values.
+        if (try std.num.parse_f64(busy.trim())).ok() is .Some(pct) { gpu_values.push(pct) }
+        let used = std.sys.Fs.read_text("$card/device/mem_info_vram_used") ?? ""
+        snapshot.device_vram_bytes = sum_opt_u64(snapshot.device_vram_bytes, parse_u64(used.trim()))
+    }
+    snapshot.device_gpu_pct = mean_opt_f64(gpu_values)
+}

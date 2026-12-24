@@ -1,0 +1,363 @@
+/// Reads of recorded data. Every function runs inside its caller's transaction.
+///
+/// Rows are sorted here instead of with `ORDER BY`: the engine sorts in memory and refuses to hold
+/// more than 128 MiB, which a few hours of process samples exceed. Unsorted rows stream without a
+/// limit.
+namespace procscope.store
+
+priv const RUN_SUMMARY_COLUMNS: str = r#"
+SELECT r.id, r.app, r.command, r.tag, r.mode, r.interval_ms,
+       r.git_branch, r.git_commit, r.started_at_ms, r.ended_at_ms, r.exit_code,
+       (SELECT MAX(s.rss) FROM samples s WHERE s.run_id = r.id),
+       (SELECT MAX(s.pss) FROM samples s WHERE s.run_id = r.id),
+       (SELECT MAX(s.cpu_pct) FROM samples s WHERE s.run_id = r.id),
+       (SELECT MAX(s.gpu_pct) FROM samples s WHERE s.run_id = r.id),
+       (SELECT MAX(s.vram) FROM samples s WHERE s.run_id = r.id),
+       (SELECT COUNT(*) FROM events e
+        WHERE e.run_id = r.id
+          AND e.kind IN (
+"#
+
+/// A query under construction: its text and the values bound to its placeholders, in order.
+priv struct Query {
+    priv sql: str,
+    priv params: Vec<bsqlite.OwnedVal> = [],
+}
+
+/// Appends `clause`, whose single `?` takes `value`.
+priv fn Query.push(mut query: Query, clause: str, move value: bsqlite.OwnedVal) {
+    query.sql.push(clause)
+    query.params.push(move value)
+}
+
+/// Appends a parenthesized list of event kinds, one placeholder each.
+priv fn Query.push_kinds(mut query: Query, kinds: [procscope.core.model.EventKind]) {
+    for index in 0..kinds.len() {
+        query.push(if index == 0 { "?" } else { ", ?" }, bsqlite.OwnedVal.text(kinds[index].as_str()))
+    }
+    query.sql.push(")")
+}
+
+priv fn run_summary_query() -> Query {
+    let query = Query { sql: RUN_SUMMARY_COLUMNS }
+    let alerts = [kind for kind in procscope.core.model.EVENT_KINDS if kind.is_alert()]
+    query.push_kinds(alerts)
+    query.sql.push(")\nFROM runs r\n")
+    query
+}
+
+priv fn ensure_run(mut db: bsqlite.Database, run_id: i64) needs { std.sys.Fs } fails { StoreError } {
+    let found = false
+    each_row(mut db, "SELECT id FROM runs WHERE id = ?1", [bsqlite.OwnedVal.Int(run_id)]) { _ =>
+        found = true
+        .Ok(false)
+    }?
+    if !found { fail StoreError.RunNotFound(run_id) }
+}
+
+priv fn select_run(mut db: bsqlite.Database, run_id: i64) -> procscope.core.model.RunSummary needs { std.sys.Fs } fails { StoreError } {
+    let query = run_summary_query()
+    query.push(" WHERE r.id = ?", .Int(run_id))
+    let found: Option<procscope.core.model.RunSummary> = .None
+    each_row(mut db, query.sql, query.params) { row =>
+        try {
+            found = .Some(run_summary_at(row)?)
+            false
+        }
+    }?
+    match move found { .Some(run) => run, .None => fail StoreError.RunNotFound(run_id) }
+}
+
+priv fn select_runs(
+    mut db: bsqlite.Database,
+    filter: RunFilter,
+) -> Vec<procscope.core.model.RunSummary> needs { std.sys.Fs } fails { StoreError } {
+    let runs: Vec<procscope.core.model.RunSummary> = []
+    let limit = match filter.limit { .Some(count) => count.to_u64(), .None => std.u64.MAX }
+    if limit == 0 { return runs }
+    let app = lowered(filter.app)
+    let tag = lowered(filter.tag)
+    let branch = lowered(filter.branch)
+    let commit = lowered(filter.commit)
+
+    let query = run_summary_query()
+    if filter.from_ms is .Some(from_ms) { query.push(" WHERE r.started_at_ms >= ?", count_value(from_ms)) }
+    if filter.to_ms is .Some(to_ms) {
+        query.push(if filter.from_ms is .Some(_) { " AND r.started_at_ms <= ?" } else { " WHERE r.started_at_ms <= ?" }, count_value(to_ms))
+    }
+    query.sql.push(" ORDER BY r.started_at_ms DESC, r.id DESC")
+    // With a text filter the limit counts matching rows, which only the loop below knows.
+    let has_text_filter = app.is_some() || tag.is_some() || branch.is_some() || commit.is_some()
+    if !has_text_filter && filter.limit is .Some(count) { query.push(" LIMIT ?", .Int(count.to_i64())) }
+
+    each_row(mut db, query.sql, query.params) { row =>
+        try {
+            let run = run_summary_at(row)?
+            if passes(app, run.app) && passes_opt(tag, run.tag) && passes_opt(branch, run.git_branch) && passes_opt(commit, run.git_commit) {
+                runs.push(move run)
+            }
+            runs.len() < limit
+        }
+    }?
+    runs
+}
+
+priv fn run_summary_at(row: bsqlite.Statement) -> procscope.core.model.RunSummary fails { StoreError } {
+    let command_text = text_at(row, 2)?
+    let command = try { std.json.decode<Vec<str>>(command_text)? } catch { bad => fail bad_text(2, "$bad") }
+    let mode_text = text_at(row, 4)?
+    let .Some(mode) = procscope.core.model.RunMode.parse(mode_text) else { fail bad_text(4, "unknown run mode: $mode_text") }
+    procscope.core.model.RunSummary {
+        id: i64_at(row, 0)?,
+        app: text_at(row, 1)?,
+        command,
+        tag: opt_text_at(row, 3)?,
+        git_branch: opt_text_at(row, 6)?,
+        git_commit: opt_text_at(row, 7)?,
+        mode,
+        interval_ms: u64_at(row, 5)?,
+        started_at_ms: u64_at(row, 8)?,
+        ended_at_ms: opt_u64_at(row, 9)?,
+        exit_code: opt_i32_at(row, 10)?,
+        max_rss_bytes: opt_u64_at(row, 11)?,
+        max_pss_bytes: opt_u64_at(row, 12)?,
+        max_cpu_pct: opt_f64_at(row, 13)?,
+        max_gpu_pct: opt_f64_at(row, 14)?,
+        max_vram_bytes: opt_u64_at(row, 15)?,
+        alert_count: u64_at(row, 16)?,
+    }
+}
+
+/// Processes in order of first appearance, then pid, described as they were last seen.
+priv fn select_processes(
+    mut db: bsqlite.Database,
+    run_id: i64,
+) -> Vec<procscope.core.model.ProcessInfo> needs { std.sys.Fs } fails { StoreError } {
+    let exited = select_exited_pids(mut db, run_id)?
+    let by_pid: Map<i32, procscope.core.model.ProcessInfo> = Map.new()
+    each_row(mut db, "SELECT t_ms, pid, ppid, name, cmdline FROM process_samples WHERE run_id = ?1", [bsqlite.OwnedVal.Int(run_id)]) { row =>
+        try {
+            let t_ms = u64_at(row, 0)?
+            let pid = i32_at(row, 1)?
+            let info = procscope.core.model.ProcessInfo {
+                pid,
+                ppid: i32_at(row, 2)?,
+                name: text_at(row, 3)?,
+                cmdline: text_at(row, 4)?,
+                first_seen_ms: t_ms,
+                last_seen_ms: t_ms,
+                exited: exited.contains(pid),
+            }
+            let merged = match by_pid.get_view(pid) {
+                .Some(seen) => merge_sightings(seen, info),
+                .None => info,
+            }
+            by_pid.insert(pid, merged)
+            true
+        }
+    }?
+    let processes = by_pid.values()
+    processes.sort_by { a, b => by_time(a.first_seen_ms, a.pid.to_i64(), b.first_seen_ms, b.pid.to_i64()) }
+    processes
+}
+
+/// Joins two sightings of one process: the whole time range, described by the later one.
+priv fn merge_sightings(a: procscope.core.model.ProcessInfo, b: procscope.core.model.ProcessInfo) -> procscope.core.model.ProcessInfo {
+    let merged = if b.last_seen_ms >= a.last_seen_ms { b.clone() } else { a.clone() }
+    merged.first_seen_ms = std.num.min(a.first_seen_ms, b.first_seen_ms)
+    merged
+}
+
+/// Orders by timestamp, then by `id` among rows of the same tick.
+priv fn by_time(a_ms: u64, a_id: i64, b_ms: u64, b_id: i64) -> Ordering {
+    let by_ms = a_ms.cmp(b_ms)
+    if by_ms == .Equal { a_id.cmp(b_id) } else { by_ms }
+}
+
+priv fn select_exited_pids(mut db: bsqlite.Database, run_id: i64) -> Set<i32> needs { std.sys.Fs } fails { StoreError } {
+    let pids: Set<i32> = Set.new()
+    let params: Vec<bsqlite.OwnedVal> = [.Int(run_id), bsqlite.OwnedVal.text(procscope.core.model.EventKind.Exit.as_str())]
+    each_row(mut db, "SELECT DISTINCT pid FROM events WHERE run_id = ?1 AND kind = ?2 AND pid IS NOT NULL", params) { row =>
+        try {
+            let _ = pids.insert(i32_at(row, 0)?)
+            true
+        }
+    }?
+    pids
+}
+
+priv fn select_tree_samples(
+    mut db: bsqlite.Database,
+    run_id: i64,
+) -> Vec<procscope.core.model.TreeSample> needs { std.sys.Fs } fails { StoreError } {
+    let samples: Vec<procscope.core.model.TreeSample> = []
+    each_row(mut db, "SELECT t_ms, rss, pss, cpu_pct, gpu_pct, vram, threads, fds FROM samples WHERE run_id = ?1", [bsqlite.OwnedVal.Int(run_id)]) { row =>
+        try {
+            samples.push(procscope.core.model.TreeSample {
+                t_ms: u64_at(row, 0)?,
+                rss_bytes: u64_at(row, 1)?,
+                pss_bytes: u64_at(row, 2)?,
+                cpu_pct: f64_at(row, 3)?,
+                gpu_pct: opt_f64_at(row, 4)?,
+                vram_bytes: opt_u64_at(row, 5)?,
+                threads: u64_at(row, 6)?,
+                fds: u64_at(row, 7)?,
+            })
+            true
+        }
+    }?
+    samples.sort_by { a, b => a.t_ms.cmp(b.t_ms) }
+    samples
+}
+
+priv fn select_process_samples(
+    mut db: bsqlite.Database,
+    run_id: i64,
+    pid: Option<i32>,
+) -> Vec<procscope.core.model.TimedProcessSample> needs { std.sys.Fs } fails { StoreError } {
+    let query = Query { sql: "SELECT t_ms, pid, ppid, name, cmdline, rss, pss, cpu_pct, gpu_pct, vram, threads, fds FROM process_samples" }
+    query.push(" WHERE run_id = ?", .Int(run_id))
+    if pid is .Some(only) { query.push(" AND pid = ?", .Int(only.to_i64())) }
+    let samples: Vec<procscope.core.model.TimedProcessSample> = []
+    each_row(mut db, query.sql, query.params) { row =>
+        try {
+            samples.push(procscope.core.model.TimedProcessSample {
+                t_ms: u64_at(row, 0)?,
+                sample: procscope.core.model.ProcessSample {
+                    pid: i32_at(row, 1)?,
+                    ppid: i32_at(row, 2)?,
+                    name: text_at(row, 3)?,
+                    cmdline: text_at(row, 4)?,
+                    rss_bytes: u64_at(row, 5)?,
+                    pss_bytes: u64_at(row, 6)?,
+                    cpu_pct: f64_at(row, 7)?,
+                    gpu_pct: opt_f64_at(row, 8)?,
+                    vram_bytes: opt_u64_at(row, 9)?,
+                    threads: i64_to_u32(i64_at(row, 10)?),
+                    fds: i64_to_u32(i64_at(row, 11)?),
+                },
+            })
+            true
+        }
+    }?
+    samples.sort_by { a, b => by_time(a.t_ms, a.sample.pid.to_i64(), b.t_ms, b.sample.pid.to_i64()) }
+    samples
+}
+
+/// Splits samples into one series per process, in pid order, named as last observed.
+priv fn group_by_process(samples: Vec<procscope.core.model.TimedProcessSample>) -> Vec<procscope.core.model.ProcessSeries> {
+    let slots: Map<i32, u64> = Map.new()
+    let grouped: Vec<procscope.core.model.ProcessSeries> = []
+    for timed in samples {
+        let sample = timed.sample
+        let slot = match slots.lookup(sample.pid) {
+            .Some(known) => known,
+            .None => {
+                slots.insert(sample.pid, grouped.len())
+                grouped.push(procscope.core.model.ProcessSeries { pid: sample.pid, name: "", series: procscope.core.model.Series.new() })
+                grouped.len() - 1
+            }
+        }
+        grouped[slot].name = sample.name.clone()
+        grouped[slot].series.push_row(procscope.core.model.TreeSample {
+            t_ms: timed.t_ms,
+            rss_bytes: sample.rss_bytes,
+            pss_bytes: sample.pss_bytes,
+            cpu_pct: sample.cpu_pct,
+            gpu_pct: sample.gpu_pct,
+            vram_bytes: sample.vram_bytes,
+            threads: sample.threads.to_u64(),
+            fds: sample.fds.to_u64(),
+        })
+    }
+    grouped.sort_by { a, b => a.pid.cmp(b.pid) }
+    grouped
+}
+
+priv fn select_events(
+    mut db: bsqlite.Database,
+    run_id: i64,
+    kinds: [procscope.core.model.EventKind],
+) -> Vec<procscope.core.model.Event> needs { std.sys.Fs } fails { StoreError } {
+    let query = Query { sql: "SELECT id, kind, t_ms, pid, process_name, message, value, details FROM events" }
+    query.push(" WHERE run_id = ?", .Int(run_id))
+    if kinds.len() > 0 {
+        query.sql.push(" AND kind IN (")
+        query.push_kinds(kinds)
+    }
+    let events: Vec<procscope.core.model.Event> = []
+    each_row(mut db, query.sql, query.params) { row =>
+        try {
+            events.push(event_at(row)?)
+            true
+        }
+    }?
+    events.sort_by { a, b => by_time(a.t_ms, a.id, b.t_ms, b.id) }
+    events
+}
+
+priv fn event_at(row: bsqlite.Statement) -> procscope.core.model.Event fails { StoreError } {
+    let kind_text = text_at(row, 1)?
+    let .Some(kind) = procscope.core.model.EventKind.parse(kind_text) else { fail bad_text(1, "unknown event kind: $kind_text") }
+    let stored = text_at(row, 7)?
+    let details = match move (try canonical_json(stored)) {
+        .Ok(text) => text,
+        .Err(.Json(reason)) => fail bad_text(7, reason),
+        .Err(other) => fail other,
+    }
+    procscope.core.model.Event {
+        id: i64_at(row, 0)?,
+        kind,
+        t_ms: u64_at(row, 2)?,
+        pid: opt_i32_at(row, 3)?,
+        process_name: opt_text_at(row, 4)?,
+        message: text_at(row, 5)?,
+        value: opt_f64_at(row, 6)?,
+        details,
+    }
+}
+
+/// A log line and its insertion order.
+priv struct StoredLine {
+    priv rowid: i64,
+    priv log: procscope.core.model.LogLine,
+}
+
+priv fn select_logs(
+    mut db: bsqlite.Database,
+    run_id: i64,
+    filter: LogFilter,
+) -> Vec<procscope.core.model.LogLine> needs { std.sys.Fs } fails { StoreError } {
+    let limit = filter.limit ?? std.u64.MAX
+    if limit == 0 { return [] }
+    let needle = lowered(filter.q)
+
+    let query = Query { sql: "SELECT t_ms, stream, pid, line, rowid FROM logs" }
+    query.push(" WHERE run_id = ?", .Int(run_id))
+    if filter.from_ms is .Some(from_ms) { query.push(" AND t_ms >= ?", count_value(from_ms)) }
+    if filter.to_ms is .Some(to_ms) { query.push(" AND t_ms <= ?", count_value(to_ms)) }
+    if filter.stream is .Some(stream) { query.push(" AND stream = ?", bsqlite.OwnedVal.text(stream.as_str())) }
+
+    let matches: Vec<StoredLine> = []
+    each_row(mut db, query.sql, query.params) { row =>
+        try {
+            let log = log_line_at(row)?
+            if passes(needle, log.line) { matches.push(StoredLine { rowid: i64_at(row, 4)?, log }) }
+            true
+        }
+    }?
+    matches.sort_by { a, b => by_time(a.log.t_ms, a.rowid, b.log.t_ms, b.rowid) }
+    matches.truncate(limit)
+    [stored.log.clone() for stored in matches]
+}
+
+priv fn log_line_at(row: bsqlite.Statement) -> procscope.core.model.LogLine fails { StoreError } {
+    let stream_text = text_at(row, 1)?
+    let .Some(stream) = procscope.core.model.LogStream.parse(stream_text) else { fail bad_text(1, "unknown log stream: $stream_text") }
+    procscope.core.model.LogLine {
+        t_ms: u64_at(row, 0)?,
+        stream,
+        pid: opt_i32_at(row, 2)?,
+        line: text_at(row, 3)?,
+    }
+}

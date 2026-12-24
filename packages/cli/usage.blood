@@ -1,0 +1,242 @@
+/// The command line's shape and its help and usage texts.
+///
+/// The parser, the help pages and the usage lines all read the tables in this file, so an option is
+/// declared once. The layout is the one `clap` prints, which scripts and users already know.
+namespace procscope.cli
+
+priv const PROGRAM: str = "procscope"
+priv const VERSION_TEXT: str = "procscope 0.1.0"
+priv const HELP_HINT: str = "For more information, try '--help'."
+
+/// How an argument's text is checked while the command line is read.
+@derive(std.Eq, Copy)
+priv enum ValueKind { Text, Path, Interval, Int32, Int64, Port }
+
+/// An option that takes one value.
+priv struct OptionSpec {
+    long: str,
+    value_name: str,
+    kind: ValueKind,
+    help: str,
+}
+
+/// A positional argument.
+priv struct PositionalSpec {
+    name: str,
+    kind: ValueKind,
+    help: str,
+    /// Takes this argument and everything after it, options included.
+    trailing: bool = false,
+}
+
+/// One command: its name on the command line, description and arguments.
+priv struct CommandSpec {
+    name: str,
+    about: str,
+    options: Vec<OptionSpec>,
+    positionals: Vec<PositionalSpec>,
+    /// Options of which exactly one is required.
+    one_of: Vec<str>,
+}
+
+/// `--db <PATH>`, accepted before and after the command name.
+priv fn db_option() -> OptionSpec {
+    OptionSpec { long: "db", value_name: "PATH", kind: .Path, help: "Path to the SQLite database" }
+}
+
+priv fn sampling_options() -> Vec<OptionSpec> {
+    [
+        db_option(),
+        OptionSpec { long: "tag", value_name: "LABEL", kind: .Text, help: "Optional label stored with the run" },
+        OptionSpec {
+            long: "interval", value_name: "INTERVAL", kind: .Interval,
+            help: "Sampling interval (200ms-500ms) [default: 250ms]",
+        },
+    ]
+}
+
+/// The program itself, seen as the parent of every command.
+priv fn root_spec() -> CommandSpec {
+    CommandSpec {
+        name: "", about: "Low-overhead Linux profiler for desktop applications", options: [db_option()],
+        positionals: [], one_of: [],
+    }
+}
+
+priv fn run_spec() -> CommandSpec {
+    CommandSpec {
+        name: "run", about: "Launch a command and profile its whole process tree", options: sampling_options(),
+        positionals: [PositionalSpec {
+            name: "COMMAND", kind: .Text, trailing: true,
+            help: "Command and arguments to launch (use `-- <command> [args...]`)",
+        }],
+        one_of: [],
+    }
+}
+
+priv fn attach_spec() -> CommandSpec {
+    let options = sampling_options()
+    options.push(OptionSpec {
+        long: "pid", value_name: "PID", kind: .Int32, help: "Existing process identifier to attach to",
+    })
+    options.push(OptionSpec {
+        long: "name", value_name: "PROC", kind: .Text, help: "Process name (`comm` or cmdline token) to resolve",
+    })
+    CommandSpec {
+        name: "attach", about: "Attach to an already-running process tree", options, positionals: [],
+        one_of: ["pid", "name"],
+    }
+}
+
+priv fn mark_spec() -> CommandSpec {
+    CommandSpec {
+        name: "mark", about: "Inject a manual marker into a live run",
+        options: [
+            db_option(),
+            OptionSpec {
+                long: "run", value_name: "ID", kind: .Int64,
+                help: "Live run identifier; defaults to the newest live run",
+            },
+        ],
+        positionals: [PositionalSpec { name: "TEXT", kind: .Text, help: "Marker text stored with the live run" }],
+        one_of: [],
+    }
+}
+
+priv fn diff_spec() -> CommandSpec {
+    CommandSpec {
+        name: "diff", about: "Compare two recorded runs", options: [db_option()],
+        positionals: [
+            PositionalSpec { name: "RUN_A", kind: .Int64, help: "Baseline run identifier (A)" },
+            PositionalSpec { name: "RUN_B", kind: .Int64, help: "Compared run identifier (B)" },
+        ],
+        one_of: [],
+    }
+}
+
+priv fn export_spec() -> CommandSpec {
+    CommandSpec {
+        name: "export", about: "Export a recorded run as JSON",
+        options: [
+            db_option(),
+            OptionSpec {
+                long: "out", value_name: "FILE", kind: .Path, help: "Write JSON to a file instead of stdout",
+            },
+        ],
+        positionals: [PositionalSpec { name: "RUN_ID", kind: .Int64, help: "Run identifier to export" }],
+        one_of: [],
+    }
+}
+
+priv fn ui_spec() -> CommandSpec {
+    CommandSpec {
+        name: "ui", about: "Serve the local web dashboard",
+        options: [
+            db_option(),
+            OptionSpec {
+                long: "port", value_name: "PORT", kind: .Port, help: "Port on 127.0.0.1; 0 picks a free one [default: 4747]",
+            },
+        ],
+        positionals: [], one_of: [],
+    }
+}
+
+/// Every command, in help order.
+priv fn command_specs() -> Vec<CommandSpec> {
+    [run_spec(), attach_spec(), mark_spec(), diff_spec(), export_spec(), ui_spec()]
+}
+
+priv const HELP_ABOUT: str = "Print this message or the help of the given subcommand(s)"
+priv const HELP_USAGE: str = "Usage: procscope help [COMMAND]..."
+
+/// The names the user can type as a command.
+priv fn command_names() -> Vec<str> {
+    let names: Vec<str> = []
+    for spec in command_specs() { names.push(spec.name.clone()) }
+    names.push("help")
+    names
+}
+
+priv fn is_root(spec: CommandSpec) -> bool { spec.name.is_empty() }
+
+/// The words before the arguments in a usage line.
+priv fn invocation(spec: CommandSpec) -> str {
+    if is_root(spec) { "$PROGRAM" } else { "$PROGRAM ${spec.name}" }
+}
+
+/// `--long <VALUE>`, how messages and usage lines show an option.
+priv fn option_shown(option: OptionSpec) -> str { "--${option.long} <${option.value_name}>" }
+
+/// `<NAME>`, or `<NAME>...` when it repeats.
+priv fn positional_shown(positional: PositionalSpec) -> str {
+    if positional.trailing { "<${positional.name}>..." } else { "<${positional.name}>" }
+}
+
+/// How the option named `long` is shown; the built-in flags take no value.
+priv fn argument_shown(spec: CommandSpec, long: str) -> str {
+    for option in spec.options {
+        if option.long == long { return option_shown(option) }
+    }
+    "--$long"
+}
+
+/// The long options the command accepts, built-in flags last.
+priv fn long_names(spec: CommandSpec) -> Vec<str> {
+    let names: Vec<str> = []
+    for option in spec.options { names.push(option.long.clone()) }
+    names.push("help")
+    if is_root(spec) { names.push("version") }
+    names
+}
+
+/// The general usage line, as help pages show it.
+priv fn usage(spec: CommandSpec) -> str { usage_line(spec, ["[OPTIONS]"]) }
+
+/// The usage line of an error, naming only the options that matter to it.
+priv fn usage_with(spec: CommandSpec, longs: Vec<str>) -> str {
+    let shown: Vec<str> = []
+    for long in longs { shown.push(argument_shown(spec, long)) }
+    usage_line(spec, shown)
+}
+
+priv fn usage_line(spec: CommandSpec, options: Vec<str>) -> str {
+    let words: Vec<str> = ["Usage:", invocation(spec)]
+    for option in options { words.push(option.clone()) }
+    for positional in spec.positionals { words.push(positional_shown(positional)) }
+    if is_root(spec) { words.push("<COMMAND>") }
+    std.text.join(words, " ")
+}
+
+/// The command's help page.
+priv fn help_text(spec: CommandSpec) -> str {
+    let page: str = "${spec.about}\n\n${usage(spec)}\n"
+    if is_root(spec) {
+        let rows: Vec<(str, str)> = []
+        for command in command_specs() { rows.push((command.name.clone(), command.about.clone())) }
+        rows.push(("help", HELP_ABOUT))
+        push_section(mut page, "Commands", rows)
+    }
+    if !spec.positionals.is_empty() {
+        let rows: Vec<(str, str)> = []
+        for positional in spec.positionals { rows.push((positional_shown(positional), positional.help.clone())) }
+        push_section(mut page, "Arguments", rows)
+    }
+    let rows: Vec<(str, str)> = []
+    for option in spec.options { rows.push(("    ${option_shown(option)}", option.help.clone())) }
+    rows.push(("-h, --help", "Print help"))
+    if is_root(spec) { rows.push(("-V, --version", "Print version")) }
+    push_section(mut page, "Options", rows)
+    page
+}
+
+/// The help page of `help` itself.
+priv fn help_command_page() -> str {
+    "$HELP_ABOUT\n\n$HELP_USAGE\n\nArguments:\n  [COMMAND]...  Print help for the subcommand(s)\n"
+}
+
+priv fn push_section(mut page: str, title: str, rows: Vec<(str, str)>) {
+    let width: u64 = 0
+    for (term, _) in rows { width = std.num.max(width, term.len) }
+    page.push("\n$title:\n")
+    for (term, text) in rows { page.push("  ${pad_end(term, width)}  $text\n") }
+}

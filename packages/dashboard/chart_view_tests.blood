@@ -1,0 +1,130 @@
+/// Tests of what a chart paints and of how it reads the pointer.
+namespace procscope.dashboard.chart_view
+
+priv fn cpu_chart() -> procscope.dashboard.chart_model.ChartModel {
+    procscope.dashboard.chart_model.total_charts(procscope.dashboard.fixtures.series())[1].clone()
+}
+
+priv fn plot_of(model: procscope.dashboard.chart_model.ChartModel) -> procscope.dashboard.chart.Plot {
+    procscope.dashboard.chart.layout(model.data, 500.0, 168.0, procscope.dashboard.chart.ChartView {})
+        ?? procscope.dashboard.chart.Plot {
+            w: 1.0, h: 1.0, x: procscope.dashboard.chart.Range { min: 0.0, max: 1.0 }
+            y: procscope.dashboard.chart.Range { min: 0.0, max: 1.0 }
+        }
+}
+
+test "markers are vertical lines over the data at the time of their events" {
+    let model = cpu_chart()
+    let events = procscope.dashboard.markers.select(procscope.dashboard.fixtures.events())
+    let markers = procscope.dashboard.chart_model.event_markers(events)
+    let drawn = strokes(model, plot_of(model), markers)
+    let first = drawn.len() - markers.len()
+    for i in 0..markers.len() {
+        let stroke = drawn[first + i]
+        assert stroke.at.x0 == markers[i].t_ms.to_f64() / 2.0 && stroke.at.x1 == stroke.at.x0
+        assert stroke.color == markers[i].color && stroke.width == 1.0
+    }
+    // Mark, spikes and leaks have different colors.
+    assert [marker.color for marker in markers] == [
+        0x79b8ff, 0xe3b341, 0xe3b341, 0xe3b341, 0xf47067, 0xf47067, 0xf47067,
+    ]
+}
+
+test "highlighting widens one process and dims the rest" {
+    let processes = procscope.dashboard.fixtures.process_samples().processes
+    let model = procscope.dashboard.chart_model.process_charts(processes, .Some(101))[0].clone()
+    assert model.lines[0].width == 1.5 && model.lines[0].alpha == 0.45
+    assert model.lines[1].width == 3.0 && model.lines[1].alpha == 1.0 && model.lines[1].highlighted
+    let plain = procscope.dashboard.chart_model.process_charts(processes, .None)[0].clone()
+    for line in plain.lines { assert line.width == 1.5 && line.alpha == 1.0 }
+    assert plain.fingerprint != model.fingerprint
+}
+
+test "the wheel and secondary buttons are left to the page" {
+    let plot = plot_of(cpu_chart())
+    let event = ui.InputEvent {
+        kind: .Wheel { dx: 0.0, dy: 10.0, precise: false }, x: 100.0, y: 50.0, rect: ui.Rect.new(0.0, 0.0, 584.0, 200.0)
+        mods: ui.Mods {}, time_ns: 0
+    }
+    assert gesture(event, plot) is .Pass
+    event.kind = .Down { button: ui.Button.Right, clicks: 1u32 }
+    assert gesture(event, plot) is .Pass
+}
+
+/// A run sampled at `t_ms` whose memory in MiB is `rss`.
+priv fn sampled(t_ms: Vec<u64>, rss: Vec<Option<u64>>) -> procscope.core.model.Series {
+    let missing: Vec<Option<f64>> = [.None for _ in t_ms]
+    let none: Vec<Option<u64>> = [.None for _ in t_ms]
+    let bytes: Vec<Option<u64>> = [
+        if value is .Some(mib) { .Some(mib * procscope.dashboard.fixtures.MIB) } else { .None } for value in rss
+    ]
+    procscope.core.model.Series {
+        t_ms: t_ms.clone(), rss_bytes: bytes.clone(), pss_bytes: bytes, cpu_pct: missing.clone(), gpu_pct: missing
+        vram_bytes: none.clone(), threads: none.clone(), fds: none
+    }
+}
+
+/// The memory chart of two runs with these samples.
+priv fn overlay(
+    a: procscope.core.model.Series, b: procscope.core.model.Series,
+) -> procscope.dashboard.chart_model.ChartModel {
+    let comparison = procscope.dashboard.fixtures.comparison()
+    comparison.a.samples = a.clone()
+    comparison.b.samples = b.clone()
+    procscope.dashboard.chart_model.overlay_charts(comparison)[0].clone()
+}
+
+/// Start and end, in milliseconds, of every piece of one line in the window of `plot`.
+priv fn spans(
+    model: procscope.dashboard.chart_model.ChartModel, line: u64, plot: procscope.dashboard.chart.Plot,
+) -> Vec<(f64, f64)> {
+    let pieces = procscope.dashboard.chart.segments(model.data.x, model.data.columns[line], plot)
+    [(plot.time_at(piece.x0), plot.time_at(piece.x1)) for piece in pieces]
+}
+
+test "runs sampled at different times are drawn as unbroken lines" {
+    let a = sampled([0, 500, 1000], [.Some(1), .Some(2), .Some(3)])
+    let b = sampled([125, 375, 625, 875], [.Some(4), .Some(3), .Some(2), .Some(1)])
+    let model = overlay(a, b)
+    assert spans(model, 0, plot_of(model)) == [(0.0, 500.0), (500.0, 1000.0)]
+    // The shorter run neither starts earlier nor ends later than its own samples.
+    assert spans(model, 1, plot_of(model)) == [(125.0, 375.0), (375.0, 625.0), (625.0, 875.0)]
+}
+
+test "a sample without a value breaks its own line only" {
+    let a = sampled([0, 250, 500, 750, 1000], [.Some(1), .Some(2), .None, .Some(3), .Some(4)])
+    let b = sampled([125, 625, 875], [.Some(1), .Some(2), .Some(3)])
+    let model = overlay(a, b)
+    assert spans(model, 0, plot_of(model)) == [(0.0, 250.0), (750.0, 1000.0)]
+    assert spans(model, 1, plot_of(model)) == [(125.0, 625.0), (625.0, 875.0)]
+}
+
+test "a subprocess is drawn from its first to its last sample" {
+    let processes = procscope.dashboard.fixtures.process_samples().processes
+    processes[0].series = sampled([0, 250, 500, 750, 1000], [.Some(1), .Some(1), .Some(1), .Some(1), .Some(1)])
+    processes[1].series = sampled([125, 500, 625], [.Some(1), .Some(2), .Some(3)])
+    let model = procscope.dashboard.chart_model.process_charts(processes, .None)[0].clone()
+    assert spans(model, 0, plot_of(model)) == [(0.0, 1000.0)]
+    assert spans(model, 1, plot_of(model)) == [(125.0, 500.0), (500.0, 625.0)]
+}
+
+test "zooming between two samples of a run still shows its line and fits its values" {
+    let a = sampled([0, 1000], [.Some(100), .Some(300)])
+    let b = sampled([0, 250, 375, 500, 625, 750, 1000], [.Some(1), .Some(1), .Some(1), .Some(1), .Some(1), .Some(1), .Some(1)])
+    let model = overlay(a, b)
+    let zoomed = procscope.dashboard.chart.ChartView { zoom: .Some(procscope.dashboard.chart.Range { min: 375.0, max: 625.0 }) }
+    let .Some(plot) = procscope.dashboard.chart.layout(model.data, 500.0, 168.0, zoomed) else { assert false; return }
+    assert spans(model, 0, plot) == [(375.0, 625.0)]
+    assert plot.y.max >= 300.0 * 1048576.0
+}
+
+test "zooming past the end of a subprocess leaves it out of the picture" {
+    let processes = procscope.dashboard.fixtures.process_samples().processes
+    processes[0].series = sampled([0, 250, 500, 750, 1000], [.Some(10), .Some(10), .Some(10), .Some(10), .Some(10)])
+    processes[1].series = sampled([125, 375], [.Some(900), .Some(900)])
+    let model = procscope.dashboard.chart_model.process_charts(processes, .None)[0].clone()
+    let zoomed = procscope.dashboard.chart.ChartView { zoom: .Some(procscope.dashboard.chart.Range { min: 600.0, max: 900.0 }) }
+    let .Some(plot) = procscope.dashboard.chart.layout(model.data, 500.0, 168.0, zoomed) else { assert false; return }
+    assert spans(model, 1, plot).is_empty()
+    assert plot.y.max < 20.0 * 1048576.0
+}

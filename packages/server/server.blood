@@ -1,0 +1,155 @@
+/// The local HTTP server.
+///
+/// One task owns the sockets and a few workers answer the API, so a slow query or a slow client
+/// holds up nobody else.
+namespace procscope.server
+
+/// Most connections open at the same time.
+priv const MAX_CONNECTIONS: u64 = 256
+/// Longest wait for a complete request, and the life of an idle connection.
+priv const IDLE_LIMIT_MS: u64 = 30_000
+/// Longest time to read an answer, or without reading any of it for one that ends its connection.
+priv const WRITE_LIMIT_MS: u64 = 30_000
+/// Requests have no body.
+priv const MAX_BODY_BYTES: u64 = 1_024
+/// Longest wait for unfinished answers once the server is told to stop.
+priv const DRAIN_LIMIT_MS: u64 = 2_000
+priv const MIN_WORKERS: u64 = 2
+priv const MAX_WORKERS: u64 = 8
+
+/// Why the server ended before a signal.
+pub enum ServerError {
+    Io { cause: std.sys.IoError },
+    /// The worker threads or the routes could not be set up.
+    Setup { message: str },
+}
+
+/// A server that owns its port and has not answered anything yet.
+pub linear struct Server {
+    priv bound: http.BoundServer,
+    priv handle: http.ServerHandle,
+}
+
+/// Takes `port` on 127.0.0.1, or a free one when it is 0. No other address can be used: whoever
+/// reaches this server can read every recorded command line and log.
+pub fn Server.bind(port: u16) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let limits = http.Config { max_body: MAX_BODY_BYTES, idle_ms: IDLE_LIMIT_MS, write_ms: WRITE_LIMIT_MS }
+    let (bound, handle) = http.BoundServer.bind(http.ServerConfig {
+        addr: http.LOOPBACK, port, config: limits, max_conns: MAX_CONNECTIONS, drain_ms: DRAIN_LIMIT_MS,
+    })?
+    Server { bound: move bound, handle: move handle }
+}
+
+/// The port the server listens on.
+pub fn Server.port(server: Server) -> u16 { server.bound.port() }
+
+/// The address of the page.
+pub fn Server.url(server: Server) -> str { "http://127.0.0.1:${server.port()}/" }
+
+/// Gives the port back without serving.
+pub fn Server.close(move server: Server) needs { std.sys.Net } {
+    let Server { bound, handle } = move server
+    handle.release()
+    http.BoundServer.close(move bound)
+}
+
+/// Serves `site` until `signals` delivers one and answers it. Open `signals` before providing
+/// `std.tasks.PoolTasks`, or the task threads would not have the signals blocked.
+pub fn Server.serve(move server: Server, site: Site, signals: std.sys.SignalWatcher) -> std.sys.Signal
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks,
+    }
+    fails { ServerError }
+{
+    let Server { bound, handle } = move server
+    defer handle.release()
+    let received = std.sync.Mutex.new<Option<std.sys.Signal>>(.None)
+    let served = try serve_noting(move bound, site, signals, received)
+    let ended_by = std.sync.Mutex.into_inner(move received)
+    if served is .Err(error) { fail error }
+    ended_by ?? { fail .Setup { message: "the server stopped by itself" } }
+}
+
+/// `run_site`, leaving in `received` the signal that ended it.
+priv fn serve_noting(
+    move bound: http.BoundServer, site: Site, signals: std.sys.SignalWatcher, received: view std.sync.Mutex<Option<std.sys.Signal>>,
+)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks,
+    }
+    fails { ServerError }
+{
+    provide { std.sys.Signals = NotedSignals(received) } { run_site(move bound, site, signals)? }
+}
+
+/// The surrounding signals, noting the first one read. The HTTP package stops on a signal without
+/// saying which one it was, and the exit code depends on it.
+priv layer NotedSignals(received: std.sync.Mutex<Option<std.sys.Signal>>): std.sys.Signals needs { std.sys.Signals } {
+    fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } { std.sys.Signals.open(signals)? }
+    fn poll_fd(watcher: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> { std.sys.Signals.poll_fd(watcher) }
+    fn try_recv(watcher: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        noted(received, std.sys.Signals.try_recv(watcher)?)
+    }
+    fn wait(watcher: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        noted(received, std.sys.Signals.wait(watcher, timeout_ns)?)
+    }
+    fn close(move watcher: std.sys.SignalWatcher) fails { std.sys.IoError } { std.sys.Signals.close(move watcher)? }
+}
+
+priv fn noted(received: std.sync.Mutex<Option<std.sys.Signal>>, signal: Option<std.sys.Signal>) -> Option<std.sys.Signal> {
+    received.with { mut first => if first.is_none() { first = signal } }
+    signal
+}
+
+/// Runs the workers and the sockets until `signals` delivers one.
+priv fn run_site(move bound: http.BoundServer, site: Site, signals: std.sys.SignalWatcher)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks,
+    }
+    fails { ServerError }
+{
+    let port = bound.port()
+    let config = http.WorkerConfig {
+        // A connection asks one thing at a time, so no request is ever turned away.
+        offload: http.OffloadOptions { max_in_flight: MAX_CONNECTIONS, retry_after_secs: .None },
+        workers: worker_count(), max_response_bytes: MAX_DOCUMENT_BYTES + MAX_HEAD_BYTES,
+    }
+    let pool = match move (try http.WorkerPool.new(config)) {
+        .Ok(created) => created,
+        .Err(_) => {
+            http.BoundServer.close(move bound)
+            fail .Setup { message: "the worker threads could not be started" }
+        }
+    }
+    defer pool.release()
+    provide { SiteExchange(site, port), SiteWorker(site), http.SseHub.None, http.PipeLane.None, http.Ticker.None } {
+        scope {
+            let working = fork { pool.run() }
+            let served = provide { http.WorkerLane.FromPool(pool) } { try serve_connections(move bound, signals) }
+            pool.close()
+            std.tasks.Task.join_ok(move working)
+            if served is .Err(error) { fail error }
+        }
+    }
+}
+
+/// Room for the head of an answer on top of the largest document.
+priv const MAX_HEAD_BYTES: u64 = 65_536
+
+/// Leaves a processor for the sockets when there are enough.
+priv fn worker_count() -> u64 needs { std.tasks.Tasks } {
+    std.num.min(std.num.max(std.tasks.Tasks.width().saturating_sub(1), MIN_WORKERS), MAX_WORKERS)
+}
+
+priv fn serve_connections(move bound: http.BoundServer, signals: std.sys.SignalWatcher)
+    needs {
+        http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Signals,
+    }
+    fails { ServerError }
+{
+    bound.run_on_signals(signals) catch {
+        std.sys.IoError { kind, path } => fail .Io { cause: std.sys.IoError { kind, path } },
+        _ => fail .Setup { message: "two assets answer the same path" },
+    }
+}

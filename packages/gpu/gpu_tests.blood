@@ -1,0 +1,96 @@
+/// Backend selection, merging and detection, without a GPU.
+namespace procscope.gpu
+
+priv fn fixed_backend(name: str, move snapshot: GpuSnapshot) -> GpuBackend {
+    GpuBackend.Fixed(FixedGpuBackend { name: name.clone(), snapshot })
+}
+
+test "detect_gpu_collector returns noop with unavailable metrics" {
+    provide { Nvml.Unavailable(NvmlError.DriverNotLoaded), std.sys.Fs.Empty, std.sys.Clock.Fixed, std.Log.Null } {
+        let collector = detect_gpu_collector_with("/nonexistent-proc", "/nonexistent-sys")
+        assert collector.name() == "noop"
+
+        let snapshot = collector.sample([1, 2, 3])
+        assert snapshot.processes.is_empty()
+        assert snapshot.device_gpu_pct == .None
+        assert snapshot.device_vram_bytes == .None
+        assert snapshot == GpuSnapshot.new()
+    }
+}
+
+test "composite merges processes and device totals by pid" {
+    let first = GpuSnapshot.new()
+    first.processes.insert(10, GpuProcessMetrics { gpu_pct: .Some(12.5), vram_bytes: .Some(100) })
+    first.processes.insert(20, GpuProcessMetrics { gpu_pct: .None, vram_bytes: .Some(50) })
+    first.device_gpu_pct = .Some(20.0)
+    first.device_vram_bytes = .Some(1000)
+
+    let second = GpuSnapshot.new()
+    second.processes.insert(10, GpuProcessMetrics { gpu_pct: .Some(30.0), vram_bytes: .Some(200) })
+    second.processes.insert(30, GpuProcessMetrics { gpu_pct: .Some(5.0), vram_bytes: .Some(75) })
+    second.processes.insert(40, GpuProcessMetrics {})
+    second.device_gpu_pct = .Some(10.0)
+    second.device_vram_bytes = .Some(500)
+
+    let composite = GpuCollector.new([fixed_backend("nvidia", move first), fixed_backend("amd", move second)])
+    assert composite.name() == "composite"
+    assert composite.backend_names() == ["nvidia", "amd"]
+
+    provide { Nvml.Unavailable(NvmlError.DriverNotLoaded), std.sys.Fs.Empty, std.sys.Clock.Fixed, std.Log.Null } {
+        let snapshot = composite.sample([10, 20, 30, 40])
+        assert snapshot.processes.lookup(10) == .Some(GpuProcessMetrics { gpu_pct: .Some(42.5), vram_bytes: .Some(300) })
+        assert snapshot.processes.lookup(20) == .Some(GpuProcessMetrics { gpu_pct: .None, vram_bytes: .Some(50) })
+        assert snapshot.processes.lookup(30) == .Some(GpuProcessMetrics { gpu_pct: .Some(5.0), vram_bytes: .Some(75) })
+        assert !snapshot.processes.contains(40)
+        assert snapshot.device_gpu_pct == .Some(15.0)
+        assert snapshot.device_vram_bytes == .Some(1500)
+        // Backends survive being sampled.
+        assert composite.sample([10]) == snapshot
+    }
+}
+
+test "mean policy averages available device percentages" {
+    assert mean_opt_f64([40.0, 60.0]) == .Some(50.0)
+    assert mean_opt_f64([25.0]) == .Some(25.0)
+    assert mean_opt_f64([]) == .None
+    assert mean_opt_f64([0.0 / 0.0, 1.0 / 0.0]) == .None
+}
+
+test "optional byte counts saturate instead of overflowing" {
+    assert sum_opt_u64(.Some(std.u64.MAX), .Some(1)) == .Some(std.u64.MAX)
+}
+
+test "select_gpu_collector covers all backend combinations" {
+    provide { std.Log.Null } {
+        assert select_gpu_collector(.Some(fixed_backend("nvidia", GpuSnapshot.new())), .None).name() == "nvidia"
+        assert select_gpu_collector(.None, .Some(fixed_backend("amd", GpuSnapshot.new()))).name() == "amd"
+        let both = select_gpu_collector(
+            .Some(fixed_backend("nvidia", GpuSnapshot.new())), .Some(fixed_backend("amd", GpuSnapshot.new())),
+        )
+        assert both.name() == "composite"
+        assert select_gpu_collector(.None, .None).name() == "noop"
+    }
+}
+
+test "detection selects amd when sysfs points to amdgpu" {
+    provide { Nvml.Unavailable(NvmlError.LibraryNotFound), std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.Log.Null } {
+        let dir = std.r#test.TempDir.with_prefix("procscope-gpu")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sys_root = dir.join("sys")?
+        let card_device = "$sys_root/class/drm/card0/device"
+        std.sys.Fs.make_dir_all(card_device)?
+        let driver_target = dir.join("drivers/amdgpu")?
+        std.sys.Fs.make_dir_all(driver_target)?
+        std.sys.Fs.symlink(driver_target, "$card_device/driver")?
+        std.sys.write_text("$card_device/gpu_busy_percent", "42\n")?
+        std.sys.write_text("$card_device/mem_info_vram_used", "123456\n")?
+
+        let collector = detect_gpu_collector_with(dir.join("proc")?, sys_root)
+        assert collector.name() == "amd"
+
+        let snapshot = collector.sample([1, 2, 3])
+        assert snapshot.processes.is_empty()
+        assert snapshot.device_gpu_pct == .Some(42.0)
+        assert snapshot.device_vram_bytes == .Some(123456)
+    }
+}

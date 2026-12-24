@@ -1,0 +1,112 @@
+/// Tree membership and spawn/exit events across sampling ticks.
+namespace procscope.proc.tree_tests
+
+priv fn write_proc(root: str, pid: i32, comm: str, ppid: i32, pgrp: i32) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    procscope.proc.fixture_tests.write_file("$root/$pid/stat", procscope.proc.fixture_tests.stat_line(pid, comm, ppid, pgrp, 0, 0))?
+}
+
+priv fn remove_proc(root: str, pid: i32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree("$root/$pid")?
+}
+
+priv fn spawn(pid: i32, ppid: i32, name: str) -> procscope.core.model.ProcessEvent { .Spawn { pid, ppid, name: name.clone() } }
+
+priv fn exit(pid: i32, name: str) -> procscope.core.model.ProcessEvent { .Exit { pid, name: name.clone() } }
+
+test "follows a reparented grandchild and emits spawn and exit" {
+    provide { std.sys.Host, std.Log.Null } {
+        let dir = std.r#test.TempDir.with_prefix("tree")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        write_proc(root, 100, "root", 1, 100)?
+        write_proc(root, 101, "child", 100, 100)?
+        write_proc(root, 102, "grandchild", 101, 100)?
+        write_proc(root, 200, "unrelated", 1, 200)?
+
+        let source = procscope.proc.procfs.ProcSource.new(root)
+        let tree = procscope.proc.tree.ProcessTree.new(100, .Some(100))
+        assert tree.pids().is_empty()
+
+        let first = tree.refresh(source)?
+        assert first == [spawn(100, 1, "root"), spawn(101, 100, "child"), spawn(102, 101, "grandchild")]
+        assert tree.pids() == [100, 101, 102]
+
+        // Tick 2: child exits, grandchild is re-parented to pid 1 and moves to a new pgid, a new
+        // child spawns under root, a great-grandchild spawns under the reparented process, a new
+        // pgid mate appears and an unrelated process is ignored.
+        remove_proc(root, 101)?
+        write_proc(root, 102, "grandchild", 1, 102)?
+        write_proc(root, 103, "new-child", 100, 100)?
+        write_proc(root, 104, "great-grandchild", 102, 102)?
+        write_proc(root, 151, "pgid-mate", 1, 100)?
+        write_proc(root, 201, "unrelated-new", 1, 201)?
+
+        let second = tree.refresh(source)?
+        assert second == [
+            spawn(103, 100, "new-child"),
+            spawn(104, 102, "great-grandchild"),
+            spawn(151, 1, "pgid-mate"),
+            exit(101, "child"),
+        ]
+        assert tree.pids() == [100, 102, 103, 104, 151]
+
+        // Tick 3: the reparented grandchild exits; its own child is re-parented to pid 1 but stays
+        // tracked because it was already seen.
+        remove_proc(root, 102)?
+        write_proc(root, 104, "great-grandchild", 1, 104)?
+
+        let third = tree.refresh(source)?
+        assert third == [exit(102, "grandchild")]
+        assert tree.pids() == [100, 103, 104, 151]
+    }
+}
+
+test "includes processes of the same pgid only when configured" {
+    provide { std.sys.Host, std.Log.Null } {
+        let dir = std.r#test.TempDir.with_prefix("tree")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        write_proc(root, 300, "root", 1, 300)?
+        write_proc(root, 301, "child", 300, 300)?
+        write_proc(root, 350, "pgid-mate", 1, 300)?
+        write_proc(root, 400, "unrelated", 1, 400)?
+
+        let source = procscope.proc.procfs.ProcSource.new(root)
+
+        let without_pgid = procscope.proc.tree.ProcessTree.new(300, .None)
+        without_pgid.refresh(source)?
+        assert without_pgid.pids() == [300, 301]
+
+        let with_pgid = procscope.proc.tree.ProcessTree.new(300, .Some(300))
+        let events = with_pgid.refresh(source)?
+        assert with_pgid.pids() == [300, 301, 350]
+        assert events.contains(spawn(350, 1, "pgid-mate"))
+        assert !with_pgid.pids().contains(400)
+    }
+}
+
+test "unreadable pid entries are skipped during a scan" {
+    provide { std.sys.Host, std.Log.Null } {
+        let dir = std.r#test.TempDir.with_prefix("tree")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        write_proc(root, 500, "root", 1, 500)?
+        procscope.proc.fixture_tests.write_file("$root/501/stat", "malformed")?
+
+        let source = procscope.proc.procfs.ProcSource.new(root)
+        let tree = procscope.proc.tree.ProcessTree.new(500, .None)
+        let events = tree.refresh(source)?
+        assert events == [spawn(500, 1, "root")]
+        assert tree.pids() == [500]
+    }
+}
+
+test "a zombie counts as exited" {
+    let stats: std.BTreeMap<i32, procscope.proc.procfs.ProcStat> = std.BTreeMap.new()
+    stats.insert(600, .{ pid: 600, comm: "root", state: 'S', ppid: 1, pgrp: 600, utime: 0, stime: 0 })
+    let tree = procscope.proc.tree.ProcessTree.new(600, .None)
+    assert tree.refresh_with_stats(stats) == [spawn(600, 1, "root")]
+    stats.insert(600, .{ pid: 600, comm: "root", state: 'Z', ppid: 1, pgrp: 600, utime: 0, stime: 0 })
+    assert tree.refresh_with_stats(stats) == [exit(600, "root")]
+    assert tree.pids().is_empty()
+}

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>procscope (fixtures)</title>
+  <base href="../">
+  <link rel="icon" href="icon.svg">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <script type="module">
+    import { boot } from './boot.js'
+
+    // Answers every request from recorded responses, keyed by URL.
+    const responses = await (await fetch('demo/responses.json')).json()
+    boot({
+      request: async url => responses[url]
+        ?? { status: 404, body: JSON.stringify({ error: { code: 'not_found', message: `No fixture for ${url}` } }) },
+    })
+  </script>
+</body>
+</html>

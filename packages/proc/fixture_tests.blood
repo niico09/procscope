@@ -1,0 +1,19 @@
+/// Fake `/proc` trees in a temporary directory, shared by the tests of this package.
+namespace procscope.proc.fixture_tests
+
+/// Writes `contents` at `path`, creating its parent directories.
+pub fn write_file(path: str, contents: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.write_text(path, contents)?
+}
+
+/// Writes raw `contents` at `path`, creating its parent directories.
+pub fn write_bytes(path: str, contents: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.Fs.write(path, std.slice.to_vec(contents))?
+}
+
+/// A `/proc/<pid>/stat` line in state `S`.
+pub fn stat_line(pid: i32, comm: str, ppid: i32, pgrp: i32, utime: u64, stime: u64) -> str {
+    "$pid ($comm) S $ppid $pgrp $pgrp 0 -1 0 0 0 0 0 $utime $stime 0 0 20 0 1 0 0"
+}

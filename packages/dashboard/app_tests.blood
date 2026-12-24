@@ -1,0 +1,72 @@
+/// Tests of routing and request bookkeeping on a headless screen.
+namespace procscope.dashboard.app
+
+priv const DETAIL_URLS: [str; 5] = [
+    "/api/runs/1", "/api/runs/1/samples", "/api/runs/1/process-samples", "/api/runs/1/events", "/api/runs/1/logs?limit=1000",
+]
+
+priv fn nav(name: str) -> ui.Id { ui.key("root").child("header").child(name) }
+
+priv fn is_current(screen: procscope.dashboard.testing.Screen, id: ui.Id) -> bool {
+    screen.flags(id) is .Some(flags) && (flags & ui.SELECTED) != 0u8
+}
+
+priv fn lists_runs(screen: procscope.dashboard.testing.Screen) -> bool {
+    let runs = procscope.dashboard.testing.page("sessions").child("runs")
+    for id in ["run1", "run2", "run3", "run4"] { if !screen.has(runs.child(id)) { return false } }
+    !screen.has(procscope.dashboard.testing.page("detail"))
+}
+
+test "never lets a superseded slow detail overwrite the newer session list" {
+    let screen = procscope.dashboard.testing.Screen.open("#/runs/1")
+    assert screen.requests() == DETAIL_URLS
+    let ids: Vec<u64> = []
+    for url in DETAIL_URLS { if screen.request(url) is .Some(id) { ids.push(id) } }
+    screen.receive(.Hash { hash: "#/" })
+    for id in ids { assert screen.is_cancelled(id) }
+    // The late answers of the abandoned page arrive along with those of the current one.
+    screen.serve()
+    assert lists_runs(screen)
+    assert screen.app.page is .Sessions(_)
+}
+
+test "ignores a superseded request that fails after navigation" {
+    let screen = procscope.dashboard.testing.Screen.open("#/runs/1")
+    screen.receive(.Hash { hash: "#/" })
+    screen.respond("/api/runs", 200, std.json.encode(procscope.dashboard.fixtures.runs()))?
+    screen.break_request("/api/runs/1", "stale detail failure")?
+    assert !screen.shows("stale detail failure")
+    assert lists_runs(screen)
+}
+
+test "marks the active navigation section" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/")
+    assert is_current(screen, nav("sessions")) && !is_current(screen, nav("compare"))
+    screen.receive(.Hash { hash: "#/runs/1" })
+    assert is_current(screen, nav("sessions")) && !is_current(screen, nav("compare"))
+    assert screen.shows("Loading session detail…")
+    screen.receive(.Hash { hash: "#/compare" })
+    assert !is_current(screen, nav("sessions")) && is_current(screen, nav("compare"))
+}
+
+test "requests the run list once for the session list" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/")
+    assert screen.requests() == ["/api/runs"]
+    assert lists_runs(screen)
+}
+
+test "navigation asks for another location only when it differs" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/")
+    screen.activate(nav("sessions"))
+    assert screen.navigations().is_empty()
+    screen.activate(nav("compare"))
+    assert screen.navigations() == ["#/compare"]
+}
+
+test "an idle application asks for nothing until the location arrives" {
+    let app = App.idle()
+    assert app.take_outbox().is_empty()
+    app.receive(.Hash { hash: "" })
+    assert app.take_outbox() == [procscope.dashboard.host.Outbound.Fetch { id: 1, url: "/api/runs" }]
+    assert app.take_outbox().is_empty()
+}

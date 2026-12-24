@@ -1,0 +1,78 @@
+/// Pins the JSON and SQLite spellings the dashboard and recorded databases rely on.
+namespace procscope.core.model_tests
+
+test "process and tree samples round trip through JSON" {
+    let sample = procscope.core.model.ProcessSample {
+        pid: 42, ppid: 1, name: "web (renderer)", cmdline: "web --renderer", cpu_pct: 12.5, rss_bytes: 1024,
+        pss_bytes: 512, threads: 4, fds: 7, gpu_pct: .None, vram_bytes: .None,
+    }
+    let json = std.json.encode(sample)
+    assert json.contains(r#""gpu_pct":null"#)
+    assert std.json.decode<procscope.core.model.ProcessSample>(json)? == sample
+
+    let tree = procscope.core.model.TreeSample {
+        t_ms: 250, rss_bytes: 2048, pss_bytes: 1024, cpu_pct: 25.0, gpu_pct: .Some(30.0),
+        vram_bytes: .Some(4096), threads: 8, fds: 14,
+    }
+    assert std.json.decode<procscope.core.model.TreeSample>(std.json.encode(tree))? == tree
+}
+
+test "process events carry a kind tag" {
+    let spawn = procscope.core.model.ProcessEvent.Spawn { pid: 10, ppid: 5, name: "child" }
+    assert std.json.encode(spawn) == r#"{"kind":"spawn","pid":10,"ppid":5,"name":"child"}"#
+    assert std.json.decode<procscope.core.model.ProcessEvent>(std.json.encode(spawn))? == spawn
+    let exit = procscope.core.model.ProcessEvent.Exit { pid: 10, name: "child" }
+    assert std.json.encode(exit) == r#"{"kind":"exit","pid":10,"name":"child"}"#
+    assert std.json.decode<procscope.core.model.ProcessEvent>(std.json.encode(exit))? == exit
+}
+
+test "run metadata round trips through JSON" {
+    let meta = procscope.core.model.RunMeta {
+        id: .Some(3), app: "web", command: ["web", "--dev"], tag: .Some("baseline"), git_branch: .Some("main"),
+        git_commit: .Some("abc123"), mode: .Run, interval_ms: 250, started_at_ms: 1700000000000,
+        ended_at_ms: .None, exit_code: .None,
+    }
+    let json = std.json.encode(meta)
+    assert json.contains(r#""mode":"run""#)
+    assert std.json.decode<procscope.core.model.RunMeta>(json)? == meta
+}
+
+test "stored spellings match the JSON spellings" {
+    for mode in procscope.core.model.RUN_MODES {
+        assert std.json.encode(mode) == "\"${mode.as_str()}\""
+        assert procscope.core.model.RunMode.parse(mode.as_str()) == .Some(mode)
+    }
+    assert procscope.core.model.RunMode.parse("unknown") == .None
+    for stream in procscope.core.model.LOG_STREAMS {
+        assert std.json.encode(stream) == "\"${stream.as_str()}\""
+        assert procscope.core.model.LogStream.parse(stream.as_str()) == .Some(stream)
+    }
+    assert procscope.core.model.LogStream.parse("unknown") == .None
+    for kind in procscope.core.model.EVENT_KINDS {
+        assert std.json.encode(kind) == "\"${kind.as_str()}\""
+        assert std.json.decode<procscope.core.model.EventKind>(std.json.encode(kind))? == kind
+        assert procscope.core.model.EventKind.parse(kind.as_str()) == .Some(kind)
+    }
+    assert procscope.core.model.EventKind.parse("unknown") == .None
+    for metric in procscope.core.model.STAT_METRICS {
+        assert std.json.encode(metric) == "\"${metric.as_str()}\""
+        assert procscope.core.model.StatMetric.parse(metric.as_str()) == .Some(metric)
+    }
+}
+
+test "only spikes and leaks count as alerts" {
+    let alerts: u64 = 0
+    for kind in procscope.core.model.EVENT_KINDS {
+        let text = kind.as_str()
+        assert kind.is_alert() == (text.starts_with("spike_") || text.ends_with("_leak"))
+        if kind.is_alert() { alerts += 1 }
+    }
+    assert alerts == 6
+}
+
+test "event details are embedded as a JSON object" {
+    let event = procscope.core.model.NewEvent { kind: .Mark, t_ms: 5, message: "m", details: r#"{"a":1}"# }
+    let json = std.json.encode(event)
+    assert json.contains(r#""details":{"a":1}"#)
+    assert std.json.decode<procscope.core.model.NewEvent>(json)?.details == r#"{"a":1}"#
+}

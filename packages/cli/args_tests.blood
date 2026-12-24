@@ -1,0 +1,83 @@
+/// Command lines and the pages that explain them.
+namespace procscope.cli
+
+priv fn parsed(words: Vec<str>) -> Invocation fails { Stop } {
+    parse_arguments([Word { text: word.clone(), valid: true } for word in words])?
+}
+
+priv fn refusal(words: Vec<str>) -> Stop {
+    parsed(words) catch { stop => return stop }
+    Stop { text: "", code: 0 }
+}
+
+test "run keeps the arguments of the target, hyphens included" {
+    let .Record { options, target: .Launch { command } } =
+        parsed(["run", "--db", "a.db", "--tag=t", "--interval", "200ms", "--", "sh", "-c", "exit 0", "--db"])?
+        else { assert false; return }
+    assert options.db == .Some("a.db")
+    assert options.tag == .Some("t")
+    assert options.interval_ns == 200_000_000
+    assert command == ["sh", "-c", "exit 0", "--db"]
+}
+
+test "the interval defaults to 250 ms" {
+    let .Record { options, target: .Attach { pid, name } } = parsed(["attach", "--pid", "7"])? else { assert false; return }
+    assert options.interval_ns == DEFAULT_INTERVAL_NS && DEFAULT_INTERVAL_NS == 250_000_000
+    assert pid == .Some(7)
+    assert name.is_none()
+}
+
+test "the database option is accepted before and after the command" {
+    let orders: Vec<Vec<str>> = [["--db", "x.db", "diff", "1", "2"], ["diff", "1", "2", "--db", "x.db"]]
+    for words in orders {
+        let .Inspect { db, query: .Diff { run_a, run_b } } = parsed(words)? else { assert false; return }
+        assert db == .Some("x.db")
+        assert run_a == 1 && run_b == 2
+    }
+}
+
+test "help succeeds and mistakes exit with 2" {
+    assert refusal(["--help"]).code == 0
+    assert refusal(["run", "--help"]).text.contains("Usage: procscope run")
+    assert refusal([]).code == 2
+    assert refusal(["run"]).code == 2
+    assert refusal(["attach", "--pid", "1", "--name", "x"]).text.contains("cannot be used with")
+    assert refusal(["mark", "a", "--tag", "x"]).text.starts_with("error: unexpected argument '--tag' found\n")
+    assert refusal(["mart"]).text.contains("'mark'")
+}
+
+test "intervals follow humantime and stay between 200 and 500 ms" {
+    assert parse_interval("200ms")? == 200_000_000
+    assert parse_interval("250ms 1us")? == 250_001_000
+    assert parse_interval("500ms")? == 500_000_000
+    for bad in ["", "250", "ms", "199ms", "501ms", "1s", "250 parsecs"] { assert (try parse_interval(bad)) is .Err(_) }
+}
+
+test "ui listens on port 4747 unless another one is given" {
+    let .Serve { db, port } = parsed(["ui"])? else { assert false; return }
+    assert db.is_none() && port == 4_747
+    let .Serve { db: given, port: other } = parsed(["--db", "x.db", "ui", "--port", "0"])? else { assert false; return }
+    assert given == .Some("x.db") && other == 0
+    assert refusal(["ui", "--port", "65536"]).text.starts_with(
+        "error: invalid value '65536' for '--port <PORT>': 65536 is not in 0..=65535\n",
+    )
+    assert refusal(["ui", "--port", "http"]).code == 2
+    assert refusal(["ui", "--host", "0.0.0.0"]).text.starts_with("error: unexpected argument '--host' found\n")
+}
+
+test "help lists ui after the other commands" {
+    assert refusal(["--help"]).text.contains(
+        "  export  Export a recorded run as JSON\n  ui      Serve the local web dashboard\n  help    ",
+    )
+    assert refusal(["ui", "--help"]).text == """
+        Serve the local web dashboard
+
+        Usage: procscope ui [OPTIONS]
+
+        Options:
+              --db <PATH>    Path to the SQLite database
+              --port <PORT>  Port on 127.0.0.1; 0 picks a free one [default: 4747]
+          -h, --help         Print help
+
+        """
+}

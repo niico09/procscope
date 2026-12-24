@@ -1,0 +1,121 @@
+/// Timestamped capture of the target's output, passed through to the terminal.
+///
+/// Each stream has its own task that only reads, echoes and queues, so the target never waits for
+/// sampling or for the database: its pipe is drained even while a flush is held back by a lock.
+namespace procscope.cli
+
+/// Bytes asked for in one read: the default capacity of a Linux pipe.
+priv const READ_CHUNK_BYTES: u64 = 65_536
+/// Bytes written at once. A pipe or terminal reported as writable takes this many without blocking.
+priv const WRITE_CHUNK_BYTES: u64 = 4_096
+
+/// What a relay tells the sampling loop.
+priv enum LogMessage {
+    /// One captured line.
+    Line { line: procscope.core.model.LogLine },
+    /// The stream ended.
+    Done,
+}
+
+/// One output stream of the target and where it is echoed.
+@derive(Copy)
+pub struct Relay {
+    stream: procscope.core.model.LogStream,
+    /// Pipe the target writes to.
+    source: i32,
+    /// Descriptor that receives the same bytes.
+    echo: i32,
+    /// Monotonic instant of `t_ms = 0`.
+    start_ns: u64,
+    /// Descriptor of the signal that ends the relay early.
+    stop: i32,
+}
+
+/// Copies the stream line by line until it ends or the stop signal is raised, queuing every line in
+/// `lines`. The last message is always `Done`.
+///
+/// Lines are echoed byte for byte. A line without an end is echoed when the stream ends.
+pub fn Relay.run(relay: Relay, lines: std.sync.Channel<LogMessage>)
+    needs { std.sys.Poll, std.os.Libc, std.sys.Clock, std.Log }
+{
+    relay.transfer(lines) catch {
+        error => log_warning("failed to read the target's ${relay.stream.as_str()}", "$error")
+    }
+    let _ = lines.send(.Done)
+}
+
+pub fn Relay.transfer(relay: Relay, lines: std.sync.Channel<LogMessage>)
+    needs { std.sys.Poll, std.os.Libc, std.sys.Clock } fails { std.sys.IoError }
+{
+    let input = Watch.open(relay.source, .Readable, relay.stop)?
+    defer Watch.close(mut input)
+    let output = Watch.open(relay.echo, .Writable, relay.stop)?
+    defer Watch.close(mut output)
+    let chunk: Vec<u8> = Vec.filled(READ_CHUNK_BYTES, 0)
+    let pending = std.bytes.Bytes.new()
+    while Watch.wait(mut input)? == .Ready {
+        let count = read_some(relay.source, mut chunk)?
+        if count == 0 {
+            if !pending.is_empty() { relay.emit(pending.view_of(), mut output, lines) }
+            break
+        }
+        let complete = after_last_newline(chunk[0..count])
+        if complete == 0 {
+            pending.push_bytes(chunk[0..count])
+            continue
+        }
+        pending.push_bytes(chunk[0..complete])
+        relay.emit(pending.view_of(), mut output, lines)
+        pending.clear()
+        pending.push_bytes(chunk[complete..count])
+    }
+}
+
+/// Length of the part of `bytes` that ends with its last newline.
+priv fn after_last_newline(bytes: [u8]) -> u64 {
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] != '\n' { end -= 1 }
+    end
+}
+
+/// Echoes `bytes` and queues the lines in them with the current time.
+pub fn Relay.emit(relay: Relay, bytes: [u8], mut output: Watch, lines: std.sync.Channel<LogMessage>)
+    needs { std.sys.Poll, std.os.Libc, std.sys.Clock }
+{
+    let t_ms = elapsed_ms(relay.start_ns)
+    // The terminal may be gone while the target runs on. Its output is still captured.
+    let _ = try write_until_stopped(relay.echo, bytes, mut output)
+    let start: u64 = 0
+    while start < bytes.len() {
+        let end = start
+        while end < bytes.len() && bytes[end] != '\n' { end += 1 }
+        let _ = lines.send(.Line(procscope.core.model.LogLine {
+            t_ms, stream: relay.stream, pid: .None, line: line_text(bytes[start..end]),
+        }))
+        start = end + 1
+    }
+}
+
+/// A line's text without its carriage return; invalid UTF-8 is replaced.
+priv fn line_text(bytes: [u8]) -> str {
+    let length = bytes.len()
+    if length > 0 && bytes[length - 1] == '\r' { length -= 1 }
+    std.text.from_utf8_lossy(bytes[0..length])
+}
+
+/// Writes `bytes`, giving up when the stop signal is raised so that a blocked terminal cannot keep
+/// procscope from exiting.
+priv fn write_until_stopped(fd: i32, bytes: [u8], mut output: Watch)
+    needs { std.sys.Poll, std.os.Libc } fails { std.sys.IoError }
+{
+    let written: u64 = 0
+    while written < bytes.len() {
+        if Watch.wait(mut output)? == .Stopped { return }
+        let end = std.num.min(bytes.len(), written + WRITE_CHUNK_BYTES)
+        let count: i64 = std.os.Libc.write(fd, bytes[written..end]) catch {
+            std.os.Errno { code } if code == std.os.EINTR || code == std.os.EAGAIN => 0,
+            std.os.Errno { code } => fail std.sys.io_of(code, "")
+        }
+        written += count.to_u64()
+    }
+}

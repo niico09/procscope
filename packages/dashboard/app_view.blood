@@ -1,0 +1,82 @@
+/// Draws the shell around the mounted page and connects both to `ui`.
+namespace procscope.dashboard.app_view
+
+priv const CONTENT_MAX_W: f32 = 1380.0
+priv const PAGE_PAD: f32 = 24.0
+priv const FOOTER: str = "procscope local dashboard · read-only view of recorded sessions"
+
+/// The whole window.
+pub fn draw(app: procscope.dashboard.app.App, mut v: ui.View<procscope.dashboard.app.Msg>) {
+    let background = v.style(ui.Style { bg: .Some(procscope.dashboard.widgets.ink(procscope.dashboard.widgets.BG)) })
+    let width = (v.width() - 2.0 * PAGE_PAD).min(CONTENT_MAX_W - 2.0 * PAGE_PAD).max(1.0)
+    v.col("root", ui.Box { style: background, w: .Fill, h: .Fill }) { mut v =>
+        header(app.route(), mut v)
+        v.scroll("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.row("center", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets.xy(0.0, PAGE_PAD) }) { mut v =>
+                v.col("page", ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 16.0 }) { mut v => page(app, width, mut v) }
+            }
+            v.row("footer", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(PAGE_PAD, 16.0) }) { mut v =>
+                procscope.dashboard.widgets.label(
+                    mut v, "text", FOOTER, 12.0, ui.FACE_REGULAR, procscope.dashboard.widgets.MUTED,
+                )
+            }
+        }
+    }
+}
+
+/// Applies a message; the shell performs no effect of its own.
+pub fn on(
+    mut app: procscope.dashboard.app.App, move msg: procscope.dashboard.app.Msg,
+    move cmds: ui.Cmds<procscope.dashboard.app.Msg>,
+) -> ui.Cmds<procscope.dashboard.app.Msg> {
+    app.update(move msg)
+    move cmds
+}
+
+priv fn page(app: procscope.dashboard.app.App, width: f32, mut v: ui.View<procscope.dashboard.app.Msg>) {
+    match app.page {
+        .Sessions(sessions) => v.scope("sessions", { move msg => procscope.dashboard.app.Msg.Sessions(msg) }) { mut v =>
+            procscope.dashboard.sessions_view.draw(sessions, app.zone, width, mut v)
+        }
+        .Detail(detail) => v.scope("detail", { move msg => procscope.dashboard.app.Msg.Detail(msg) }) { mut v =>
+            procscope.dashboard.detail_view.draw(detail, width, mut v)
+        }
+        .Compare(comparator) => v.scope("compare", { move msg => procscope.dashboard.app.Msg.Compare(msg) }) { mut v =>
+            procscope.dashboard.comparator_view.draw(comparator, width, mut v)
+        }
+        .Vacant => ()
+    }
+}
+
+priv fn header(route: procscope.dashboard.router.Route, mut v: ui.View<procscope.dashboard.app.Msg>) {
+    let style = v.style(ui.Style {
+        bg: .Some(procscope.dashboard.widgets.ink(procscope.dashboard.widgets.SURFACE)), pad: ui.Insets.xy(PAGE_PAD, 10.0)
+    })
+    v.row("header", ui.Box { style, w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        procscope.dashboard.widgets.link(
+            mut v, "brand", "procscope", 18.0, procscope.dashboard.widgets.TEXT, .Go { route: .Sessions },
+        )
+        procscope.dashboard.widgets.label(
+            mut v, "tag", "dashboard", 11.0, ui.FACE_SEMIBOLD, procscope.dashboard.widgets.ACCENT,
+        )
+        v.spacer("gap", .Fixed { pt: 16.0 }, .Fixed { pt: 1.0 })
+        let in_compare = route is .Compare { .. }
+        navigation(mut v, "sessions", "Sessions", !in_compare, .Sessions)
+        navigation(mut v, "compare", "Compare", in_compare, .Compare { a: .None, b: .None })
+    }
+}
+
+priv fn navigation(
+    mut v: ui.View<procscope.dashboard.app.Msg>, key: str, content: str, is_current: bool,
+    move route: procscope.dashboard.router.Route,
+) {
+    let bg = if is_current { procscope.dashboard.widgets.ink(procscope.dashboard.widgets.SURFACE_3) } else { ui.Color.clear() }
+    let color = if is_current { procscope.dashboard.widgets.TEXT } else { procscope.dashboard.widgets.MUTED }
+    let style = v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(procscope.dashboard.widgets.ink(procscope.dashboard.widgets.SURFACE_2))
+        radius: 6.0, pad: ui.Insets.xy(10.0, 6.0), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        color: .Some(procscope.dashboard.widgets.ink(color))
+    })
+    v.button_box(key, content, .Hug, .Hug, style, .Go { route })
+    v.describe(if is_current { ui.SELECTED } else { 0u8 }, "")
+}

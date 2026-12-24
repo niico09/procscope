@@ -1,0 +1,35 @@
+/// Optional criteria for run and log queries.
+namespace procscope.store
+
+/// Filters for `Store.list_runs`. Every field is optional, and the substring filters (`app`,
+/// `tag`, `branch`, `commit`) ignore case.
+pub struct RunFilter {
+    /// Substring match on the application name.
+    pub app: Option<str> = .None,
+    /// Substring match on the tag.
+    pub tag: Option<str> = .None,
+    /// Substring match on the git branch.
+    pub branch: Option<str> = .None,
+    /// Substring match on the git commit.
+    pub commit: Option<str> = .None,
+    /// Inclusive lower bound on `started_at_ms`.
+    pub from_ms: Option<u64> = .None,
+    /// Inclusive upper bound on `started_at_ms`.
+    pub to_ms: Option<u64> = .None,
+    /// Maximum number of runs returned.
+    pub limit: Option<u32> = .None,
+}
+
+/// Filters for `Store.logs`. Every field is optional.
+pub struct LogFilter {
+    /// Inclusive lower bound on `t_ms`.
+    pub from_ms: Option<u64> = .None,
+    /// Inclusive upper bound on `t_ms`.
+    pub to_ms: Option<u64> = .None,
+    /// Only lines from this stream.
+    pub stream: Option<procscope.core.model.LogStream> = .None,
+    /// Literal, case-insensitive substring match (Unicode-aware).
+    pub q: Option<str> = .None,
+    /// Maximum number of lines returned; `.None` returns every match.
+    pub limit: Option<u64> = .None,
+}

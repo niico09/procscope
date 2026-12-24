@@ -1,0 +1,4 @@
+Package {
+    name: "procscope.proc"
+    deps: [Dep { name: "procscope.core" }]
+}

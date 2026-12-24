@@ -1,0 +1,69 @@
+/// End-of-run anomaly analysis and summary persistence.
+namespace procscope.cli
+
+/// The summary stored with a finished run. Its fields are the JSON keys, in alphabetical order as
+/// the Rust version wrote them.
+@derive(std.Json)
+priv struct SummaryDocument {
+    alert_count: u64,
+    max_cpu_pct: Option<f64>,
+    max_gpu_pct: Option<f64>,
+    max_pss_bytes: Option<u64>,
+    max_rss_bytes: Option<u64>,
+    max_vram_bytes: Option<u64>,
+}
+
+/// The summary of a run that failed before it sampled anything.
+@derive(std.Json)
+priv struct ErrorSummaryDocument {
+    alert_count: u64,
+    error: str,
+    max_cpu_pct: Option<f64>,
+    max_gpu_pct: Option<f64>,
+    max_pss_bytes: Option<u64>,
+    max_rss_bytes: Option<u64>,
+    max_vram_bytes: Option<u64>,
+}
+
+/// Runs the deterministic anomaly engine over the persisted series and logs, stores what it detects
+/// and finishes the run with a summary of its maxima and alert count.
+priv fn analyze_and_finish(mut store: procscope.store.Store, run_id: i64, ended_at_ms: u64, exit_code: Option<i32>)
+    needs { std.sys.Fs, std.sys.Clock } fails { Failure }
+{
+    let input = store.analysis_input(run_id) catch {
+        error => fail store_failure(error).context("failed to load series and logs for run $run_id")
+    }
+    let detected = procscope.core.anomaly.analyze_with_defaults(input)
+    if !detected.is_empty() {
+        let _ = store.insert_events(run_id, detected) catch {
+            error => fail store_failure(error).context("failed to persist anomaly events for run $run_id")
+        }
+    }
+    let run = store.get_run(run_id) catch {
+        error => fail store_failure(error).context("failed to compute summary for run $run_id")
+    }
+    store.finish_run(run_id, ended_at_ms, exit_code, .Some(summary_json(run))) catch {
+        error => fail store_failure(error).context("failed to finalize run $run_id")
+    }
+}
+
+priv fn summary_json(run: procscope.core.model.RunSummary) -> str {
+    std.json.encode(SummaryDocument {
+        alert_count: run.alert_count, max_cpu_pct: run.max_cpu_pct, max_gpu_pct: run.max_gpu_pct,
+        max_pss_bytes: run.max_pss_bytes, max_rss_bytes: run.max_rss_bytes, max_vram_bytes: run.max_vram_bytes,
+    })
+}
+
+/// Finishes a run whose startup failed, so no row stays without an end. The startup failure is what
+/// the user must see, so a second failure here is only logged.
+priv fn finalize_failed_run(mut store: procscope.store.Store, run_id: i64, message: str)
+    needs { std.sys.Fs, std.sys.Clock, std.Log }
+{
+    let summary = std.json.encode(ErrorSummaryDocument {
+        alert_count: 0, error: message.clone(), max_cpu_pct: .None, max_gpu_pct: .None, max_pss_bytes: .None,
+        max_rss_bytes: .None, max_vram_bytes: .None,
+    })
+    store.finish_run(run_id, unix_now_ms(), .None, .Some(summary)) catch {
+        error => log_warning("failed to finalize run $run_id after a startup failure", error.message())
+    }
+}

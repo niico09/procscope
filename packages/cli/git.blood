@@ -1,0 +1,104 @@
+/// Git branch and commit detection by reading `.git` files directly.
+///
+/// No process is started: the detection reads `HEAD`, loose refs, `packed-refs` and the
+/// `gitdir`/`commondir` files of worktrees. Whatever cannot be read simply leaves the run without
+/// git metadata, because profiling must work outside a repository.
+namespace procscope.cli
+
+/// Symbolic refs followed before a ref is considered unresolvable.
+priv const MAX_REF_DEPTH: u64 = 8
+
+/// Git context found at run start.
+priv struct GitInfo {
+    /// Current branch name, absent when detached or outside a repository.
+    branch: Option<str> = .None,
+    /// Current commit object id, absent outside a repository or on an unborn branch.
+    commit: Option<str> = .None,
+}
+
+/// The branch and commit of the repository that contains the absolute directory `start`.
+priv fn detect_git(start: str) -> GitInfo needs { std.sys.Fs } {
+    let .Some(git_dir) = find_git_dir(start) else { return GitInfo {} }
+    let .Some(head) = trimmed_text(std.path.join(git_dir, "HEAD")) else { return GitInfo {} }
+    if head.starts_with("ref:") {
+        let reference = std.text.trim(head[4..head.len])
+        let commit = resolve_ref(git_dir, resolve_common_dir(git_dir), reference, 0)
+        let branch: Option<str> = if reference.starts_with("refs/heads/") {
+            .Some(reference[11..reference.len].clone())
+        } else {
+            .None
+        }
+        return GitInfo { branch, commit }
+    }
+    if is_object_id(head) { GitInfo { commit: .Some(head) } } else { GitInfo {} }
+}
+
+/// The file's text without surrounding white space, or `.None` when it is not a readable text file.
+priv fn trimmed_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(path)).ok()?
+    .Some(std.text.trim(text))
+}
+
+/// What `path` is, following symbolic links; `.None` when nothing readable is there.
+priv fn file_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let stat = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()?
+    .Some(stat.kind)
+}
+
+priv fn find_git_dir(start: str) -> Option<str> needs { std.sys.Fs } {
+    loop (dir: str = start.clone()) {
+        let candidate = std.path.join(dir, ".git")
+        match file_kind(candidate) {
+            .Some(.Dir) => break .Some(candidate),
+            .Some(.File) => {
+                let contents = trimmed_text(candidate)?
+                if !contents.starts_with("gitdir:") { break .None }
+                let target = std.text.trim(contents[7..contents.len])
+                break if target.is_empty() { .None } else { .Some(std.path.join(dir, target)) }
+            }
+            _ => {}
+        }
+        match (try std.path.parent(dir)).ok() {
+            .Some(parent) if !parent.is_empty() => continue(parent),
+            _ => break .None,
+        }
+    }
+}
+
+/// The directory that holds the refs shared by every worktree.
+priv fn resolve_common_dir(git_dir: str) -> str needs { std.sys.Fs } {
+    std.path.join(git_dir, trimmed_text(std.path.join(git_dir, "commondir")) ?? "")
+}
+
+priv fn resolve_ref(git_dir: str, common_dir: str, reference: str, depth: u64) -> Option<str> needs { std.sys.Fs } {
+    if depth > MAX_REF_DEPTH { return .None }
+    for base in [git_dir.clone(), common_dir.clone()] {
+        let value = trimmed_text(std.path.join(base, reference)) ?? ""
+        if value.starts_with("ref:") {
+            return resolve_ref(git_dir, common_dir, std.text.trim(value[4..value.len]), depth + 1)
+        }
+        if is_object_id(value) { return .Some(value) }
+    }
+    let packed = read_packed_ref(git_dir, reference)
+    if packed.is_some() || git_dir == common_dir { return packed }
+    read_packed_ref(common_dir, reference)
+}
+
+priv fn read_packed_ref(dir: str, reference: str) -> Option<str> needs { std.sys.Fs } {
+    let contents = trimmed_text(std.path.join(dir, "packed-refs"))?
+    for raw in std.text.lines(contents) {
+        let line = std.text.trim(raw)
+        if line.starts_with("#") || line.starts_with("^") { continue }
+        let fields = std.text.split_whitespace(line)
+        if fields.len() >= 2 && fields[1] == reference && is_object_id(fields[0]) { return .Some(fields[0].clone()) }
+    }
+    .None
+}
+
+/// Whether `value` is a SHA-1 or SHA-256 object id.
+priv fn is_object_id(value: str) -> bool {
+    if value.len != 40 && value.len != 64 { return false }
+    let bytes: [u8] = value
+    for byte in bytes { if !std.text.is_ascii_hexdigit(byte) { return false } }
+    true
+}

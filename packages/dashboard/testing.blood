@@ -1,0 +1,272 @@
+/// A headless dashboard for view tests: real routing, layout and input, with a scripted server.
+namespace procscope.dashboard.testing
+
+priv const WINDOW_W: f32 = 1400.0
+priv const WINDOW_H: f32 = 3000.0
+
+/// Something a test needs and the screen or the traffic does not have.
+@derive(std.Eq, Show)
+pub struct Missing {
+    /// What was looked for.
+    what: str
+}
+
+/// One line of text on the screen and the element that declares it.
+pub struct ScreenText {
+    /// Identity of the element.
+    id: ui.Id
+    /// Its text.
+    text: str
+}
+
+/// An open dashboard.
+pub struct Screen {
+    /// Application state.
+    app: procscope.dashboard.app.App
+    /// Everything the application asked of the host, oldest first.
+    sent: Vec<procscope.dashboard.host.Outbound>
+    priv scene: ui.Scene<procscope.dashboard.app.Msg>
+    priv shell: ui.FakeShell
+}
+
+/// A dashboard at `hash` whose first requests are still unanswered.
+pub fn Screen.open(hash: str) -> Screen {
+    let screen = Screen {
+        app: procscope.dashboard.app.App.open(hash), sent: [], shell: ui.FakeShell {}
+        scene: ui.Scene.open<procscope.dashboard.app.Msg>(256, WINDOW_W, WINDOW_H)
+    }
+    screen.settle()
+    screen
+}
+
+/// A dashboard at `hash` with every request answered from the contract fixtures.
+pub fn Screen.loaded(hash: str) -> Screen {
+    let screen = Screen.open(hash)
+    screen.serve()
+    screen
+}
+
+/// Delivers a host message and draws the result.
+pub fn Screen.receive(mut screen: Screen, move message: procscope.dashboard.host.Inbound) {
+    screen.app.receive(move message)
+    screen.settle()
+}
+
+/// Answers the open request for `url` with `body`.
+pub fn Screen.respond(mut screen: Screen, url: str, status: u32, body: str) fails { Missing } {
+    let .Some(id) = screen.request(url) else { fail Missing { what: "no request for $url" } }
+    screen.receive(.Response { id, status, body: body.clone() })
+}
+
+/// Breaks the open request for `url` with a transport error.
+pub fn Screen.break_request(mut screen: Screen, url: str, message: str) fails { Missing } {
+    let .Some(id) = screen.request(url) else { fail Missing { what: "no request for $url" } }
+    screen.receive(.Failure { id, message: message.clone() })
+}
+
+/// Answers every request sent so far from the fixtures; answers nobody waits for are ignored.
+pub fn Screen.serve(mut screen: Screen) {
+    let next: u64 = 0
+    while next < screen.sent.len() {
+        if screen.sent[next] is .Fetch { id, url } {
+            if fixture(url) is .Some(body) { screen.receive(.Response { id, status: 200, body }) }
+        }
+        next += 1
+    }
+}
+
+/// Id of the latest request for `url`.
+pub fn Screen.request(screen: Screen, url: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for message in screen.sent { if message is .Fetch { id, url: sent } && sent == url { found = .Some(id) } }
+    found
+}
+
+/// Every requested URL, oldest first.
+pub fn Screen.requests(screen: Screen) -> Vec<str> {
+    let urls: Vec<str> = []
+    for message in screen.sent { if message is .Fetch { url, .. } { urls.push(url.clone()) } }
+    urls
+}
+
+/// Every location the application asked for, oldest first.
+pub fn Screen.navigations(screen: Screen) -> Vec<str> {
+    let hashes: Vec<str> = []
+    for message in screen.sent { if message is .Navigate { hash } { hashes.push(hash.clone()) } }
+    hashes
+}
+
+/// Whether the request `id` was abandoned.
+pub fn Screen.is_cancelled(screen: Screen, id: u64) -> bool {
+    screen.sent.contains(procscope.dashboard.host.Outbound.Cancel { id })
+}
+
+/// Activates a button, link or row, as a click or the keyboard would.
+pub fn Screen.activate(mut screen: Screen, id: ui.Id) { screen.input(.Activate { id }) }
+
+/// Presses and releases the primary button at `x` points inside the element, half way down.
+pub fn Screen.click_at(mut screen: Screen, id: ui.Id, x: f32) fails { Missing } {
+    let .Some(rect) = screen.scene.rect_of(id) else { fail Missing { what: "element is not on screen" } }
+    let y = rect.y + rect.h / 2.0
+    screen.input(.Down { x: rect.x + x, y })
+    screen.input(.Up { x: rect.x + x, y })
+}
+
+/// Presses twice in quick succession at `x` points inside the element.
+pub fn Screen.double_click_at(mut screen: Screen, id: ui.Id, x: f32) fails { Missing } {
+    screen.click_at(id, x)?
+    screen.click_at(id, x)?
+}
+
+/// Drags the primary button from one offset inside the element to another.
+pub fn Screen.drag(mut screen: Screen, id: ui.Id, from: f32, to: f32) fails { Missing } {
+    let .Some(rect) = screen.scene.rect_of(id) else { fail Missing { what: "an element to drag over" } }
+    let y = rect.y + rect.h / 2.0
+    screen.input(.Down { x: rect.x + from, y })
+    screen.input(.Move { x: rect.x + to, y })
+    screen.input(.Up { x: rect.x + to, y })
+}
+
+/// Toggles the button labeled `label` somewhere below `base`, whatever line it wrapped to.
+pub fn Screen.activate_kind(mut screen: Screen, base: ui.Id, label: str) fails { Missing } {
+    for line in 0..10 {
+        let id = base.index(line).child(label)
+        if screen.has(id) { screen.activate(id); return }
+    }
+    fail Missing { what: label.clone() }
+}
+
+/// Horizontal offset, inside the plot element, of the time `t_ms` of an unzoomed chart.
+pub fn Screen.plot_x(
+    screen: Screen, id: ui.Id, model: procscope.dashboard.chart_model.ChartModel, t_ms: u64,
+) -> Option<f32> {
+    let .Some(rect) = screen.scene.rect_of(id) else { return .None }
+    procscope.dashboard.chart_view.time_x(model, rect.w, t_ms)
+}
+
+/// Number of chart axis labels that read `text`.
+pub fn Screen.painted(screen: Screen, text: str) -> u64 {
+    let total: u64 = 0
+    for mark in screen.scene.slab.v.decl.paint_texts { if screen.slice(mark.byte_off.to_u64(), mark.byte_len.to_u64()) == text { total += 1 } }
+    total
+}
+
+/// Replaces the text of a field.
+pub fn Screen.type_into(mut screen: Screen, id: ui.Id, text: str) fails { Missing } {
+    screen.input(.Focus { id })
+    let .Some(old) = screen.text_of(id) else { fail Missing { what: "not a text field" } }
+    let selection = ui.FieldSelection { anchor: 0, caret: old.len() }
+    let change = if text.is_empty() { ui.FieldChange { operation: .Backspace, selection } }
+        else { ui.FieldChange { operation: .Type, selection, text: text.clone() } }
+    let accepted = screen.scene.edit_field_with(
+        mut screen.app, id, change, procscope.dashboard.app_view.draw, procscope.dashboard.app_view.on,
+    )
+    if !accepted { fail Missing { what: "an editable field" } }
+    screen.settle()
+}
+
+/// The focused element.
+pub fn Screen.focused(screen: Screen) -> ui.Id { screen.scene.focused() }
+
+/// Accessibility flags of a control, or `.None` when it is not one.
+pub fn Screen.flags(screen: Screen, id: ui.Id) -> Option<u8> {
+    if screen.scene.a11y.node(id) is .Some(node) { .Some(node.flags) } else { .None }
+}
+
+/// Whether the screen has the element.
+pub fn Screen.has(screen: Screen, id: ui.Id) -> bool { screen.scene.slab.v.decl.find(id) is .Some(_) }
+
+/// Text declared by one element.
+pub fn Screen.text_of(screen: Screen, id: ui.Id) -> Option<str> {
+    if screen.scene.slab.v.decl.find(id) is .Some(index) { .Some(screen.declared(index.to_u64())) } else { .None }
+}
+
+/// Every text on the screen, in drawing order.
+pub fn Screen.texts(screen: Screen) -> Vec<ScreenText> {
+    let out: Vec<ScreenText> = []
+    for i in 0..screen.scene.slab.v.decl.len() {
+        let text = screen.declared(i)
+        if !text.is_empty() { out.push(ScreenText { id: screen.scene.slab.v.decl.id[i], text }) }
+    }
+    out
+}
+
+/// Whether some text on the screen contains `part`.
+pub fn Screen.shows(screen: Screen, part: str) -> bool {
+    for found in screen.texts() { if found.text.contains(part) { return true } }
+    false
+}
+
+/// Number of elements whose whole text is `text`.
+pub fn Screen.count(screen: Screen, text: str) -> u64 {
+    let total: u64 = 0
+    for found in screen.texts() { if found.text == text { total += 1 } }
+    total
+}
+
+/// The container of the page called `name`.
+pub fn page(name: str) -> ui.Id { ui.key("root").child("main").child("center").child("page").child(name) }
+
+/// The element reached from `base` through `keys`.
+pub fn within(base: ui.Id, keys: [str]) -> ui.Id {
+    let id = base
+    for key in keys { id = id.child(key) }
+    id
+}
+
+priv fn Screen.input(mut screen: Screen, input: ui.Input) {
+    screen.scene.input_with(
+        mut screen.app, input, procscope.dashboard.app_view.draw, procscope.dashboard.app_view.on,
+    )
+    screen.settle()
+}
+
+/// Collects outgoing messages and draws.
+priv fn Screen.settle(mut screen: Screen) {
+    for message in screen.app.take_outbox() { screen.sent.push(message.clone()) }
+    screen.scene.invalidate()
+    let _ = screen.scene.step_with(screen.app, mut screen.shell, ui.OutlineText {}, procscope.dashboard.app_view.draw)
+}
+
+priv fn Screen.declared(screen: Screen, index: u64) -> str {
+    let at = screen.scene.slab.v.decl.text_at[index].to_u64()
+    let len = screen.scene.slab.v.decl.text_len[index].to_u64()
+    screen.slice(at, len)
+}
+
+priv fn Screen.slice(screen: Screen, at: u64, len: u64) -> str {
+    let bytes: Vec<u8> = [screen.scene.slab.v.decl.bytes[at + i] for i in 0..len]
+    std.text.from_utf8(bytes) catch { std.Malformed {} => "\u{fffd}" }
+}
+
+/// Body the fixture server answers with, or `.None` for a resource it does not have.
+priv fn fixture(url: str) -> Option<str> {
+    let logs = "/api/runs/1/logs?"
+    if url.starts_with(logs) { return .Some(logs_between(url[logs.len()..url.len()].clone())) }
+    match url {
+        "/api/runs" => .Some(std.json.encode(procscope.dashboard.fixtures.runs()))
+        "/api/runs/1" => .Some(std.json.encode(procscope.dashboard.fixtures.run_detail()))
+        "/api/runs/1/samples" => .Some(std.json.encode(procscope.dashboard.fixtures.series()))
+        "/api/runs/1/process-samples" => .Some(std.json.encode(procscope.dashboard.fixtures.process_samples()))
+        "/api/runs/1/events" => .Some(std.json.encode(procscope.dashboard.fixtures.events()))
+        "/api/compare?a=1&b=2" => .Some(std.json.encode(procscope.dashboard.fixtures.comparison()))
+        _ => .None
+    }
+}
+
+/// The fixture log lines inside the requested time window.
+priv fn logs_between(query: str) -> str {
+    let from = bound(query, "from_ms") ?? 0
+    let to = bound(query, "to_ms") ?? 18446744073709551615
+    std.json.encode([line.clone() for line in procscope.dashboard.fixtures.logs() if line.t_ms >= from && line.t_ms <= to])
+}
+
+priv fn bound(query: str, name: str) -> Option<u64> {
+    for pair in query.split("&") {
+        if pair.starts_with("$name=") {
+            let parsed: Option<u64> = try std.num.parse_u64(pair[name.len() + 1..pair.len()])
+            return parsed
+        }
+    }
+    .None
+}

@@ -1,0 +1,163 @@
+/// Statement execution on top of the engine: scripts, bound writes, row visits and transactions.
+///
+/// Every value reaches the engine as a bound parameter. Rows are visited one at a time instead of
+/// collected, because the engine caps a collected result at 128 MiB.
+namespace procscope.store
+
+/// How a transaction takes its locks.
+@derive(Copy, std.Eq)
+priv enum Access {
+    /// One consistent snapshot; never blocks a writer.
+    Read,
+    /// The write lock up front, so contention shows before any statement runs.
+    Write,
+}
+
+/// Runs `body` in one transaction: committed when it returns, rolled back when it fails.
+priv fn in_transaction<T>(
+    mut db: bsqlite.Database,
+    access: Access,
+    body: (mut bsqlite.Database) -> Result<T, StoreError> from { body },
+) -> T needs { std.sys.Fs } fails { StoreError } {
+    run_script(mut db, if access == .Read { "BEGIN" } else { "BEGIN IMMEDIATE" })?
+    let committed = false
+    defer {
+        if !committed { rollback(mut db) }
+    }
+    let value = match move body(mut db) { .Ok(value) => value, .Err(error) => fail error }
+    run_script(mut db, "COMMIT")?
+    committed = true
+    value
+}
+
+/// Abandons the open transaction, if any. The failure that led here is the one worth reporting, and
+/// a rollback that fails leaves the engine refusing every later call.
+priv fn rollback(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    if !db.is_in_transaction() { return }
+    match (try db.exec("ROLLBACK")) { .Ok(_) | .Err(_) => () }
+}
+
+/// Runs SQL text that takes no parameters and discards any rows.
+priv fn run_script(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { StoreError } {
+    match (try db.exec(sql)) {
+        .Ok(_) => (),
+        .Err(cause) => fail sqlite_error(db, cause),
+    }
+}
+
+/// Runs one write with bound parameters and returns how many rows it changed.
+priv fn execute(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    match (try db.exec_params(sql, params)) {
+        .Ok(changed) => changed,
+        .Err(cause) => fail sqlite_error(db, cause),
+    }
+}
+
+/// Runs one prepared insert per element of `rows` and returns the assigned row ids.
+priv fn insert_each(
+    mut db: bsqlite.Database,
+    sql: str,
+    rows: Vec<Vec<bsqlite.OwnedVal>>,
+) -> Vec<i64> needs { std.sys.Fs } fails { StoreError } {
+    let ids: Vec<i64> = []
+    if rows.is_empty() { return ids }
+    let statement = prepare(mut db, sql)?
+    let ran = try {
+        for row in rows {
+            bind_all(db, mut statement, row)?
+            let _ = step(mut statement, mut db)?
+            ids.push(db.last_insert_rowid())
+            reset(mut statement, mut db)?
+        }
+    }
+    finish(move statement, mut db, move ran)?
+    ids
+}
+
+/// Visits the rows of one query in order until `visit` returns `false`.
+priv fn each_row(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+    visit: bsqlite.Statement -> Result<bool, StoreError> from { visit },
+) needs { std.sys.Fs } fails { StoreError } {
+    let statement = prepare(mut db, sql)?
+    let ran = try {
+        bind_all(db, mut statement, params)?
+        while step(mut statement, mut db)? is .Row {
+            match move visit(statement) {
+                .Ok(more) => if !more { break },
+                .Err(error) => fail error,
+            }
+        }
+    }
+    finish(move statement, mut db, move ran)?
+}
+
+priv fn prepare(mut db: bsqlite.Database, sql: str) -> bsqlite.Statement needs { std.sys.Fs } fails { StoreError } {
+    match move (try db.prepare(sql)) {
+        .Ok(statement) => statement,
+        .Err(cause) => fail sqlite_error(db, cause),
+    }
+}
+
+priv fn bind_all(db: bsqlite.Database, mut statement: bsqlite.Statement, params: [bsqlite.OwnedVal]) fails { StoreError } {
+    for index in 0..params.len() {
+        match (try statement.bind((index + 1).to_u32(), params[index])) {
+            .Ok(_) => (),
+            .Err(cause) => fail sqlite_error(db, cause),
+        }
+    }
+}
+
+priv fn step(mut statement: bsqlite.Statement, mut db: bsqlite.Database) -> bsqlite.StepResult needs { std.sys.Fs } fails { StoreError } {
+    match (try statement.step(mut db)) {
+        .Ok(result) => result,
+        .Err(cause) => fail sqlite_error(db, cause),
+    }
+}
+
+priv fn reset(mut statement: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError } {
+    match (try statement.reset(mut db)) {
+        .Ok(_) => (),
+        .Err(cause) => fail sqlite_error(db, cause),
+    }
+}
+
+/// Consumes the statement whatever happened, then reports the first failure.
+priv fn finish(
+    move statement: bsqlite.Statement,
+    mut db: bsqlite.Database,
+    move ran: Result<(),
+    StoreError>,
+) needs { std.sys.Fs } fails { StoreError } {
+    let ended = statement_failure(move statement, mut db)
+    if move ran is .Err(error) { fail error }
+    if ended is .Some(cause) { fail sqlite_error(db, cause) }
+}
+
+priv fn statement_failure(move statement: bsqlite.Statement, mut db: bsqlite.Database) -> Option<bsqlite.Error> needs { std.sys.Fs } {
+    match move bsqlite.Statement.finish(move statement, mut db) {
+        .Closed => .None,
+        .Failed(cause) => .Some(cause),
+        .WrongOwner(orphan) => {
+            release_orphan(move orphan)
+            .Some(.Usage)
+        }
+    }
+}
+
+/// Unreachable: a statement never leaves the function that prepared it on its own connection.
+priv fn release_orphan(move statement: bsqlite.Statement) {
+    let _: () = loop (current: bsqlite.Statement = move statement) {
+        match move bsqlite.Statement.release_closed(move current) {
+            .None => break,
+            .Some(live) => {
+                refuse_live_orphan(true)
+                continue(move live)
+            }
+        }
+    }
+}
+
+priv fn refuse_live_orphan(live: bool) { assert !live }

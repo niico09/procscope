@@ -1,0 +1,132 @@
+/// Conversions between domain values and SQLite cells.
+///
+/// SQLite integers are signed 64-bit. Writes saturate at `i64.MAX`; reads clamp negatives to zero,
+/// so a hand-edited database can never wrap into a huge count.
+namespace procscope.store
+
+priv const I64_MAX_AS_U64: u64 = 9_223_372_036_854_775_807
+
+priv fn u64_to_i64(value: u64) -> i64 {
+    if value > I64_MAX_AS_U64 { std.i64.MAX } else { value.to_i64() }
+}
+
+priv fn i64_to_u64(value: i64) -> u64 {
+    if value < 0 { 0 } else { value.to_u64() }
+}
+
+/// Out-of-range thread and descriptor counts read as `u32.MAX`, negatives included.
+priv fn i64_to_u32(value: i64) -> u32 {
+    if value < 0 || value > 4_294_967_295 { std.u32.MAX } else { value.to_u32() }
+}
+
+priv fn count_value(value: u64) -> bsqlite.OwnedVal { .Int(u64_to_i64(value)) }
+
+priv fn opt_count_value(value: Option<u64>) -> bsqlite.OwnedVal {
+    match value { .Some(count) => count_value(count), .None => .Null }
+}
+
+priv fn opt_i32_value(value: Option<i32>) -> bsqlite.OwnedVal {
+    match value { .Some(number) => .Int(number.to_i64()), .None => .Null }
+}
+
+/// SQLite has no NaN: binding one stores NULL.
+priv fn real_value(value: f64) -> bsqlite.OwnedVal {
+    if value.is_nan() { .Null } else { .Real(value) }
+}
+
+priv fn opt_real_value(value: Option<f64>) -> bsqlite.OwnedVal {
+    match value { .Some(number) => real_value(number), .None => .Null }
+}
+
+priv fn opt_text_value(value: Option<str>) -> bsqlite.OwnedVal {
+    match value { .Some(text) => bsqlite.OwnedVal.text(text), .None => .Null }
+}
+
+priv fn cell(row: bsqlite.Statement, column: u32) -> view bsqlite.OwnedVal from { row } fails { StoreError } {
+    match (try row.column(column)) {
+        .Ok(value) => value,
+        .Err(cause) => fail StoreError.Sqlite { cause, message: engine_text(cause) },
+    }
+}
+
+priv fn is_null_at(row: bsqlite.Statement, column: u32) -> bool fails { StoreError } {
+    cell(row, column)?.is_null()
+}
+
+priv fn i64_at(row: bsqlite.Statement, column: u32) -> i64 fails { StoreError } {
+    match cell(row, column)? { .Int(number) => number, _ => fail wrong_type(row, column)? }
+}
+
+priv fn u64_at(row: bsqlite.Statement, column: u32) -> u64 fails { StoreError } {
+    i64_to_u64(i64_at(row, column)?)
+}
+
+priv fn i32_at(row: bsqlite.Statement, column: u32) -> i32 fails { StoreError } {
+    let number = i64_at(row, column)?
+    if number < std.i32.MIN.to_i64() || number > std.i32.MAX.to_i64() { fail out_of_range(column, number) }
+    number.to_i32()
+}
+
+priv fn u32_at(row: bsqlite.Statement, column: u32) -> u32 fails { StoreError } {
+    let number = i64_at(row, column)?
+    if number < 0 || number > std.u32.MAX.to_i64() { fail out_of_range(column, number) }
+    number.to_u32()
+}
+
+/// A real cell; an integer one converts, as SQLite's numeric affinity allows either.
+priv fn f64_at(row: bsqlite.Statement, column: u32) -> f64 fails { StoreError } {
+    match cell(row, column)? {
+        .Real(number) => number,
+        .Int(number) => number.to_f64(),
+        _ => fail wrong_type(row, column)?,
+    }
+}
+
+priv fn text_at(row: bsqlite.Statement, column: u32) -> str fails { StoreError } {
+    let value = cell(row, column)?
+    if !(value is .Text(_)) { fail wrong_type(row, column)? }
+    match value.as_str() {
+        .Some(text) => text,
+        .None => fail bad_text(column, "invalid utf-8 sequence"),
+    }
+}
+
+priv fn opt_u64_at(row: bsqlite.Statement, column: u32) -> Option<u64> fails { StoreError } {
+    if is_null_at(row, column)? { .None } else { .Some(u64_at(row, column)?) }
+}
+
+priv fn opt_i32_at(row: bsqlite.Statement, column: u32) -> Option<i32> fails { StoreError } {
+    if is_null_at(row, column)? { .None } else { .Some(i32_at(row, column)?) }
+}
+
+priv fn opt_f64_at(row: bsqlite.Statement, column: u32) -> Option<f64> fails { StoreError } {
+    if is_null_at(row, column)? { .None } else { .Some(f64_at(row, column)?) }
+}
+
+priv fn opt_text_at(row: bsqlite.Statement, column: u32) -> Option<str> fails { StoreError } {
+    if is_null_at(row, column)? { .None } else { .Some(text_at(row, column)?) }
+}
+
+/// A text cell whose content is not what the column promises.
+priv fn bad_text(column: u32, reason: str) -> StoreError {
+    .BadRow("Conversion error from type Text at index: $column, $reason")
+}
+
+priv fn out_of_range(column: u32, number: i64) -> StoreError {
+    .BadRow("Integer $number out of range at index $column")
+}
+
+priv fn wrong_type(row: bsqlite.Statement, column: u32) -> StoreError fails { StoreError } {
+    let found = match cell(row, column)? {
+        .Null => "Null",
+        .Int(_) => "Integer",
+        .Real(_) => "Real",
+        .Text(_) => "Text",
+        .Blob(_) => "Blob",
+    }
+    let name = match (try row.column_name(column)) {
+        .Ok(bytes) => std.text.from_utf8_lossy(bytes),
+        .Err(cause) => engine_text(cause),
+    }
+    .BadRow("Invalid column type $found at index: $column, name: $name")
+}

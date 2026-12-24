@@ -1,0 +1,229 @@
+/// GPU collection abstraction and backend detection.
+///
+/// Two native backends feed `GpuCollector`:
+///
+/// * `NvmlGpuCollector` reads NVIDIA's NVML library through the `Nvml` service, whose live layer
+///   loads it dynamically (`dlopen` at runtime, with no link-time dependency on the driver library),
+///   and reports per-process SM utilization and used VRAM.
+/// * `AmdDrmGpuCollector` reads `amdgpu` DRM client usage stats from `/proc/<pid>/fdinfo/*` and
+///   device counters from `/sys/class/drm/card*/device/`.
+///
+/// When both backends are available their snapshots are merged by PID. If neither is available the
+/// collector reports every metric as unavailable.
+///
+/// Sources:
+/// - NVML API: <https://docs.nvidia.com/deploy/nvml-api/index.html>
+/// - nvml-wrapper: <https://docs.rs/nvml-wrapper/>
+/// - DRM client usage stats (fdinfo): <https://docs.kernel.org/gpu/drm-usage-stats.html>
+namespace procscope.gpu
+
+/// Log target of backend detection.
+priv const DETECTION_LOG_TARGET: str = "procscope_core::gpu"
+
+/// Per-process GPU metrics reported by a backend.
+@derive(std.Eq, Copy)
+pub struct GpuProcessMetrics {
+    /// GPU utilization percentage for the process, when available.
+    gpu_pct: Option<f64> = .None,
+    /// VRAM used by the process in bytes, when available.
+    vram_bytes: Option<u64> = .None,
+}
+
+/// Whether any metric is available.
+priv fn has_metrics(metrics: GpuProcessMetrics) -> bool { metrics.gpu_pct.is_some() || metrics.vram_bytes.is_some() }
+
+/// GPU metrics captured on one sampling tick.
+@derive(std.Eq)
+pub struct GpuSnapshot {
+    /// Per-process metrics, keyed by PID. Absent PIDs have no GPU data.
+    processes: Map<i32, GpuProcessMetrics>,
+    /// Device-wide GPU utilization percentage, when available. Available device reports are
+    /// averaged, so this stays in `0..=100` on multi-GPU and hybrid systems.
+    device_gpu_pct: Option<f64> = .None,
+    /// Total device-wide VRAM used in bytes across available GPUs.
+    device_vram_bytes: Option<u64> = .None,
+}
+
+/// A snapshot with every metric unavailable.
+pub fn GpuSnapshot.new() -> GpuSnapshot { GpuSnapshot { processes: Map.new() } }
+
+/// Merges `other` into `snapshot`. Per-PID utilization and VRAM are summed across backends; device
+/// utilization is the unweighted mean of available backend reports (see `mean_opt_f64`); device
+/// VRAM is summed. Unavailable (`.None`) values never erase known ones.
+priv fn merge_snapshot(mut snapshot: GpuSnapshot, other: GpuSnapshot) {
+    other.processes.for_each { pid, metrics =>
+        add_process_metrics(mut snapshot.processes, pid, metrics)
+    }
+    snapshot.device_gpu_pct = mean_opt_f64(present_values(snapshot.device_gpu_pct, other.device_gpu_pct))
+    snapshot.device_vram_bytes = sum_opt_u64(snapshot.device_vram_bytes, other.device_vram_bytes)
+    snapshot.processes.retain { _, metrics => has_metrics(metrics) }
+}
+
+/// Adds `metrics` to the entry of `pid`, creating it when absent.
+priv fn add_process_metrics(mut processes: Map<i32, GpuProcessMetrics>, pid: i32, metrics: GpuProcessMetrics) {
+    let known = processes.lookup(pid) ?? GpuProcessMetrics {}
+    processes.insert(pid, GpuProcessMetrics {
+        gpu_pct: sum_opt_f64(known.gpu_pct, metrics.gpu_pct),
+        vram_bytes: sum_opt_u64(known.vram_bytes, metrics.vram_bytes),
+    })
+}
+
+priv fn present_values(a: Option<f64>, b: Option<f64>) -> Vec<f64> {
+    let values: Vec<f64> = []
+    if a is .Some(value) { values.push(value) }
+    if b is .Some(value) { values.push(value) }
+    values
+}
+
+/// Adds two optional percentages: both present values are summed, one present value is preserved,
+/// and two absent values stay absent.
+priv fn sum_opt_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(x + y)
+}
+
+/// Adds two optional byte counts, saturating: both present values are summed, one present value is
+/// preserved, and two absent values stay absent.
+priv fn sum_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(x.saturating_add(y))
+}
+
+/// Shared device GPU utilization policy: unweighted mean of the available finite percentages.
+/// Values remain within `0..=100` on multi-GPU and hybrid systems instead of summing past 100.
+priv fn mean_opt_f64(values: [f64]) -> Option<f64> {
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    for value in values {
+        if value.is_finite() {
+            sum += value
+            count += 1
+        }
+    }
+    if count == 0 { .None } else { .Some(sum / count.to_f64()) }
+}
+
+/// Maximum of two optional byte counts, preserving a known value when only one side is present.
+priv fn max_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(std.num.max(x, y))
+}
+
+/// A backend that answers every sample with the same snapshot, for tests of GPU consumers.
+pub struct FixedGpuBackend {
+    /// Backend name to report.
+    name: str,
+    /// Snapshot returned by every sample.
+    snapshot: GpuSnapshot,
+}
+
+/// The closed set of sources a `GpuCollector` can sample.
+pub enum GpuBackend {
+    /// NVIDIA NVML.
+    Nvidia(NvmlGpuCollector),
+    /// AMD `amdgpu` DRM and sysfs.
+    Amd(AmdDrmGpuCollector),
+    /// A canned snapshot.
+    Fixed(FixedGpuBackend),
+}
+
+/// Human-readable backend name, e.g. `nvidia` or `amd`.
+pub fn GpuBackend.name(backend: GpuBackend) -> str {
+    match backend {
+        .Nvidia(_) => "nvidia",
+        .Amd(_) => "amd",
+        .Fixed(fixed) => fixed.name.clone(),
+    }
+}
+
+/// Samples the backend. Blood cannot borrow an enum payload mutably, so stateful backends are moved
+/// out and put back.
+priv fn sample_backend(mut backend: GpuBackend, pids: [i32]) -> GpuSnapshot needs { Nvml, std.sys.Fs, std.sys.Clock, std.Log } {
+    match move backend {
+        .Nvidia(collector) => {
+            let snapshot = collector.sample(pids)
+            backend = .Nvidia(move collector)
+            snapshot
+        }
+        .Amd(collector) => {
+            let snapshot = collector.sample(pids)
+            backend = .Amd(move collector)
+            snapshot
+        }
+        .Fixed(fixed) => {
+            let snapshot = fixed.snapshot.clone()
+            backend = .Fixed(move fixed)
+            snapshot
+        }
+    }
+}
+
+/// Samples GPU utilization and VRAM for a set of processes from zero or more backends.
+pub struct GpuCollector { priv backends: Vec<GpuBackend> }
+
+/// Builds a collector over `backends`, sampled in order and merged by PID and device totals.
+pub fn GpuCollector.new(move backends: Vec<GpuBackend>) -> GpuCollector { GpuCollector { backends } }
+
+/// A collector for machines without a supported GPU; reports all metrics as unavailable.
+pub fn GpuCollector.noop() -> GpuCollector { GpuCollector { backends: [] } }
+
+/// Collector name: `noop` without backends, the backend's own name with one, `composite` otherwise.
+pub fn GpuCollector.name(collector: GpuCollector) -> str {
+    match collector.backends.len() {
+        0 => "noop",
+        1 => collector.backends[0].name(),
+        _ => "composite",
+    }
+}
+
+/// Names of the wrapped backends, in sampling order.
+pub fn GpuCollector.backend_names(collector: GpuCollector) -> Vec<str> { [backend.name() for backend in collector.backends] }
+
+/// Samples GPU metrics for the given process tree pids. Failures leave the affected metric
+/// unavailable.
+pub fn GpuCollector.sample(mut collector: GpuCollector, pids: [i32]) -> GpuSnapshot needs { Nvml, std.sys.Fs, std.sys.Clock, std.Log } {
+    let merged = GpuSnapshot.new()
+    for backend in mut collector.backends { merge_snapshot(mut merged, sample_backend(mut backend, pids)) }
+    merged
+}
+
+/// Combines the available NVIDIA and AMD backends and logs the selection.
+priv fn select_gpu_collector(move nvml: Option<GpuBackend>, move amd: Option<GpuBackend>) -> GpuCollector needs { std.Log } {
+    let backends: Vec<GpuBackend> = []
+    match move nvml { .Some(backend) => backends.push(move backend), .None => {} }
+    match move amd { .Some(backend) => backends.push(move backend), .None => {} }
+    let collector = GpuCollector.new(move backends)
+    let name = collector.name()
+    let detail = if name == "composite" { " (${std.text.join(collector.backend_names(), "+")})" } else { "" }
+    std.Log.log(.Info, DETECTION_LOG_TARGET, "GPU collector selected: $name$detail")
+    collector
+}
+
+/// Detects available GPU backends and returns a collector.
+///
+/// NVML is tried first, then the AMD `amdgpu` sysfs presence check. Both are combined when both are
+/// available. Detection never fails when no GPU or driver library is present.
+pub fn detect_gpu_collector() -> GpuCollector needs { Nvml, std.sys.Fs, std.Log } { detect_gpu_collector_with("/proc", "/sys") }
+
+/// Detection with injectable `/proc` and `/sys` roots.
+///
+/// This is the deterministic entry point used by tests, which also provide their own `Nvml` layer;
+/// production code calls `detect_gpu_collector`.
+pub fn detect_gpu_collector_with(proc_root: str, sys_root: str) -> GpuCollector needs { Nvml, std.sys.Fs, std.Log } {
+    let nvml: Option<GpuBackend> = match try NvmlGpuCollector.init() {
+        .Ok(collector) => .Some(GpuBackend.Nvidia(collector)),
+        .Err(error) => {
+            std.Log.log(.Warn, DETECTION_LOG_TARGET, "NVIDIA NVML unavailable, continuing without it: ${error.message()}")
+            .None
+        }
+    }
+    let amd: Option<GpuBackend> = if AmdDrmGpuCollector.is_available(sys_root) {
+        .Some(GpuBackend.Amd(AmdDrmGpuCollector.with_roots(proc_root, sys_root)))
+    } else {
+        .None
+    }
+    select_gpu_collector(move nvml, move amd)
+}

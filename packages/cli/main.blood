@@ -1,0 +1,116 @@
+/// `procscope`: a low-overhead profiler for desktop applications.
+///
+/// The entry point reads the command line, provides the services the commands need and turns their
+/// result into an exit code: the target's own code for `run`, 128 plus the signal for an
+/// interrupted run or a stopped `ui`, 1 for a failure and 2 for a mistake in the arguments.
+namespace procscope.cli
+
+priv const FAILURE_EXIT_CODE: u8 = 1
+/// Descriptor of standard error.
+priv const LAST_STANDARD_STREAM: i32 = 2
+
+/// Runs the command given on the command line.
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.os.Libc } { occupy_standard_streams() }
+    // A closed terminal must show up as a failed write, not end the recording.
+    std.sys.Process.ignore_sigpipe()
+    let invocation = parse_arguments(program_words()) catch {
+        stop => {
+            show_page(stop)
+            return stop.code
+        }
+    }
+    let finished = match invocation {
+        .Record { options, target } => {
+            let signals = watch_signals() catch { failure => return report_outcome(.Err(failure)) }
+            // Only the commands that sample load the GPU library.
+            let recorded = provide {
+                StderrLog(LogFilter.from_env()), std.os.Libc, std.sys.FsSys, std.sys.ProcSys, std.tasks.PoolTasks,
+                procscope.gpu.NvmlSys, procscope.gpu.Nvml.Live,
+            } { try record(options, target, Surroundings { directory: working_directory() }, signals) }
+            // The process is about to exit, so a watcher that cannot be closed changes nothing.
+            let _ = try std.sys.Signals.close(move signals)
+            recorded
+        }
+        .Serve { db, port } => {
+            let signals = watch_signals() catch { failure => return report_outcome(.Err(failure)) }
+            let served = provide { std.tasks.PoolTasks, procscope.dashboard.web.Embedded } {
+                try { serve_ui(db, port, dashboard_assets()?, signals)? }
+            }
+            // As above, the process is about to exit.
+            let _ = try std.sys.Signals.close(move signals)
+            served
+        }
+        .Inspect { db, query } => provide { std.os.Libc, std.sys.FsSys } { try inspect(db, query) },
+    }
+    report_outcome(finished)
+}
+
+/// Opens `/dev/null` in place of every standard stream that was closed at the start.
+///
+/// The system gives a new descriptor the lowest free number. Without this, a pipe or the signal
+/// watcher would become standard output, and echoing the target's output to it would never end.
+priv fn occupy_standard_streams() needs { std.os.Libc } {
+    loop {
+        // Without /dev/null there is nothing better to offer than the closed stream. The target
+        // inherits standard input, so the descriptor must not close on exec.
+        let fd = std.os.Libc.open("/dev/null", std.os.O_RDWR, 0) catch { std.os.Errno { .. } => return }
+        if fd > LAST_STANDARD_STREAM {
+            close_raw(fd)
+            return
+        }
+    }
+}
+
+/// Takes over SIGINT and SIGTERM. This must happen before the task threads exist: a thread created
+/// earlier would not have the signals blocked, and SIGINT would end procscope instead of reaching it.
+priv fn watch_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { Failure } {
+    std.sys.Signals.open([.Int, .Term]) catch {
+        error => fail io_context(error, "failed to install the SIGINT and SIGTERM handlers")
+    }
+}
+
+/// Reports a failure and answers the exit code of the process.
+priv fn report_outcome(finished: std.Result<i32, Failure>) -> u8 needs { std.sys.Stdio } {
+    match finished {
+        .Ok(code) => std.num.min(std.num.max(code, 0), 255).to_u8(),
+        .Err(failure) => {
+            std.sys.Stdio.eprintln("error: ${failure.message()}")
+            FAILURE_EXIT_CODE
+        }
+    }
+}
+
+/// Help goes to standard output and mistakes to standard error. With the stream closed there is
+/// nobody left to tell.
+priv fn show_page(stop: Stop) needs { std.sys.Stdio } {
+    let _ = if stop.code == 0 { try std.sys.Stdio.write_out(stop.text) } else { try std.sys.Stdio.write_err_bytes(stop.text) }
+}
+
+/// Launches or attaches to the target and follows it until it ends or `signals` delivers one.
+priv fn record(
+    options: SamplingOptions, target: RecordTarget, surroundings: Surroundings, signals: std.sys.SignalWatcher,
+) -> i32
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Signals,
+        std.sys.ProcSys, std.os.Libc, std.Log, std.tasks.Tasks, procscope.gpu.Nvml,
+    }
+    fails { Failure }
+{
+    match target {
+        .Launch { command } => run_command(options, command, surroundings, signals)?,
+        .Attach { pid, name } => attach_to_process(options, AttachRequest.of(pid, name)?, surroundings, signals)?,
+    }
+}
+
+/// Runs a command about existing runs and answers its exit code.
+priv fn inspect(db: Option<str>, query: Query) -> i32
+    needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { Failure }
+{
+    match query {
+        .Mark { text, run } => MarkRequest.new(db, run, text)?.deliver()?,
+        .Diff { run_a, run_b } => diff_runs(db, run_a, run_b)?,
+        .Export { run_id, out } => export_run(db, run_id, out)?,
+    }
+    0
+}

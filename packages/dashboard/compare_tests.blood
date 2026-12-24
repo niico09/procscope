@@ -1,0 +1,38 @@
+/// Port of `ui/tests/compare.test.ts`; its alignment cases live in `chart_data_tests.blood`.
+namespace procscope.dashboard.compare
+
+priv const NAN: f64 = std.f64.NAN
+priv const INFINITY: f64 = std.f64.INFINITY
+
+test "classify reads less resource use as an improvement" {
+    let cases: Vec<(Option<f64>, Change)> = [
+        (.Some(-10.0), .Improvement), (.Some(-0.005), .Improvement), (.Some(10.0), .Regression),
+        (.Some(0.005), .Regression), (.Some(0.0049), .Neutral), (.Some(-0.0049), .Neutral), (.Some(0.0), .Neutral),
+        (.Some(-0.0), .Neutral), (.None, .Neutral), (.Some(NAN), .Neutral), (.Some(INFINITY), .Neutral),
+    ]
+    for (delta, expected) in cases { assert classify(delta) == expected }
+}
+
+test "metric_label names every metric" {
+    let labels = [metric_label(metric) for metric in procscope.core.model.STAT_METRICS]
+    assert labels == ["RAM RSS", "RAM PSS", "CPU %", "GPU %", "VRAM", "Peaks"]
+}
+
+test "metric_value uses the formatter of each metric" {
+    let mib = procscope.dashboard.fixtures.MIB.to_f64()
+    let gib = procscope.dashboard.fixtures.GIB.to_f64()
+    assert metric_value(.RssBytes, .Some(1.5 * gib)) == "1.5 GiB"
+    assert metric_value(.PssBytes, .Some(1024.0)) == "1.0 KiB"
+    assert metric_value(.VramBytes, .Some(512.0 * mib)) == "512.0 MiB"
+    assert metric_value(.CpuPct, .Some(12.34)) == "12.3%"
+    assert metric_value(.GpuPct, .Some(0.0)) == "0.0%"
+    assert metric_value(.PeakCount, .Some(2.6)) == "3"
+}
+
+test "metric_value renders unavailable and non-finite values as a dash" {
+    for metric in procscope.core.model.STAT_METRICS {
+        assert metric_value(metric, .None) == "—"
+        assert metric_value(metric, .Some(NAN)) == "—"
+        assert metric_value(metric, .Some(INFINITY)) == "—"
+    }
+}

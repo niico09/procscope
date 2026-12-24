@@ -1,0 +1,302 @@
+/// Geometry and interaction of a line chart, independent of how it is painted.
+///
+/// A chart maps run-relative milliseconds to a horizontal pixel range and metric values to a
+/// vertical one. Only the visible window decides the value range, so zooming in rescales the axis.
+namespace procscope.dashboard.chart
+
+/// Half-width, in pixels, of the area around a marker that a click hits.
+pub const MARKER_HIT_TOLERANCE_PX: f64 = 8.0
+/// Shorter pointer drags count as a click.
+priv const DRAG_THRESHOLD_PX: f64 = 5.0
+/// Pixels summarized by one minimum and one maximum when samples are denser than the screen.
+priv const BUCKET_PX: f64 = 2.0
+/// Points this close in height to the start of a level line are joined to it as one piece.
+priv const LEVEL_PX: f64 = 0.25
+/// Free space above and below the data, as a fraction of its extent.
+priv const RANGE_PAD: f64 = 0.1
+priv const TICK_TARGET: f64 = 5.0
+
+/// A closed interval of milliseconds or metric values.
+@derive(std.Eq, Copy)
+pub struct Range {
+    /// Lower end.
+    min: f64
+    /// Upper end.
+    max: f64
+}
+
+/// Length of the interval.
+pub fn Range.span(range: Range) -> f64 { range.max - range.min }
+
+/// Pixel area of the plot and the data window it shows.
+@derive(std.Eq, Copy)
+pub struct Plot {
+    /// Width in pixels.
+    w: f64
+    /// Height in pixels.
+    h: f64
+    /// Visible milliseconds.
+    x: Range
+    /// Visible metric values.
+    y: Range
+}
+
+/// Horizontal pixel of a time.
+pub fn Plot.x_px(plot: Plot, t_ms: f64) -> f64 { (t_ms - plot.x.min) / plot.x.span() * plot.w }
+
+/// Vertical pixel of a value; pixels grow downward.
+pub fn Plot.y_px(plot: Plot, value: f64) -> f64 { plot.h - (value - plot.y.min) / plot.y.span() * plot.h }
+
+/// Time under a horizontal pixel.
+pub fn Plot.time_at(plot: Plot, x_px: f64) -> f64 { plot.x.min + x_px / plot.w * plot.x.span() }
+
+/// Milliseconds covered by one pixel.
+pub fn Plot.ms_per_px(plot: Plot) -> f64 { plot.x.span() / plot.w }
+
+/// A straight piece of a line, in plot pixels. An isolated sample has equal ends.
+@derive(std.Eq, Copy)
+pub struct Segment {
+    /// Start.
+    x0: f64
+    /// Start.
+    y0: f64
+    /// End.
+    x1: f64
+    /// End.
+    y1: f64
+}
+
+/// What the pointer did over a plot, in data coordinates.
+@derive(std.Eq, Copy)
+pub enum Gesture {
+    /// Moved over `t_ms`.
+    Hover { t_ms: f64 },
+    /// Pressed the primary button.
+    Press { t_ms: f64 },
+    /// Released it, on a plot of the given scale.
+    Release { t_ms: f64, ms_per_px: f64 },
+    /// Double-clicked.
+    Reset,
+    /// Left the plot.
+    Leave,
+}
+
+/// A click on a plot, for the page to interpret.
+@derive(std.Eq, Copy)
+pub struct Click {
+    /// Time under the pointer.
+    t_ms: f64
+    /// How far a marker may be and still be hit.
+    tolerance_ms: f64
+}
+
+/// Cursor, selection and zoom; charts that move together share one value.
+@derive(std.Eq, Copy)
+pub struct ChartView {
+    /// Time under the pointer.
+    cursor: Option<f64> = .None
+    /// Where the primary button went down, while it is held.
+    anchor: Option<f64> = .None
+    /// Visible window chosen by the user; `.None` shows everything.
+    zoom: Option<Range> = .None
+}
+
+/// Applies a gesture. Dragging zooms into the dragged window; a press and release in place is
+/// returned as a [[Click]].
+pub fn ChartView.apply(mut view: ChartView, gesture: Gesture) -> Option<Click> {
+    match gesture {
+        .Hover { t_ms } => view.cursor = .Some(t_ms)
+        .Press { t_ms } => { view.cursor = .Some(t_ms); view.anchor = .Some(t_ms) }
+        .Reset => { view.anchor = .None; view.zoom = .None }
+        .Leave => { view.cursor = .None; view.anchor = .None }
+        .Release { t_ms, ms_per_px } => {
+            let from = view.anchor
+            view.anchor = .None
+            if from is .Some(start) {
+                if (t_ms - start).abs() < DRAG_THRESHOLD_PX * ms_per_px {
+                    return .Some(Click { t_ms, tolerance_ms: MARKER_HIT_TOLERANCE_PX * ms_per_px })
+                }
+                view.zoom = .Some(Range { min: t_ms.min(start), max: t_ms.max(start) })
+            }
+        }
+    }
+    .None
+}
+
+/// The window being dragged, if any.
+pub fn ChartView.selection(view: ChartView) -> Option<Range> {
+    if view.anchor is .Some(start) && view.cursor is .Some(end) {
+        .Some(Range { min: start.min(end), max: start.max(end) })
+    } else { .None }
+}
+
+/// The plot of `data` in a `w` by `h` pixel area under `view`; `.None` without any sample time.
+pub fn layout(data: procscope.dashboard.chart_data.ChartData, w: f64, h: f64, view: ChartView) -> Option<Plot> {
+    if data.x.is_empty() || w <= 0.0 || h <= 0.0 { return .None }
+    let x = view.zoom ?? Range { min: data.x[0].to_f64(), max: data.x[data.x.len() - 1].to_f64() }
+    if x.span() <= 0.0 { x = Range { min: x.min - 0.5, max: x.max + 0.5 } }
+    .Some(Plot { w, h, x, y: value_range(data, x) })
+}
+
+/// Padded extent of every line inside `x`, including the samples its edges connect to.
+///
+/// The range does not cross zero just because of its padding, and is never empty.
+pub fn value_range(data: procscope.dashboard.chart_data.ChartData, x: Range) -> Range {
+    let low = std.f64.INFINITY
+    let high = -std.f64.INFINITY
+    for column in data.columns {
+        let (from, to) = visible(data.x, column, x)
+        for i in from..to {
+            if column[i].point() is .Some(value) {
+                low = low.min(value)
+                high = high.max(value)
+            }
+        }
+    }
+    if low > high { return Range { min: 0.0, max: 1.0 } }
+    let extent = high - low
+    let pad = if extent > 0.0 { extent * RANGE_PAD } else if high != 0.0 { high.abs() * RANGE_PAD } else { 1.0 }
+    Range {
+        min: if low >= 0.0 { (low - pad).max(0.0) } else { low - pad }
+        max: if high <= 0.0 && low < 0.0 { (high + pad).min(0.0) } else { high + pad }
+    }
+}
+
+/// The visible pieces of one line. A sample without a value breaks the line; a time at which only
+/// other lines were sampled does not. Nothing is drawn before the first sample or after the last.
+///
+/// Where samples are denser than the screen, each pair of pixels keeps its lowest and its highest
+/// sample, so spikes survive. Level stretches, such as an idle process, are one piece.
+pub fn segments(x: [u64], column: [procscope.dashboard.chart_data.Sample], plot: Plot) -> Vec<Segment> {
+    let (from, to) = visible(x, column, plot.x)
+    let out: Vec<Segment> = []
+    let stretch: Vec<(f64, f64)> = []
+    for i in from..to {
+        if column[i] is .NotSampled { continue }
+        if column[i].point() is .Some(value) {
+            stretch.push((plot.x_px(x[i].to_f64()), plot.y_px(value)))
+        } else {
+            push_stretch(mut out, stretch, plot.w)
+            stretch.clear()
+        }
+    }
+    push_stretch(mut out, stretch, plot.w)
+    out
+}
+
+/// Evenly spaced round numbers inside `range`; steps are 1, 2 or 5 times a power of ten of `unit`.
+pub fn ticks(range: Range, unit: f64) -> Vec<f64> {
+    let span = range.span() / unit
+    if !(span > 0.0) || !span.is_finite() { return [] }
+    let step = round_step(span / TICK_TARGET) * unit
+    let out: Vec<f64> = []
+    let index = (range.min / step).ceil()
+    while index * step <= range.max {
+        out.push(index * step)
+        index += 1.0
+    }
+    out
+}
+
+/// The unit that keeps the ticks of `metric` round: bytes count in powers of 1024.
+pub fn tick_unit(metric: procscope.dashboard.chart_data.SeriesMetric, range: Range) -> f64 {
+    if metric == .Cpu || metric == .Gpu { return 1.0 }
+    let unit = 1.0
+    let largest = range.max.abs().max(range.min.abs())
+    while largest / unit >= 1024.0 { unit *= 1024.0 }
+    unit
+}
+
+/// Label of a time tick, in seconds since the run start.
+pub fn time_label(t_ms: f64) -> str { "${procscope.dashboard.format.fixed(t_ms / 1000.0, 1)}s" }
+
+/// Index range from the first to the last sample of `column` that its line inside `x` needs: the
+/// ones in the window and the nearest one on each side. Empty when the line does not reach `x`.
+priv fn visible(times: [u64], column: [procscope.dashboard.chart_data.Sample], x: Range) -> (u64, u64) {
+    let from: u64 = 0
+    while from + 1 < times.len() && times[from + 1].to_f64() < x.min { from += 1 }
+    while from > 0 && column[from] is .NotSampled { from -= 1 }
+    while from < times.len() && column[from] is .NotSampled { from += 1 }
+
+    let to = times.len()
+    while to > from + 1 && times[to - 2].to_f64() > x.max { to -= 1 }
+    while to < times.len() && column[to - 1] is .NotSampled { to += 1 }
+    while to > from && column[to - 1] is .NotSampled { to -= 1 }
+
+    if from == to || times[to - 1].to_f64() < x.min || times[from].to_f64() > x.max { (0, 0) } else { (from, to) }
+}
+
+/// Appends the line through one uninterrupted stretch of points.
+priv fn push_stretch(mut out: Vec<Segment>, points: Vec<(f64, f64)>, width: f64) {
+    if points.is_empty() { return }
+    if points.len() == 1 {
+        let (x, y) = points[0]
+        if x >= 0.0 && x <= width { out.push(Segment { x0: x, y0: y, x1: x, y1: y }) }
+        return
+    }
+    let kept = decimate(points)
+    let from = kept[0]
+    let to = kept[0]
+    for i in 1..kept.len() {
+        let is_level = (to.1 - from.1).abs() < LEVEL_PX && (kept[i].1 - from.1).abs() < LEVEL_PX
+        if !is_level {
+            push_piece(mut out, from, to, width)
+            from = to
+        }
+        to = kept[i]
+    }
+    push_piece(mut out, from, to, width)
+}
+
+priv fn push_piece(mut out: Vec<Segment>, from: (f64, f64), to: (f64, f64), width: f64) {
+    if from.0 == to.0 && from.1 == to.1 { return }
+    if clip(from, to, width) is .Some(segment) { out.push(segment) }
+}
+
+/// Keeps the lowest and the highest point of every pixel bucket, in time order, and both ends of
+/// the stretch. Each kept point is a stroke the browser paints again on every pointer move.
+priv fn decimate(points: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let start: u64 = 0
+    while start < points.len() {
+        let bucket = (points[start].0 / BUCKET_PX).floor()
+        let end = start
+        let low = start
+        let high = start
+        while end < points.len() && (points[end].0 / BUCKET_PX).floor() == bucket {
+            if points[end].1 < points[low].1 { low = end }
+            if points[end].1 > points[high].1 { high = end }
+            end += 1
+        }
+        if start == 0 && low > 0 && high > 0 { out.push(points[0]) }
+        out.push(points[std.num.min<u64>(low, high)])
+        if low != high { out.push(points[std.num.max<u64>(low, high)]) }
+        let last = end - 1
+        if end == points.len() && low < last && high < last { out.push(points[last]) }
+        start = end
+    }
+    out
+}
+
+/// The part of a line between the left and right edges of the plot.
+priv fn clip(a: (f64, f64), b: (f64, f64), width: f64) -> Option<Segment> {
+    if b.0 < 0.0 || a.0 > width { return .None }
+    let slope = if b.0 > a.0 { (b.1 - a.1) / (b.0 - a.0) } else { 0.0 }
+    let x0 = a.0.max(0.0)
+    let x1 = b.0.min(width)
+    .Some(Segment {
+        x0
+        y0: if x0 == a.0 { a.1 } else { a.1 + slope * (x0 - a.0) }
+        x1
+        y1: if x1 == b.0 { b.1 } else { a.1 + slope * (x1 - a.0) }
+    })
+}
+
+priv fn round_step(raw: f64) -> f64 {
+    let magnitude: f64 = 1.0
+    while magnitude * 10.0 <= raw { magnitude *= 10.0 }
+    while magnitude > raw { magnitude /= 10.0 }
+    let scaled = raw / magnitude
+    if scaled <= 1.0 { magnitude } else if scaled <= 2.0 { magnitude * 2.0 }
+    else if scaled <= 5.0 { magnitude * 5.0 } else { magnitude * 10.0 }
+}

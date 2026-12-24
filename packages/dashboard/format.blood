@@ -1,0 +1,95 @@
+/// Human-readable formatting of metrics, dates and durations.
+///
+/// Every function renders an em dash for a missing or non-finite value, so a view never has to
+/// distinguish "not measured" from "not a number". Fixed-point text rounds exact ties away from
+/// zero, like the browser's `toFixed`.
+namespace procscope.dashboard.format
+
+/// Text shown when a value is missing.
+pub const MISSING: str = "—"
+
+priv const BYTE_UNITS: [str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"]
+priv const SECOND_MS: f64 = 1000.0
+priv const MINUTE_MS: f64 = 60000.0
+
+/// Returns `value` only when it holds a finite number.
+pub fn finite(value: Option<f64>) -> Option<f64> {
+    if value is .Some(number) && number.is_finite() { .Some(number) } else { .None }
+}
+
+/// Renders `value` with exactly `digits` decimals.
+pub fn fixed(value: f64, digits: u8) -> str {
+    let text = ""
+    text.push_f64(value, digits)
+    text
+}
+
+/// Rounds to the nearest integer with ties toward positive infinity, like `Math.round`.
+pub fn round_half_up(value: f64) -> i64 {
+    (value + 0.5).floor().to_i64()
+}
+
+/// Formats a byte count with binary units: `1536` is `1.5 KiB`.
+pub fn bytes(value: Option<f64>) -> str {
+    let .Some(number) = finite(value) else { return MISSING }
+    if number.abs() < 1024.0 { return "${round_half_up(number)} B" }
+
+    let scaled = number
+    let unit = BYTE_UNITS[0]
+    for next in BYTE_UNITS {
+        unit = next
+        scaled /= 1024.0
+        if scaled.abs() < 1024.0 { break }
+    }
+    "${fixed(scaled, 1)} $unit"
+}
+
+/// Formats a percentage with `digits` decimals.
+pub fn percent(value: Option<f64>, digits: u8 = 1) -> str {
+    let .Some(number) = finite(value) else { return MISSING }
+    "${fixed(number, digits)}%"
+}
+
+/// Formats a percentage change, adding `+` to increases and dropping the sign of a rounded zero.
+pub fn delta_percent(value: Option<f64>, digits: u8 = 1) -> str {
+    let .Some(number) = finite(value) else { return MISSING }
+    let magnitude = fixed(number.abs(), digits)
+    let sign = if magnitude == fixed(0.0, digits) { "" } else if number > 0.0 { "+" } else { "-" }
+    "$sign$magnitude%"
+}
+
+/// Formats epoch milliseconds as `YYYY-MM-DD HH:MM:SS UTC`.
+pub fn date_time(epoch_ms: u64) -> str {
+    let days = (epoch_ms / 86400000).to_i64()
+    if days > std.time.CIVIL_MAX_DAY { return MISSING }
+    let seconds = epoch_ms / 1000 % 86400
+    let date = std.time.format_date(std.time.civil_from_days(days))
+    "$date ${pad2(seconds / 3600)}:${pad2(seconds / 60 % 60)}:${pad2(seconds % 60)} UTC"
+}
+
+/// Formats a duration as `N ms`, `N.N s` or `Xm YYs`.
+pub fn duration(ms: Option<f64>) -> str {
+    let .Some(number) = finite(ms) else { return MISSING }
+    if number < SECOND_MS { return "${round_half_up(number)} ms" }
+    if number < MINUTE_MS { return "${fixed(number / SECOND_MS, 1)} s" }
+    let seconds = (number / SECOND_MS).floor().to_u64()
+    "${seconds / 60}m ${pad2(seconds % 60)}s"
+}
+
+/// Formats a whole number of milliseconds with [[duration]].
+pub fn duration_ms(ms: u64) -> str { duration(.Some(ms.to_f64())) }
+
+/// Text of an optional value, or [[MISSING]].
+pub fn or_missing(value: Option<str>) -> str {
+    if value is .Some(text) { text.clone() } else { MISSING }
+}
+
+priv fn pad2(value: u64) -> str {
+    if value < 10 { "0$value" } else { "$value" }
+}
+
+/// Formats how long a run lasted, or [[MISSING]] while it has not ended.
+pub fn run_duration(run: procscope.core.model.RunSummary) -> str {
+    let .Some(ended) = run.ended_at_ms else { return MISSING }
+    duration(.Some(ended.to_f64() - run.started_at_ms.to_f64()))
+}

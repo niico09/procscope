@@ -1,0 +1,105 @@
+/// Reading and checking the parameters of a request.
+namespace procscope.server
+
+/// The decoded query string of one request.
+priv struct Query {
+    /// Fields with a value. Names are known and appear once.
+    fields: Vec<std.url.Param>,
+}
+
+/// Decodes `raw`, the text after `?`. A field without a value counts as absent, as in the
+/// contract's `?app=&tag=`. Names outside `known` are refused, so a misspelled filter cannot pass
+/// for one that matched everything.
+priv fn parse_query(raw: [u8], known: [str]) -> Query fails { ApiError } {
+    let text = std.bytes.to_str(raw) catch { _ => fail bad_request("the query string is not valid UTF-8") }
+    let seen: Vec<str> = []
+    let fields: Vec<std.url.Param> = []
+    let at: u64 = 0
+    loop {
+        let field = std.url.next_param(text, mut at) catch {
+            NotFound {} => break,
+            std.Malformed { .. } => fail bad_request("the query string has an invalid percent-encoding"),
+        }
+        if !is_known(known, field.key) { fail bad_request("unknown parameter '${field.key}'") }
+        if seen.contains(field.key) { fail bad_request("parameter '${field.key}' is repeated") }
+        seen.push(field.key.clone())
+        if !field.value.is_empty() { fields.push(field) }
+    }
+    Query { fields }
+}
+
+priv fn is_known(names: [str], name: str) -> bool {
+    for candidate in names { if candidate == name { return true } }
+    false
+}
+
+/// The value of `name`, if it was given.
+priv fn text_of(query: Query, name: str) -> Option<str> {
+    for field in query.fields { if field.key == name { return .Some(field.value.clone()) } }
+    .None
+}
+
+/// The value of `name` as a whole number between 0 and `max`.
+priv fn count_of(query: Query, name: str, max: u64) -> Option<u64> fails { ApiError } {
+    let .Some(text) = text_of(query, name) else { return .None }
+    let number = std.text.parse_u64(text) catch { _ => fail out_of_range(name, "0", "$max") }
+    if !starts_with_digit(text) || number > max { fail out_of_range(name, "0", "$max") }
+    .Some(number)
+}
+
+/// The value of `name` as an integer between `min` and `max`.
+priv fn integer_of(query: Query, name: str, min: i64, max: i64) -> Option<i64> fails { ApiError } {
+    let .Some(text) = text_of(query, name) else { return .None }
+    let number = parse_integer(text) ?? { fail out_of_range(name, "$min", "$max") }
+    if number < min || number > max { fail out_of_range(name, "$min", "$max") }
+    .Some(number)
+}
+
+/// A run id that must be present.
+priv fn required_run_id(query: Query, name: str) -> i64 fails { ApiError } {
+    match integer_of(query, name, std.i64.MIN, std.i64.MAX)? {
+        .Some(id) => id,
+        .None => fail bad_request("parameter '$name' is required"),
+    }
+}
+
+/// A run id taken from the path.
+priv fn run_id_of(segment: Option<str>) -> i64 fails { ApiError } {
+    if segment is .Some(text) && parse_integer(text) is .Some(id) { return id }
+    fail bad_request("the run id must be an integer")
+}
+
+/// The comma-separated event kinds of `kind`; empty when there is no filter.
+priv fn event_kinds_of(query: Query) -> Vec<procscope.core.model.EventKind> fails { ApiError } {
+    let kinds: Vec<procscope.core.model.EventKind> = []
+    let .Some(list) = text_of(query, "kind") else { return kinds }
+    for name in std.text.split(list, ",") {
+        match procscope.core.model.EventKind.parse(name) {
+            .Some(kind) => if !kinds.contains(kind) { kinds.push(kind) },
+            .None => fail bad_request("unknown event kind '$name'"),
+        }
+    }
+    kinds
+}
+
+/// The log stream of `stream`, if there is a filter.
+priv fn stream_of(query: Query) -> Option<procscope.core.model.LogStream> fails { ApiError } {
+    let .Some(name) = text_of(query, "stream") else { return .None }
+    let stream = procscope.core.model.LogStream.parse(name) ?? { fail bad_request("unknown log stream '$name'") }
+    .Some(stream)
+}
+
+priv fn parse_integer(text: str) -> Option<i64> {
+    let digits = if text.starts_with("-") { text[1..text.len] } else { text[0..text.len] }
+    if !starts_with_digit(digits) { return .None }
+    (try std.text.parse_i64(text)).ok()
+}
+
+priv fn starts_with_digit(text: str) -> bool {
+    let bytes: [u8] = text
+    bytes.len > 0 && std.text.is_ascii_digit(bytes[0])
+}
+
+priv fn out_of_range(name: str, min: str, max: str) -> ApiError {
+    bad_request("parameter '$name' must be a whole number between $min and $max")
+}

@@ -1,0 +1,167 @@
+/// Percentile, delta and comparison-table behavior. Shares the namespace of the module under test to
+/// reach the private `delta_pct`.
+namespace procscope.core.stats
+
+priv fn nones<T>(count: u64) -> Vec<Option<T>> {
+    let values: Vec<Option<T>> = []
+    for _ in 0..count { values.push(.None) }
+    values
+}
+
+priv fn series_with(
+    move rss: Vec<Option<u64>>,
+    move pss: Vec<Option<u64>>,
+    move cpu: Vec<Option<f64>>,
+    move gpu: Vec<Option<f64>>,
+    move vram: Vec<Option<u64>>,
+) -> procscope.core.model.Series {
+    procscope.core.model.Series {
+        t_ms: [i * 250 for i in 0..rss.len()], rss_bytes: rss, pss_bytes: pss, cpu_pct: cpu, gpu_pct: gpu,
+        vram_bytes: vram, threads: [], fds: [],
+    }
+}
+
+/// Series whose only available column is RSS, with every other column present but empty of values.
+priv fn rss_series(move rss: Vec<Option<u64>>) -> procscope.core.model.Series {
+    let rows = rss.len()
+    let series = series_with(move rss, nones(rows), nones(rows), nones(rows), nones(rows))
+    series.threads = nones(rows)
+    series.fds = nones(rows)
+    series
+}
+
+priv fn metrics_of(rows: Vec<procscope.core.model.StatRow>) -> Vec<str> { [row.metric.as_str() for row in rows] }
+
+priv fn all_metrics() -> Vec<str> { [metric.as_str() for metric in procscope.core.model.STAT_METRICS] }
+
+priv fn near(actual: Option<f64>, expected: f64) -> bool {
+    let .Some(value) = actual else { return false }
+    (value - expected).abs() < 1e-9
+}
+
+test "percentile uses documented linear interpolation" {
+    let values: Vec<f64> = [10.0, 20.0, 30.0, 40.0]
+    // rank(50) = 1.5 -> 20 + (30 - 20) * 0.5 = 25
+    assert percentile(values, 50.0) == .Some(25.0)
+    // rank(95) = 2.85 -> 30 + (40 - 30) * 0.85 = 38.5
+    assert percentile(values, 95.0) == .Some(38.5)
+    assert percentile(values, 0.0) == .Some(10.0)
+    assert percentile(values, 100.0) == .Some(40.0)
+    assert percentile([7.5], 50.0) == .Some(7.5)
+    assert percentile([4.0, 1.0, 3.0, 2.0], 50.0) == .Some(2.5)
+    assert percentile([], 50.0) == .None
+    assert percentile([std.f64.NAN, std.f64.INFINITY], 50.0) == .None
+    assert percentile(values, std.f64.NAN) == .None
+    // Out-of-range percentiles clamp instead of trapping.
+    assert percentile(values, -5.0) == .Some(10.0)
+    assert percentile(values, 150.0) == .Some(40.0)
+}
+
+test "stats preserve none and ignore missing values" {
+    let stats = series_stats([.Some(10.0), .None, .Some(20.0), .Some(30.0)])
+    assert stats.p50 == .Some(20.0)
+    assert stats.p95 == .Some(29.0)
+    assert stats.max == .Some(30.0)
+
+    let empty = series_stats([.None, .None])
+    assert empty.p50 == .None
+    assert empty.p95 == .None
+    assert empty.max == .None
+}
+
+test "delta is none when baseline is zero or missing" {
+    assert delta_pct(.Some(10.0), .Some(15.0)) == .Some(50.0)
+    assert delta_pct(.Some(10.0), .Some(5.0)) == .Some(-50.0)
+    assert delta_pct(.Some(0.0), .Some(5.0)) == .None
+    assert delta_pct(.None, .Some(5.0)) == .None
+    assert delta_pct(.Some(5.0), .None) == .None
+    assert delta_pct(.None, .None) == .None
+}
+
+test "compare_runs builds all rows and handles missing gpu" {
+    let a = series_with(
+        [.Some(100), .Some(200), .Some(300)], [.Some(80), .Some(120), .Some(160)],
+        [.Some(10.0), .Some(20.0), .Some(30.0)], [.None, .None, .None], [.None, .None, .None],
+    )
+    let b = series_with(
+        [.Some(200), .Some(400), .Some(400)], [.Some(160), .Some(240), .Some(240)],
+        [.Some(20.0), .Some(40.0), .Some(40.0)], [.None, .None, .None], [.None, .None, .None],
+    )
+    let unavailable = procscope.core.model.SeriesStats {}
+
+    let rows = compare_runs(a, b, [1, 2, 3], [2, 2, 2])
+    assert rows.len() == 6
+    assert metrics_of(rows) == all_metrics()
+
+    assert rows[0].a.p50 == .Some(200.0)
+    assert rows[0].b.p50 == .Some(400.0)
+    assert rows[0].delta_pct.p50 == .Some(100.0)
+    assert near(rows[0].delta_pct.max, 100.0 / 3.0)
+
+    assert rows[3].a == unavailable
+    assert rows[3].b == unavailable
+    assert rows[3].delta_pct == unavailable
+    assert rows[4].a == unavailable
+
+    assert rows[5].a.p50 == .Some(2.0)
+    assert rows[5].a.max == .Some(3.0)
+    assert rows[5].b.max == .Some(2.0)
+    assert near(rows[5].delta_pct.max, -100.0 / 3.0)
+}
+
+test "compare_runs accepts peak count slices and zero delta is none" {
+    let a = series_with([.Some(0), .Some(0)], [], [], [], [])
+    let b = series_with([.Some(0), .Some(0)], [], [], [], [])
+    let rows = compare_runs(a, b, [0], [3])
+    assert rows[0].delta_pct.p50 == .None
+    assert rows[5].a.max == .Some(0.0)
+    assert rows[5].b.max == .Some(3.0)
+    assert rows[5].delta_pct.max == .None
+}
+
+test "stat types round trip through the contract JSON" {
+    let row = procscope.core.model.StatRow {
+        metric: .PeakCount,
+        a: procscope.core.model.SeriesStats { p50: .Some(2.0), p95: .Some(3.0), max: .Some(3.0) },
+        b: procscope.core.model.SeriesStats { p50: .Some(2.0), p95: .Some(2.0), max: .Some(2.0) },
+        delta_pct: procscope.core.model.SeriesStats {},
+    }
+    let text = std.json.encode(row)
+    let json = std.json.Cursor.new(text)
+    assert json.field("metric")?.as_str()? == "peak_count"
+    assert json.field("a")?.field("p50")?.as_f64()? == 2.0
+    assert json.field("delta_pct")?.field("p95")?.kind()? is .Null
+    assert std.json.decode<procscope.core.model.StatRow>(text)? == row
+    assert procscope.core.model.StatMetric.parse("rss_bytes") == .Some(.RssBytes)
+    assert procscope.core.model.StatMetric.parse("nope") == .None
+}
+
+test "public percentile and comparison contract is deterministic" {
+    assert percentile([40.0, 10.0, 30.0, 20.0], 50.0) == .Some(25.0)
+    assert percentile([40.0, 10.0, 30.0, 20.0], 95.0) == .Some(38.5)
+    assert percentile([], 50.0) == .None
+
+    let a = rss_series([.Some(0), .Some(100), .Some(200)])
+    let b = rss_series([.Some(0), .Some(200), .Some(400)])
+    let rows = compare_runs(a, b, [1, 2], [2, 4])
+    assert metrics_of(rows) == all_metrics()
+    assert rows[0].a.p50 == .Some(100.0)
+    assert rows[0].b.p50 == .Some(200.0)
+    assert rows[0].delta_pct.p50 == .Some(100.0)
+    assert rows[0].delta_pct.max == .Some(100.0)
+    assert rows[3].a.p50 == .None
+    assert rows[3].delta_pct.p50 == .None
+
+    let zero_rows = compare_runs(rss_series([.Some(0)]), rss_series([.Some(10)]), [0], [1])
+    assert zero_rows[0].delta_pct.p50 == .None
+    assert zero_rows[5].delta_pct.p50 == .None
+}
+
+test "total order places negative zero first and NaN last" {
+    let values: Vec<f64> = [std.f64.NAN, 0.0, 2.0, -0.0, -1.0, -3.0]
+    sort_total(mut values)
+    assert values[0] == -3.0 && values[1] == -1.0 && values[4] == 2.0
+    assert values[2].to_bits() == 0x8000_0000_0000_0000
+    assert values[3].to_bits() == 0
+    assert values[5].is_nan()
+}

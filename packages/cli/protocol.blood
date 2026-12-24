@@ -1,0 +1,103 @@
+/// The messages exchanged over a control socket: one JSON object per line in each direction.
+namespace procscope.cli
+
+/// Longest accepted request, without its newline.
+priv const MAX_REQUEST_BYTES: u64 = 16_384
+
+/// A request, as sent by `procscope mark`. Unknown fields are ignored.
+@derive(std.Json)
+priv struct ControlRequest {
+    @std.Json(rename: "type")
+    kind: str,
+    text: Option<str>,
+}
+
+/// The answer to one request.
+pub enum ControlReply {
+    /// The mark was stored at `t_ms`.
+    Marked { t_ms: u64 },
+    Refused { error: str },
+}
+
+/// The reply as the line that goes over the socket.
+pub fn ControlReply.line(reply: ControlReply) -> str {
+    match reply {
+        .Marked { t_ms } => "{\"ok\":true,\"t_ms\":$t_ms}\n",
+        .Refused { error } => "{\"error\":${std.json.encode(error)},\"ok\":false}\n",
+    }
+}
+
+/// The request that asks for a mark with `text`, as a line.
+priv fn mark_request_line(text: str) -> str { "{\"text\":${std.json.encode(text)},\"type\":\"mark\"}\n" }
+
+/// The text of the mark that `line` asks for, or why it cannot be stored.
+priv fn requested_mark(line: str) -> str fails { Failure } {
+    let request = std.json.decode<ControlRequest>(line) catch {
+        error => fail Failure.new("invalid control request: $error")
+    }
+    if request.kind != "mark" { fail Failure.new("unsupported control request type: ${request.kind}") }
+    match request.text {
+        .Some(text) => text,
+        .None => fail Failure.new("mark request is missing text"),
+    }
+}
+
+/// The time of the stored mark according to `line`, a reply.
+priv fn marked_at(line: str) -> u64 fails { Failure } {
+    let text = std.text.trim(line)
+    let reply = std.json.Value.parse(text) catch {
+        error => fail Failure.new("$error").context("invalid control socket reply: ${rust_debug(text)}")
+    }
+    let accepted = match reply.get_view("ok") { .Some(ok) => ok.as_bool() ?? false, .None => false }
+    if accepted {
+        let t_ms: Option<u64> = match reply.get_view("t_ms") { .Some(value) => value.as_u64(), .None => .None }
+        match t_ms {
+            .Some(at) => return at,
+            .None => fail Failure.new("control socket reply is missing t_ms"),
+        }
+    }
+    let error: Option<str> = match reply.get_view("error") { .Some(value) => value.as_str(), .None => .None }
+    fail Failure.new("mark rejected: ${error ?? "unknown control error"}")
+}
+
+/// Splits received bytes into request lines of limited length.
+pub struct LineReader {
+    priv buffer: std.bytes.Bytes,
+    priv limit: u64,
+    /// Whether the peer will send nothing more.
+    priv ended: bool,
+}
+
+/// What a `LineReader` has to offer.
+@derive(std.Eq)
+priv enum NextLine {
+    /// A complete line without its ending.
+    Line { text: str },
+    /// The rest of the line has not arrived.
+    Incomplete,
+    /// The line is longer than the limit.
+    TooLong,
+    /// Every line was read.
+    End,
+}
+
+pub fn LineReader.new(limit: u64) -> LineReader { LineReader { buffer: std.bytes.Bytes.new(), limit, ended: false } }
+
+/// Adds received bytes; none means that the peer finished sending.
+pub fn LineReader.feed(mut reader: LineReader, bytes: [u8]) {
+    if bytes.len() == 0 { reader.ended = true } else { reader.buffer.push_bytes(bytes) }
+}
+
+/// The next line. A last line without an ending counts once the peer has finished.
+pub fn LineReader.next(mut reader: LineReader) -> NextLine {
+    let length: u64 = 0
+    let received = reader.buffer.view_of()
+    while length < received.len() && received[length] != '\n' { length += 1 }
+    if length > reader.limit { return .TooLong }
+    let is_complete = length < received.len()
+    if !is_complete && !reader.ended { return .Incomplete }
+    if !is_complete && length == 0 { return .End }
+    let text = line_text(received[0..length])
+    reader.buffer.consume(if is_complete { length + 1 } else { length })
+    .Line { text }
+}

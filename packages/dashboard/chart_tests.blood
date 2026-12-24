@@ -1,0 +1,131 @@
+/// Tests of the chart geometry that replaces uPlot.
+namespace procscope.dashboard.chart
+
+priv fn data(x: Vec<u64>, columns: Vec<Vec<Option<f64>>>) -> procscope.dashboard.chart_data.ChartData {
+    procscope.dashboard.chart_data.ChartData { x: x.clone(), columns: [samples(column) for column in columns] }
+}
+
+/// Samples of a line that was sampled at every time.
+priv fn samples(values: Vec<Option<f64>>) -> Vec<procscope.dashboard.chart_data.Sample> {
+    [if value is .Some(number) { .Value(number) } else { .Unavailable } for value in values]
+}
+
+test "layout maps times and values to pixels and back" {
+    let chart = data([0, 500, 1000], [[.Some(0.0), .Some(50.0), .Some(100.0)]])
+    let .Some(plot) = layout(chart, 500.0, 220.0, ChartView {}) else { assert false; return }
+    assert plot.x == Range { min: 0.0, max: 1000.0 }
+    assert plot.y == Range { min: 0.0, max: 110.0 }
+    assert plot.x_px(500.0) == 250.0 && plot.time_at(250.0) == 500.0
+    assert plot.y_px(0.0) == 220.0 && plot.y_px(110.0) == 0.0
+    assert plot.ms_per_px() == 2.0
+}
+
+test "layout shows the zoomed window with its own value range" {
+    let chart = data([0, 100, 200, 300, 400], [[.Some(1000.0), .Some(1.0), .Some(2.0), .Some(3.0), .Some(1000.0)]])
+    let view = ChartView { zoom: .Some(Range { min: 150.0, max: 250.0 }) }
+    let .Some(plot) = layout(chart, 100.0, 100.0, view) else { assert false; return }
+    assert plot.x == Range { min: 150.0, max: 250.0 }
+    assert plot.y.max < 4.0
+}
+
+test "layout needs a sample and widens a single instant" {
+    assert layout(data([], []), 100.0, 100.0, ChartView {}) == .None
+    let .Some(plot) = layout(data([5], [[.Some(3.0)]]), 100.0, 100.0, ChartView {}) else { assert false; return }
+    assert plot.x == Range { min: 4.5, max: 5.5 }
+    assert plot.y.span() > 0.0
+}
+
+test "value_range of missing samples is still usable" {
+    assert value_range(data([0, 1], [[.None, .None]]), Range { min: 0.0, max: 1.0 }) == Range { min: 0.0, max: 1.0 }
+}
+
+test "segments break at missing samples and keep an isolated sample as a point" {
+    let x: Vec<u64> = [0, 10, 20, 30, 40]
+    let column: Vec<Option<f64>> = [.Some(0.0), .Some(10.0), .None, .Some(5.0), .None]
+    let plot = Plot { w: 400.0, h: 100.0, x: Range { min: 0.0, max: 40.0 }, y: Range { min: 0.0, max: 10.0 } }
+    assert segments(x, samples(column), plot) == [
+        Segment { x0: 0.0, y0: 100.0, x1: 100.0, y1: 0.0 }, Segment { x0: 300.0, y0: 50.0, x1: 300.0, y1: 50.0 },
+    ]
+}
+
+test "segments stop at the edges of a zoomed plot" {
+    let x: Vec<u64> = [0, 100]
+    let column: Vec<Option<f64>> = [.Some(0.0), .Some(100.0)]
+    let plot = Plot { w: 50.0, h: 100.0, x: Range { min: 25.0, max: 75.0 }, y: Range { min: 0.0, max: 100.0 } }
+    assert segments(x, samples(column), plot) == [Segment { x0: 0.0, y0: 75.0, x1: 50.0, y1: 25.0 }]
+}
+
+test "segments bound dense series and keep a one-sample spike" {
+    let x: Vec<u64> = [i for i in 0..100000]
+    let column: Vec<Option<f64>> = [if i == 54321 { .Some(100.0) } else { .Some(1.0) } for i in 0..100000]
+    let plot = Plot { w: 600.0, h: 100.0, x: Range { min: 0.0, max: 99999.0 }, y: Range { min: 0.0, max: 100.0 } }
+    let drawn = segments(x, samples(column), plot)
+    assert drawn.len() <= 1200
+    let peak = false
+    for segment in drawn { if segment.y0 == 0.0 { peak = true } }
+    assert peak
+}
+
+test "segments of dense noise take two pieces per pixel pair and keep both ends" {
+    let x: Vec<u64> = [i for i in 0..60000]
+    let column: Vec<Option<f64>> = [.Some((i * 7919 % 101).to_f64()) for i in 0..60000]
+    let plot = Plot { w: 600.0, h: 100.0, x: Range { min: 0.0, max: 59999.0 }, y: Range { min: 0.0, max: 100.0 } }
+    let drawn = segments(x, samples(column), plot)
+    assert drawn.len() <= 2 * 301 + 2
+    assert drawn[0].x0 == 0.0 && drawn[drawn.len() - 1].x1 == 600.0
+}
+
+test "segments join a level stretch without moving the steps around it" {
+    let x: Vec<u64> = [0, 10, 20, 30, 40]
+    let column: Vec<Option<f64>> = [.Some(0.0), .Some(5.0), .Some(5.0), .Some(5.0), .Some(10.0)]
+    let plot = Plot { w: 400.0, h: 100.0, x: Range { min: 0.0, max: 40.0 }, y: Range { min: 0.0, max: 10.0 } }
+    assert segments(x, samples(column), plot) == [
+        Segment { x0: 0.0, y0: 100.0, x1: 100.0, y1: 50.0 }, Segment { x0: 100.0, y0: 50.0, x1: 300.0, y1: 50.0 },
+        Segment { x0: 300.0, y0: 50.0, x1: 400.0, y1: 0.0 },
+    ]
+}
+
+test "ticks are round numbers inside the range" {
+    assert ticks(Range { min: 0.0, max: 1000.0 }, 1.0) == [0.0, 200.0, 400.0, 600.0, 800.0, 1000.0]
+    assert ticks(Range { min: 3.0, max: 9.0 }, 1.0) == [4.0, 6.0, 8.0]
+    assert ticks(Range { min: 1.0, max: 1.0 }, 1.0).is_empty()
+}
+
+test "byte ticks are round in their binary unit" {
+    let mib = 1048576.0
+    let range = Range { min: 0.0, max: 143.0 * mib }
+    assert tick_unit(.Rss, range) == mib
+    assert ticks(range, mib) == [0.0, 50.0 * mib, 100.0 * mib]
+    assert tick_unit(.Cpu, Range { min: 0.0, max: 5000.0 }) == 1.0
+}
+
+test "time_label shows seconds since the run start" {
+    assert time_label(1500.0) == "1.5s"
+}
+
+test "a press and release in place is a click with the marker tolerance" {
+    let view = ChartView {}
+    assert view.apply(.Press { t_ms: 500.0 }) == .None
+    assert view.apply(.Release { t_ms: 504.0, ms_per_px: 2.0 }) == .Some(Click { t_ms: 504.0, tolerance_ms: 16.0 })
+    assert view.zoom == .None && view.anchor == .None
+}
+
+test "a drag in either direction zooms and a reset shows everything" {
+    let view = ChartView {}
+    let _ = view.apply(.Press { t_ms: 800.0 })
+    let _ = view.apply(.Hover { t_ms: 300.0 })
+    assert view.selection() == .Some(Range { min: 300.0, max: 800.0 })
+    assert view.apply(.Release { t_ms: 200.0, ms_per_px: 2.0 }) == .None
+    assert view.zoom == .Some(Range { min: 200.0, max: 800.0 })
+    assert view.selection() == .None
+    let _ = view.apply(.Reset)
+    assert view.zoom == .None
+}
+
+test "leaving the plot hides the cursor and drops the selection" {
+    let view = ChartView {}
+    let _ = view.apply(.Press { t_ms: 800.0 })
+    let _ = view.apply(.Leave)
+    assert view.cursor == .None && view.selection() == .None
+    assert view.apply(.Release { t_ms: 100.0, ms_per_px: 1.0 }) == .None
+}

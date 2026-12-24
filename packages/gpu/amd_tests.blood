@@ -1,0 +1,145 @@
+/// `amdgpu` parsing and sampling over temporary `/proc` and `/sys` trees.
+namespace procscope.gpu
+
+priv fn write_fdinfo(proc_root: str, pid: i32, fd: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "$proc_root/$pid/fdinfo"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$dir/$fd", content)?
+}
+
+priv fn amdgpu_fdinfo(client_id: u64, vram: str, gfx: str) -> str {
+    "pos:\t0\nflags:\t02\nmnt_id:\t24\nino:\t42\ndrm-driver:\tamdgpu\ndrm-client-id:\t$client_id\ndrm-memory-vram:\t$vram\ndrm-engine-gfx:\t$gfx\n"
+}
+
+test "parse_fdinfo reads amdgpu memory units and engine ns" {
+    let info = parse_fdinfo("pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t7\ndrm-memory-vram:\t2048 kB\ndrm-engine-gfx:\t500 ns\ndrm-memory-unknown:\t99 GiB\nsome-unknown-key:\tvalue\n")
+    assert info.driver == .Some("amdgpu")
+    assert info.client_id == .Some(7)
+    assert info.vram_bytes == .Some(2048 * 1024)
+    assert info.gfx_engine_ns == .Some(500)
+
+    let mib = parse_fdinfo("drm-driver: amdgpu\ndrm-memory-vram: 3 MiB\ndrm-engine-gfx: 2 ms\n")
+    assert mib.vram_bytes == .Some(3 * 1024 * 1024)
+    assert mib.gfx_engine_ns == .Some(2_000_000)
+
+    let unknown = parse_fdinfo("drm-driver: amdgpu\ndrm-memory-vram: 3 ancient-units\ndrm-engine-gfx: 5 parsecs\n")
+    assert unknown.vram_bytes == .None
+    assert unknown.gfx_engine_ns == .None
+}
+
+test "sizes that overflow or lack digits are unavailable" {
+    assert parse_memory_bytes("12kB") == .Some(12288)
+    assert parse_memory_bytes("18446744073709551615 kB") == .None
+    assert parse_memory_bytes("18446744073709551616") == .None
+    assert parse_memory_bytes("kB") == .None
+}
+
+test "fdinfo fixture deduplicates clients and computes engine delta" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.with_prefix("procscope-gpu")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let proc_root = dir.join("proc")?
+
+        write_fdinfo(proc_root, 100, "3", amdgpu_fdinfo(7, "1024 kB", "1000 ns"))?
+        write_fdinfo(proc_root, 100, "4", amdgpu_fdinfo(7, "1024 kB", "1000 ns"))?
+        write_fdinfo(proc_root, 100, "5", amdgpu_fdinfo(8, "2 MiB", "2000 ns"))?
+        write_fdinfo(proc_root, 100, "6", "drm-driver:\ti915\ndrm-client-id:\t9\ndrm-memory-vram:\t999 MiB\ndrm-engine-gfx:\t999 ns\n")?
+        // Missing keys on an amdgpu client remain unavailable.
+        write_fdinfo(proc_root, 101, "3", "drm-driver:\tamdgpu\ndrm-client-id:\t42\n")?
+
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let collector = AmdDrmGpuCollector.with_roots(proc_root, dir.join("sys")?)
+
+        let first = collector.sample([100, 101])
+        let metrics = first.processes.get(100)?
+        // 1024 kB from client 7 (once) + 2 MiB from client 8; i915 ignored.
+        assert metrics.vram_bytes == .Some(1024 * 1024 + 2 * 1024 * 1024)
+        assert metrics.gpu_pct == .None
+        assert !first.processes.contains(101)
+
+        // Advance wall clock by 1 s and engines by 250 ms and 500 ms.
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        write_fdinfo(proc_root, 100, "3", amdgpu_fdinfo(7, "1024 kB", "250001000 ns"))?
+        write_fdinfo(proc_root, 100, "4", amdgpu_fdinfo(7, "1024 kB", "250001000 ns"))?
+        write_fdinfo(proc_root, 100, "5", amdgpu_fdinfo(8, "2 MiB", "500002000 ns"))?
+
+        let second = collector.sample([100, 101])
+        let metrics = second.processes.get(100)?
+        assert metrics.gpu_pct is .Some(_)
+        assert ((metrics.gpu_pct ?? 0.0) - 75.0).abs() < 1e-9
+        assert metrics.vram_bytes == .Some(3 * 1024 * 1024)
+        assert !second.processes.contains(101)
+    }
+}
+
+test "multi card sysfs gpu percent is averaged and vram summed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("procscope-gpu")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sys_root = dir.join("sys")?
+        let card0 = "$sys_root/class/drm/card0/device"
+        let card1 = "$sys_root/class/drm/card1/device"
+        std.sys.Fs.make_dir_all(card0)?
+        std.sys.Fs.make_dir_all(card1)?
+        std.sys.write_text("$card0/gpu_busy_percent", "40\n")?
+        std.sys.write_text("$card0/mem_info_vram_used", "1000\n")?
+        std.sys.write_text("$card1/gpu_busy_percent", "60\n")?
+        std.sys.write_text("$card1/mem_info_vram_used", "2000\n")?
+
+        let collector = AmdDrmGpuCollector.with_roots(dir.join("proc")?, sys_root)
+        let snapshot = collector.sample([])
+        assert snapshot.device_gpu_pct == .Some(50.0)
+        assert snapshot.device_vram_bytes == .Some(3000)
+    }
+}
+
+test "sysfs device values are read and missing files are none" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("procscope-gpu")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sys_root = dir.join("sys")?
+        let device = "$sys_root/class/drm/card0/device"
+        std.sys.Fs.make_dir_all(device)?
+        std.sys.write_text("$device/gpu_busy_percent", "37\n")?
+        std.sys.write_text("$device/mem_info_vram_used", "123456789\n")?
+        // Connector directories must not be treated as cards.
+        let connector = "$sys_root/class/drm/card0-DP-1/device"
+        std.sys.Fs.make_dir_all(connector)?
+        std.sys.write_text("$connector/gpu_busy_percent", "99\n")?
+        std.sys.write_text("$connector/mem_info_vram_used", "999\n")?
+
+        let collector = AmdDrmGpuCollector.with_roots(dir.join("proc")?, sys_root)
+        let snapshot = collector.sample([1, 2, 3])
+        assert snapshot.device_gpu_pct == .Some(37.0)
+        assert snapshot.device_vram_bytes == .Some(123456789)
+        assert snapshot.processes.is_empty()
+
+        let missing_sys = dir.join("missing/sys")?
+        std.sys.Fs.make_dir_all("$missing_sys/class/drm/card0/device")?
+        let collector = AmdDrmGpuCollector.with_roots(dir.join("missing/proc")?, missing_sys)
+        let snapshot = collector.sample([])
+        assert snapshot.device_gpu_pct == .None
+        assert snapshot.device_vram_bytes == .None
+    }
+}
+
+test "driver detection follows amdgpu symlink" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("procscope-gpu")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sys_root = dir.join("sys")?
+        let device = "$sys_root/class/drm/card0/device"
+        std.sys.Fs.make_dir_all(device)?
+        let amd_driver = dir.join("drivers/amdgpu")?
+        std.sys.Fs.make_dir_all(amd_driver)?
+        std.sys.Fs.symlink(amd_driver, "$device/driver")?
+        assert AmdDrmGpuCollector.is_available(sys_root)
+
+        let intel_driver = dir.join("drivers/i915")?
+        std.sys.Fs.make_dir_all(intel_driver)?
+        std.sys.Fs.remove("$device/driver")?
+        std.sys.Fs.symlink(intel_driver, "$device/driver")?
+        assert !AmdDrmGpuCollector.is_available(sys_root)
+        assert !AmdDrmGpuCollector.is_available(dir.join("missing-sys")?)
+    }
+}

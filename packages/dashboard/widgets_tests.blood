@@ -1,0 +1,16 @@
+/// Tests of the layout arithmetic of the shared controls.
+namespace procscope.dashboard.widgets
+
+test "wrap fills lines up to the width and never splits an item" {
+    let widths: [f32; 4] = [40.0, 40.0, 40.0, 200.0]
+    assert wrap(widths, 10.0, 100.0) == [(0, 2), (2, 3), (3, 4)]
+    assert wrap(widths, 10.0, 1000.0) == [(0, 4)]
+    let none: [f32; 0] = []
+    assert wrap(none, 10.0, 100.0).is_empty()
+}
+
+test "columns keep their minimum width and never reach zero" {
+    assert columns(1332.0, 440.0, 14.0) == 2
+    assert columns(300.0, 440.0, 14.0) == 1
+    assert column_width(894.0, 2, 14.0) == 440.0
+}

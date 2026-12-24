@@ -1,0 +1,69 @@
+/// `procscope ui`: the local web page and its API.
+namespace procscope.cli
+
+priv const DEFAULT_PORT: u16 = 4_747
+
+/// Serves the recorded runs and the page in `assets` on 127.0.0.1 until `signals` delivers one, and answers 128 plus it.
+priv fn serve_ui(
+    db: Option<str>, port: u16, move assets: procscope.server.AssetBundle, signals: std.sys.SignalWatcher,
+) -> i32
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+    }
+    fails { Failure }
+{
+    let database = resolve_database(db)?
+    check_recorded(database)?
+    let server = procscope.server.Server.bind(port) catch {
+        error => fail io_context(error, "failed to listen on 127.0.0.1:$port")
+    }
+    let announced = try print("procscope is serving $database on ${server.url()}\nPress Ctrl+C to stop.\n")
+    if announced is .Err(failure) {
+        procscope.server.Server.close(move server)
+        fail failure
+    }
+    let site = procscope.server.Site { database, assets }
+    let signal = procscope.server.Server.serve(move server, site, signals) catch {
+        procscope.server.ServerError.Io { cause } => fail io_context(cause, "the server failed"),
+        procscope.server.ServerError.Setup { message } => fail Failure.new(message.clone()).context("the server failed"),
+    }
+    128 + signal.number()
+}
+
+/// Refuses a path without recorded runs. Opening it like the other commands do would create the
+/// database, and `ui` only reads.
+priv fn check_recorded(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    if !procscope.server.is_file(path) { fail Failure.new("there is no database at $path; record a run first") }
+    if !has_schema(path) { fail Failure.new("$path has no recorded runs") }
+    // A damaged or newer database is reported here and not on every request.
+    procscope.store.Store.close(open_database(path)?)
+}
+
+/// Whether the database at `path` was set up by procscope. This connection cannot write.
+priv fn has_schema(path: str) -> bool needs { std.sys.Fs } {
+    let version = try {
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        db.query("PRAGMA user_version")?.cell(0, 0)
+    }
+    // Anything else, such as a damaged file, is explained by the check that opens the database.
+    match version {
+        .Ok(.Some(.Int(number))) => number != 0,
+        _ => true,
+    }
+}
+
+/// The embedded dashboard, or the page that says there is none in a build without it.
+priv fn dashboard_assets() -> procscope.server.AssetBundle needs { procscope.dashboard.web.Embedded } fails { Failure } {
+    let files = procscope.dashboard.web.files() catch {
+        std.Malformed { .. } => fail Failure.new("the embedded dashboard has a path that is not UTF-8")
+    }
+    if files.is_empty() { return procscope.server.AssetBundle.placeholder() }
+    let assets = [
+        procscope.server.Asset { path: file.path.clone(), content_type: file.content_type.clone(), bytes: file.bytes.clone() }
+        for file in files
+    ]
+    procscope.server.AssetBundle.new(assets) catch {
+        error => fail Failure.new("the embedded dashboard cannot be served: ${error.message()}")
+    }
+}

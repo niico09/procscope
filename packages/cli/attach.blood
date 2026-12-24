@@ -1,0 +1,136 @@
+/// `procscope attach`: follows an already-running process tree.
+///
+/// Attach mode does not capture stdout or stderr, because the target was not launched with pipes
+/// owned by procscope.
+namespace procscope.cli
+
+/// Which process the user asked for.
+pub enum AttachRequest {
+    /// An existing process identifier.
+    Pid { pid: i32 },
+    /// A process name: `comm`, a command-line argument, or the base name of one.
+    Name { name: str },
+}
+
+/// The process to follow.
+@derive(std.Eq)
+priv struct AttachTarget {
+    pid: i32,
+    /// Its short name (`comm`).
+    name: str,
+}
+
+priv struct Candidate {
+    pid: i32,
+    name: str,
+    cmdline: str,
+}
+
+/// The request for `--pid` or `--name`, of which exactly one is required.
+pub fn AttachRequest.of(pid: Option<i32>, name: Option<str>) -> AttachRequest fails { Failure } {
+    match (pid, name) {
+        (.Some(number), .None) => .Pid { pid: number },
+        (.None, .Some(text)) => .Name { name: text.clone() },
+        _ => fail Failure.new("specify exactly one of --pid or --name"),
+    }
+}
+
+/// The command stored with the run.
+pub fn AttachRequest.command(request: AttachRequest) -> Vec<str> {
+    match request {
+        .Pid { pid } => ["attach", "--pid", "$pid"],
+        .Name { name } => ["attach", "--name", name.clone()],
+    }
+}
+
+/// Finds the requested process, ignoring `own_pid`.
+priv fn resolve_target(source: procscope.proc.procfs.ProcSource, request: AttachRequest, own_pid: i32) -> AttachTarget
+    needs { std.sys.Fs } fails { Failure }
+{
+    match request {
+        .Pid { pid } => {
+            let stat = source.stat(pid) catch {
+                error => fail proc_failure(error).context("failed to read process $pid from /proc")
+            }
+            AttachTarget { pid, name: stat.comm }
+        }
+        .Name { name } => resolve_name(source, name, own_pid)?,
+    }
+}
+
+priv fn resolve_name(source: procscope.proc.procfs.ProcSource, name: str, own_pid: i32) -> AttachTarget
+    needs { std.sys.Fs } fails { Failure }
+{
+    let pids = source.pids() catch { error => fail proc_failure(error).context("failed to list /proc") }
+    let parents: Map<i32, i32> = Map.new()
+    let candidates: Vec<Candidate> = []
+    for pid in pids {
+        if pid == own_pid { continue }
+        // A process may exit while /proc is being read.
+        let .Ok(stat) = (try source.stat(pid)) else { continue }
+        parents.insert(pid, stat.ppid)
+        if stat.state == 'Z' { continue }
+        let arguments = source.cmdline_args(pid) ?? []
+        if matches_name(name, stat.comm, arguments) {
+            candidates.push(Candidate { pid, name: stat.comm, cmdline: std.text.join(arguments, " ") })
+        }
+    }
+    if candidates.is_empty() { fail Failure.new("no process matching name ${rust_debug(name)}") }
+    if only_root(candidates, parents) is .Some(root) {
+        for candidate in candidates {
+            if candidate.pid == root { return AttachTarget { pid: root, name: candidate.name.clone() } }
+        }
+    }
+    let listing = std.text.join(["pid ${c.pid} (${c.name}): ${c.cmdline}" for c in candidates], "; ")
+    fail Failure.new("multiple processes match name ${rust_debug(name)}: $listing")
+}
+
+/// The matching process that every other match descends from through matching parents, if there is
+/// exactly one.
+priv fn only_root(candidates: Vec<Candidate>, parents: Map<i32, i32>) -> Option<i32> {
+    let matched = [candidate.pid for candidate in candidates]
+    let root = matching_ancestor(matched[0], matched, parents)
+    for pid in matched {
+        if matching_ancestor(pid, matched, parents) != root { return .None }
+    }
+    .Some(root)
+}
+
+/// The topmost process reached from `pid` through parents that also match.
+priv fn matching_ancestor(pid: i32, matched: Vec<i32>, parents: Map<i32, i32>) -> i32 {
+    let current = pid
+    // Each step visits another matching process, so a parent cycle cannot loop forever.
+    for _ in 0..matched.len() {
+        let parent = parents.get(current) ?? current
+        if parent == current || !matched.contains(parent) { break }
+        current = parent
+    }
+    current
+}
+
+priv fn matches_name(name: str, comm: str, arguments: Vec<str>) -> bool {
+    if comm == name { return true }
+    for argument in arguments {
+        if argument == name { return true }
+        if file_name(argument) is .Some(base) && base == name { return true }
+    }
+    false
+}
+
+/// Follows the requested process until it ends. A clean end answers 0.
+priv fn attach_to_process(options: SamplingOptions, request: AttachRequest, surroundings: Surroundings, signals: std.sys.SignalWatcher) -> i32
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Signals,
+        std.sys.ProcSys, std.os.Libc, std.Log, std.tasks.Tasks, procscope.gpu.Nvml,
+    }
+    fails { Failure }
+{
+    let source = procscope.proc.procfs.ProcSource.system()
+    let found = resolve_target(source, request, std.sys.Process.pid().to_i32())?
+    let session = LiveSession.start(SessionRequest {
+        app: found.name, command: request.command(), tag: options.tag.clone(), mode: .Attach,
+        interval_ns: options.interval_ns, db: options.db.clone(),
+        directory: surroundings.directory.clone(),
+    })?
+    session.follow(source, Followed { root_pid: found.pid, group: .None, is_child: false }, [], signals)?
+}

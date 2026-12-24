@@ -1,0 +1,770 @@
+/// Whole commands, from the argument list to the exit code, with real targets.
+///
+/// `blood test` builds no binary, so these tests call the code behind `main` in this process. The
+/// targets are real `sh` processes that wait for a file instead of a line on standard input, which
+/// belongs to the test runner. While a command runs on the test's thread, a second task plays the
+/// user: it waits for the first sample, acts and lets the target end. `binary_check.sh` repeats
+/// the checks that need separate processes on the built binary.
+namespace procscope.cli
+
+/// Longest wait for something another process has to do.
+priv const WAIT_LIMIT_NS: u64 = 10_000_000_000
+priv const POLL_PAUSE: std.time.Duration = std.time.Duration { ns: 5_000_000 }
+
+priv enum WaitError { TimedOut { what: str } }
+
+/// The paths one test works with.
+priv struct Sandbox {
+    root: str,
+    db: str,
+    socket_dir: str,
+    /// File whose appearance ends the targets.
+    release: str,
+}
+
+priv fn sandbox(root: str) -> Sandbox needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/runtime")?
+    std.sys.Fs.make_dir_all("$root/home")?
+    Sandbox {
+        root: root.clone(), db: "$root/sessions.db", socket_dir: "$root/runtime/procscope", release: "$root/release",
+    }
+}
+
+/// Environment that keeps every path of procscope inside the sandbox.
+priv fn environment(root: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([
+        ("XDG_RUNTIME_DIR", "$root/runtime"), ("XDG_DATA_HOME", "$root/data"), ("HOME", "$root/home"),
+    ])?
+}
+
+/// Environment without a usable data directory.
+priv fn homeless_environment(root: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("XDG_RUNTIME_DIR", "$root/runtime"), ("HOME", "/nonexistent-procscope-home")])?
+}
+
+/// Shell command that waits until the test lets it end.
+priv fn waiting(sandbox: Sandbox) -> str { "until [ -e '${sandbox.release}' ]; do sleep 0.02; done" }
+
+priv fn release(sandbox: Sandbox) needs { std.sys.Fs } { let _ = try std.sys.write_text(sandbox.release, "") }
+
+/// Exit code of a command and what it says on failure.
+priv struct Reply {
+    code: i32,
+    message: str,
+}
+
+/// Runs `words` like `main` does. The target's output goes to `out.txt` and `err.txt` in the
+/// sandbox, and `directory` is the current directory.
+priv fn run_cli(sandbox: Sandbox, directory: str, words: Vec<str>) -> Reply
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Signals,
+        std.sys.ProcSys, std.sys.Net, std.sys.Stdio, std.os.Libc, std.Log, std.tasks.Tasks, procscope.gpu.Nvml,
+    }
+    fails { std.sys.IoError }
+{
+    let invocation = parsed(words) catch { stop => return Reply { code: stop.code.to_i32(), message: stop.text } }
+    let out = std.sys.Fs.open("${sandbox.root}/out.txt", .Truncate)?
+    defer std.sys.Fs.close_quiet(move out)
+    let err = std.sys.Fs.open("${sandbox.root}/err.txt", .Truncate)?
+    defer std.sys.Fs.close_quiet(move err)
+    let finished = match invocation {
+        .Record { options, target } => {
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            let surroundings = Surroundings {
+                directory: directory.clone(), stdout: out.borrow().raw_fd(), stderr: err.borrow().raw_fd(),
+            }
+            let recorded = try record(options, target, surroundings, signals)
+            std.sys.Signals.close(move signals)?
+            recorded
+        }
+        .Serve { db, port } => {
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            let served = try serve_ui(db, port, procscope.server.AssetBundle.placeholder(), signals)
+            std.sys.Signals.close(move signals)?
+            served
+        }
+        .Inspect { db, query } => try inspect(db, query),
+    }
+    match finished {
+        .Ok(code) => Reply { code, message: "" },
+        .Err(failure) => Reply { code: FAILURE_EXIT_CODE.to_i32(), message: failure.message() },
+    }
+}
+
+/// Waits until the run in `db` has a stored sample and answers its id.
+priv fn wait_for_sample(db: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { WaitError } {
+    let deadline_ns = std.sys.Clock.now() + WAIT_LIMIT_NS
+    while std.sys.Clock.now() < deadline_ns {
+        if exists(db) && (try sampled_run(db)) is .Ok(.Some(id)) { return id }
+        std.sys.Clock.sleep(POLL_PAUSE)
+    }
+    fail .TimedOut { what: "a run with a persisted tree sample" }
+}
+
+priv fn sampled_run(db: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } fails { procscope.store.StoreError } {
+    let store = procscope.store.Store.open(db)?
+    defer procscope.store.Store.close(move store)
+    let runs = store.list_runs(procscope.store.RunFilter {})?
+    if runs.is_empty() || store.tree_series(runs[0].id)?.t_ms.is_empty() { return .None }
+    .Some(runs[0].id)
+}
+
+/// Lets the targets end once a sample was stored. They end even when none appears, so a failure
+/// cannot hang the test.
+priv fn release_after_sample(sandbox: Sandbox) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { WaitError } {
+    defer release(sandbox)
+    wait_for_sample(sandbox.db)?
+}
+
+priv fn only_run(mut store: procscope.store.Store) -> procscope.core.model.RunSummary
+    needs { std.sys.Fs, std.sys.Clock } fails { procscope.store.StoreError }
+{
+    let runs = store.list_runs(procscope.store.RunFilter {})?
+    assert runs.len() == 1
+    runs[0].clone()
+}
+
+priv fn summary_of(db: str, run_id: i64) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error, std.json.Bad } {
+    std.json.Value.parse(raw_text(db, "SELECT summary FROM runs WHERE id = $run_id")?)?
+}
+
+/// Starts `sh -c script` in the background, named `name` in its argument list.
+priv fn start_shell(name: str, script: str) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let pid = std.sys.SpawnPid { value: 0 }
+    let arguments: Vec<str> = [name.clone(), "-c", script.clone()]
+    let code = std.sys.ProcSys.spawn_attrs(mut pid, "sh", .None, .None, arguments, std.sys.inherited_env())?
+    if code != 0 { fail std.os.Errno { code } }
+    pid.value
+}
+
+/// Lets an attached target end and reaps it, so that it leaves `/proc`. Answers its exit code.
+priv fn finish_attached(sandbox: Sandbox, pid: i32) -> i32
+    needs { std.sys.Fs, std.sys.Clock, std.sys.ProcSys } fails { WaitError, std.sys.IoError }
+{
+    let sampled = try release_after_sample(sandbox)
+    let code = reap(pid, true)?
+    let _ = sampled?
+    code ?? -1
+}
+
+test "run captures tree logs and exit code" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {
+            std.sys.Env.Fixed(environment(dir.path())?), std.sys.Stdio.Capture, std.Log.Null, std.os.Libc, std.sys.FsSys,
+            std.sys.ProcSys, std.tasks.PoolTasks, procscope.gpu.Nvml.Unavailable(.Uninitialized),
+        } {
+            let box = sandbox(dir.path())?
+            let script = "(${waiting(box)}) & (${waiting(box)}) & echo hi; echo err 1>&2; wait; exit 0"
+            let finished = scope {
+                let user = fork { try release_after_sample(box) }
+                let reply = try run_cli(box, box.root, ["run", "--db", box.db.clone(), "--interval", "200ms", "--", "sh", "-c", script.clone()])
+                let sampled = std.tasks.Task.join(move user)
+                assert sampled is .Ok(.Ok(1))
+                reply
+            }
+            let reply = finished?
+            assert reply.code == 0
+            assert std.sys.Fs.read_text("${box.root}/out.txt")? == "hi\n"
+            assert std.sys.Fs.read_text("${box.root}/err.txt")? == "err\n"
+
+            let store = procscope.store.Store.open(box.db)?
+            defer procscope.store.Store.close(move store)
+            let run = only_run(mut store)?
+            assert run.mode == .Run
+            assert run.interval_ms == 200
+            assert run.exit_code == .Some(0)
+            assert run.ended_at_ms.is_some()
+            assert run.command == ["sh", "-c", script.clone()]
+
+            let series = store.process_series(run.id, .None)?
+            assert series.len() >= 2
+            for process in series { assert !process.series.t_ms.is_empty() }
+            assert !store.tree_series(run.id)?.t_ms.is_empty()
+            assert store.events(run.id, [.Spawn])?.len() >= 2
+            assert !store.events(run.id, [.Exit])?.is_empty()
+
+            let found: Vec<str> = []
+            for log in store.logs(run.id, procscope.store.LogFilter {})? {
+                assert log.t_ms <= 5_000
+                found.push("${if log.stream == .Stdout { "stdout" } else { "stderr" }} ${log.line}")
+            }
+            assert found.contains("stdout hi")
+            assert found.contains("stderr err")
+
+            assert run_cli(box, box.root, ["export", "1", "--db", box.db.clone()])?.code == 0
+            let document = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+            assert document.get("run")?.get("id")?.as_i64() == .Some(run.id)
+            assert document.get("schema_version")?.as_i64() == .Some(1)
+
+            let out = "${box.root}/export.json"
+            assert run_cli(box, box.root, ["export", "1", "--out", out.clone(), "--db", box.db.clone()])?.code == 0
+            assert std.json.Value.parse(std.sys.Fs.read_text(out)?)?.get("run")?.get("id")?.as_i64() == .Some(run.id)
+        }
+    }
+}
+
+test "run propagates nonzero exit code" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {
+            std.sys.Env.Fixed(environment(dir.path())?), std.sys.Stdio.Capture, std.Log.Null, std.os.Libc, std.sys.FsSys,
+            std.sys.ProcSys, std.tasks.PoolTasks, procscope.gpu.Nvml.Unavailable(.Uninitialized),
+        } {
+            let box = sandbox(dir.path())?
+            let words: Vec<str> = ["run", "--db", box.db.clone(), "--interval", "200ms", "--", "sh", "-c", "exit 7"]
+            assert run_cli(box, box.root, words)?.code == 7
+            let store = procscope.store.Store.open(box.db)?
+            defer procscope.store.Store.close(move store)
+            assert only_run(mut store)?.exit_code == .Some(7)
+        }
+    }
+}
+
+test "a target killed by a signal gives 128 plus the signal" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {
+            std.sys.Env.Fixed(environment(dir.path())?), std.sys.Stdio.Capture, std.Log.Null, std.os.Libc, std.sys.FsSys,
+            std.sys.ProcSys, std.tasks.PoolTasks, procscope.gpu.Nvml.Unavailable(.Uninitialized),
+        } {
+            let box = sandbox(dir.path())?
+            assert run_cli(box, box.root, ["run", "--db", box.db.clone(), "--", "sh", "-c", "kill -TERM $$$$"])?.code == 143
+        }
+    }
+}
+
+test "out of range interval is rejected" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {
+            std.sys.Env.Fixed(environment(dir.path())?), std.sys.Stdio.Capture, std.Log.Null, std.os.Libc, std.sys.FsSys,
+            std.sys.ProcSys, std.tasks.PoolTasks, procscope.gpu.Nvml.Unavailable(.Uninitialized),
+        } {
+            let box = sandbox(dir.path())?
+            for bad in ["100ms", "199ms", "501ms", "1s"] {
+                let reply = run_cli(box, box.root, ["run", "--db", box.db.clone(), "--interval", bad.clone(), "--", "true"])?
+                assert reply.code != 0
+                for expected in ["interval", "200ms", "500ms"] { assert reply.message.contains(expected) }
+            }
+        }
+    }
+}
+
+test "run detects git branch and commit from files" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {
+            std.sys.Env.Fixed(environment(dir.path())?), std.sys.Stdio.Capture, std.Log.Null, std.os.Libc, std.sys.FsSys,
+            std.sys.ProcSys, std.tasks.PoolTasks, procscope.gpu.Nvml.Unavailable(.Uninitialized),
+        } {
+            let box = sandbox(dir.path())?
+            let repo = "${box.root}/repo"
+            write_file("$repo/.git/HEAD", "ref: refs/heads/feature/demo\n")?
+            write_file("$repo/.git/refs/heads/feature/demo", "$OBJECT_ID\n")?
+            let words: Vec<str> = ["run", "--db", box.db.clone(), "--interval", "500ms", "--", "sh", "-c", "exit 0"]
+            assert run_cli(box, repo, words)?.code == 0
+            let store = procscope.store.Store.open(box.db)?
+            defer procscope.store.Store.close(move store)
+            let run = only_run(mut store)?
+            assert run.git_branch == .Some("feature/demo")
+            assert run.git_commit == .Some(OBJECT_ID)
+        }
+    }
+}
+
+test "attach by pid follows root" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {
+            std.sys.Env.Fixed(environment(dir.path())?), std.sys.Stdio.Capture, std.Log.Null, std.os.Libc, std.sys.FsSys,
+            std.sys.ProcSys, std.tasks.PoolTasks, procscope.gpu.Nvml.Unavailable(.Uninitialized),
+        } {
+            let box = sandbox(dir.path())?
+            let pid = start_shell("sh", waiting(box))?
+            let finished = scope {
+                let user = fork {
+                    let code: Option<i32> = try finish_attached(box, pid)
+                    code
+                }
+                let reply = try run_cli(box, box.root, ["attach", "--pid", "$pid", "--db", box.db.clone(), "--interval", "200ms"])
+                let ended = std.tasks.Task.join(move user)
+                assert ended is .Ok(.Some(0))
+                reply
+            }
+            let reply = finished?
+            assert reply.code == 0
+
+            let store = procscope.store.Store.open(box.db)?
+            defer procscope.store.Store.close(move store)
+            let run = only_run(mut store)?
+            assert run.mode == .Attach
+            assert run.app == "sh"
+            assert !store.tree_series(run.id)?.t_ms.is_empty()
+            assert !store.run_processes(run.id)?.is_empty()
+            assert !store.events(run.id, [.Spawn])?.is_empty()
+            assert !store.events(run.id, [.Exit])?.is_empty()
+            let summary = summary_of(box.db, run.id)?
+            assert summary.get("max_rss_bytes")?.as_u64() == run.max_rss_bytes
+            assert summary.get("alert_count")?.as_u64() == .Some(run.alert_count)
+        }
+    }
+}
+
+test "attach by name follows root" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {
+            std.sys.Env.Fixed(environment(dir.path())?), std.sys.Stdio.Capture, std.Log.Null, std.os.Libc, std.sys.FsSys,
+            std.sys.ProcSys, std.tasks.PoolTasks, procscope.gpu.Nvml.Unavailable(.Uninitialized),
+        } {
+            let box = sandbox(dir.path())?
+            let marker = "procscope-name-${std.sys.Process.pid()}"
+            let pid = start_shell(marker, waiting(box))?
+            let finished = scope {
+                let user = fork {
+                    let code: Option<i32> = try finish_attached(box, pid)
+                    code
+                }
+                let reply = try run_cli(box, box.root, ["attach", "--name", marker.clone(), "--db", box.db.clone(), "--interval", "200ms"])
+                let ended = std.tasks.Task.join(move user)
+                assert ended is .Ok(.Some(0))
+                reply
+            }
+            let reply = finished?
+            assert reply.code == 0
+
+            let store = procscope.store.Store.open(box.db)?
+            defer procscope.store.Store.close(move store)
+            let run = only_run(mut store)?
+            assert run.mode == .Attach
+            assert run.app == "sh"
+            assert [process.pid for process in store.run_processes(run.id)?].contains(pid)
+        }
+    }
+}
+
+/// Names in `dir` of real sockets, or of links when `links` is set.
+priv fn names_in(dir: str, links: bool) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if is_socket(std.sys.Fs.stat("$dir/${entry.name}")?) != links { names.push(entry.name.clone()) }
+    }
+    names
+}
+
+/// What a second terminal sees and does during a live run.
+priv fn mark_live_run(sandbox: Sandbox, marks: Vec<MarkRequest>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Stdio } fails { WaitError, Failure, std.sys.IoError }
+{
+    defer release(sandbox)
+    let _ = wait_for_sample(sandbox.db)?
+    assert permissions(sandbox.socket_dir)? == 0o700
+    let sockets = names_in(sandbox.socket_dir, false)?
+    assert sockets.len() == 1
+    assert sockets[0].starts_with("1-")
+    let links = names_in(sandbox.socket_dir, true)?
+    assert links.len() == 2
+    assert links.contains(CURRENT_SOCKET)
+    for link in links { assert std.sys.Fs.read_link("${sandbox.socket_dir}/$link")? == sockets[0] }
+    for mark in marks { mark.deliver()? }
+    sockets
+}
+
+test "live mark over socket is persisted and sockets are cleaned" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {
+            std.sys.Env.Fixed(environment(dir.path())?), std.sys.Stdio.Capture, std.Log.Null, std.os.Libc, std.sys.FsSys,
+            std.sys.ProcSys, std.tasks.PoolTasks, procscope.gpu.Nvml.Unavailable(.Uninitialized),
+        } {
+            let box = sandbox(dir.path())?
+            let marks: Vec<MarkRequest> = [
+                MarkRequest.new(.Some(box.db.clone()), .None, "opened inventory screen")?,
+                MarkRequest.new(.Some(box.db.clone()), .Some(1), "filter applied")?,
+            ]
+            provide { std.sys.Env.Fixed(homeless_environment(dir.path())?) } {
+                marks.push(MarkRequest.new(.None, .None, "global current fallback")?)
+            }
+            let finished = scope {
+                let user = fork {
+                    let sockets: Option<Vec<str>> = try mark_live_run(box, marks)
+                    sockets.is_some()
+                }
+                let words: Vec<str> = ["run", "--db", box.db.clone(), "--interval", "200ms", "--", "sh", "-c", waiting(box)]
+                let reply = try run_cli(box, box.root, words)
+                let marked = std.tasks.Task.join(move user)
+                assert marked is .Ok(true)
+                reply
+            }
+            let reply = finished?
+            assert reply.code == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("opened inventory screen")
+            assert std.sys.Fs.list(box.socket_dir)?.is_empty()
+
+            let store = procscope.store.Store.open(box.db)?
+            defer procscope.store.Store.close(move store)
+            let stored = store.events(1, [.Mark])?
+            assert [event.message.clone() for event in stored] == ["opened inventory screen", "filter applied", "global current fallback"]
+            for event in stored { assert event.t_ms <= 5_000 }
+        }
+    }
+}
+
+test "mark without live run fails clearly" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {
+            std.sys.Env.Fixed(environment(dir.path())?), std.sys.Stdio.Capture, std.Log.Null, std.os.Libc, std.sys.FsSys,
+            std.sys.ProcSys, std.tasks.PoolTasks, procscope.gpu.Nvml.Unavailable(.Uninitialized),
+        } {
+            let box = sandbox(dir.path())?
+            let newest = run_cli(box, box.root, ["mark", "nothing listening", "--db", box.db.clone()])?
+            assert newest.code != 0
+            assert newest.message.contains("no live run")
+            // A mark must not create the database.
+            assert !exists(box.db)
+
+            let by_id = run_cli(box, box.root, ["mark", "nothing listening", "--run", "42", "--db", box.db.clone()])?
+            assert by_id.code != 0
+            assert by_id.message.contains("no live run")
+        }
+    }
+}
+
+test "mark without db reports no live run even with unwritable home" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {
+            std.sys.Env.Fixed(homeless_environment(dir.path())?), std.sys.Stdio.Capture, std.Log.Null, std.os.Libc,
+            std.sys.FsSys, std.sys.ProcSys, std.tasks.PoolTasks, procscope.gpu.Nvml.Unavailable(.Uninitialized),
+        } {
+            let box = sandbox(dir.path())?
+            let reply = run_cli(box, box.root, ["mark", "probe"])?
+            assert reply.code != 0
+            assert reply.message.contains("no live run")
+            assert !reply.message.contains("Permission denied")
+        }
+    }
+}
+
+test "attach control socket failure finalizes run with error summary" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {
+            std.sys.Env.Fixed(environment(dir.path())?), std.sys.Stdio.Capture, std.Log.Null, std.os.Libc, std.sys.FsSys,
+            std.sys.ProcSys, std.tasks.PoolTasks, procscope.gpu.Nvml.Unavailable(.Uninitialized),
+        } {
+            let box = sandbox(dir.path())?
+            let victim = "${box.root}/victim"
+            std.sys.Fs.create_dir_mode(victim, 0o755)?
+            std.sys.Fs.symlink(victim, box.socket_dir)?
+            let pid = start_shell("sh", waiting(box))?
+            let reply = try run_cli(box, box.root, ["attach", "--pid", "$pid", "--db", box.db.clone(), "--interval", "200ms"])
+            release(box)
+            assert reap(pid, true)? == .Some(0)
+            assert reply?.code != 0
+
+            let store = procscope.store.Store.open(box.db)?
+            defer procscope.store.Store.close(move store)
+            let run = only_run(mut store)?
+            assert run.ended_at_ms.is_some()
+            let error = summary_of(box.db, run.id)?.get("error")?.as_str() ?? ""
+            assert error.contains("failed to start control socket")
+            // The target of the link must keep its permissions.
+            assert permissions(victim)? == 0o755
+        }
+    }
+}
+
+/// Stores a finished run with these `(t_ms, rss_mib, pss_mib, cpu_pct)` samples and alerts.
+priv fn store_run(
+    mut store: procscope.store.Store, samples: Vec<(u64, u64, u64, f64)>, alerts: Vec<procscope.core.model.NewEvent>,
+) needs { std.sys.Fs, std.sys.Clock } fails { procscope.store.StoreError } {
+    let run_id = store.create_run(run_meta("demo"))?
+    let writer = procscope.store.BatchWriter.new()
+    for (t_ms, rss_mib, pss_mib, cpu_pct) in samples {
+        writer.push_sample(run_id, procscope.core.model.TreeSample {
+            t_ms, rss_bytes: rss_mib * MIB, pss_bytes: pss_mib * MIB, cpu_pct, gpu_pct: .None, vram_bytes: .None, threads: 4, fds: 10,
+        })
+    }
+    procscope.store.BatchWriter.finish(move writer, mut store)?
+    let _ = store.insert_events(run_id, alerts)?
+    store.finish_run(run_id, 1_500, .Some(0), .None)?
+}
+
+/// The first line of `text` that starts with `label`, leading blanks aside.
+priv fn line_with(text: str, label: str) -> str {
+    for line in text.lines() { if std.text.trim(line).starts_with(label) { return line.clone() } }
+    ""
+}
+
+test "diff prints aligned stats delta and peak counts" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {
+            std.sys.Env.Fixed(environment(dir.path())?), std.sys.Stdio.Capture, std.Log.Null, std.os.Libc, std.sys.FsSys,
+            std.sys.ProcSys, std.tasks.PoolTasks, procscope.gpu.Nvml.Unavailable(.Uninitialized),
+        } {
+            let box = sandbox(dir.path())?
+            {
+                let store = procscope.store.Store.open(box.db)?
+                defer procscope.store.Store.close(move store)
+                store_run(mut store, [(0, 100, 80, 10.0), (250, 200, 120, 20.0), (500, 300, 160, 30.0)], [
+                    procscope.core.model.NewEvent { kind: .SpikeRam, t_ms: 100, message: "ram spike" },
+                    procscope.core.model.NewEvent { kind: .MemoryLeak, t_ms: 200, message: "memory leak" },
+                ])?
+                store_run(mut store, [(0, 200, 160, 20.0), (250, 400, 240, 40.0), (500, 400, 240, 40.0)], [
+                    procscope.core.model.NewEvent { kind: .SpikeCpu, t_ms: 100, message: "cpu spike" },
+                ])?
+            }
+            assert run_cli(box, box.root, ["diff", "1", "2", "--db", box.db.clone()])?.code == 0
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            for label in [
+                "Diff run #1", "Metric", "p50", "p95", "max", "delta%", "RAM RSS", "RAM PSS", "CPU %", "GPU %", "VRAM", "Peaks",
+            ] { assert text.contains(label) }
+
+            let rss = line_with(text, "RAM RSS")
+            for cell in ["200.0 MB", "290.0 MB", "300.0 MB", "400.0 MB", "+100.0%", "+37.9%", "+33.3%"] { assert rss.contains(cell) }
+            for label in ["GPU %", "VRAM"] {
+                let line = line_with(text, label)
+                assert [part.clone() for part in line.split("n/a")].len() == 10
+                assert !line.contains("MB")
+            }
+            assert line_with(text, "spike_ram").contains("1 / 0")
+            assert line_with(text, "spike_cpu").contains("0 / 1")
+            assert line_with(text, "memory_leak").contains("1 / 0")
+        }
+    }
+}
+
+test "run finalizes summary and persists analysis events" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {
+            std.sys.Env.Fixed(environment(dir.path())?), std.sys.Stdio.Capture, std.Log.Null, std.os.Libc, std.sys.FsSys,
+            std.sys.ProcSys, std.tasks.PoolTasks, procscope.gpu.Nvml.Unavailable(.Uninitialized),
+        } {
+            let box = sandbox(dir.path())?
+            let finished = scope {
+                let user = fork { try release_after_sample(box) }
+                let words: Vec<str> = ["run", "--db", box.db.clone(), "--interval", "200ms", "--", "sh", "-c", waiting(box)]
+                let reply = try run_cli(box, box.root, words)
+                let sampled = std.tasks.Task.join(move user)
+                assert sampled is .Ok(.Ok(_))
+                reply
+            }
+            let reply = finished?
+            assert reply.code == 0
+
+            let store = procscope.store.Store.open(box.db)?
+            defer procscope.store.Store.close(move store)
+            let run = only_run(mut store)?
+            assert (run.max_rss_bytes ?? 0) > 0
+            assert run.max_pss_bytes.is_some()
+            assert run.max_cpu_pct.is_some()
+            assert !store.events(run.id, [.Spawn])?.is_empty()
+            assert !store.events(run.id, [.Exit])?.is_empty()
+            let alerts: u64 = 0
+            for event in store.events(run.id, [])? { if event.kind.is_alert() { alerts += 1 } }
+            assert run.alert_count == alerts
+
+            let summary = summary_of(box.db, run.id)?
+            assert summary.get("max_rss_bytes")?.as_u64() == run.max_rss_bytes
+            assert summary.get("max_pss_bytes")?.as_u64() == run.max_pss_bytes
+            assert summary.get("max_cpu_pct")?.as_f64() == run.max_cpu_pct
+            assert summary.get("alert_count")?.as_u64() == .Some(run.alert_count)
+        }
+    }
+}
+
+test "concurrent runs with different databases do not collide" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {
+            std.sys.Env.Fixed(environment(dir.path())?), std.sys.Stdio.Capture, std.Log.Null, std.os.Libc, std.sys.FsSys,
+            std.sys.ProcSys, std.tasks.PoolTasks, procscope.gpu.Nvml.Unavailable(.Uninitialized),
+        } {
+            let box = sandbox(dir.path())?
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer { let _ = try std.sys.Signals.close(move signals) }
+            // Both runs are live before either is followed; the environment is only readable from the
+            // test's thread, so they are followed one after the other.
+            let (first, second) = start_both(session_request(box, box.db), session_request(box, "${box.root}/b.db"))?
+            let sockets = try names_in(box.socket_dir, false)
+            let links = try names_in(box.socket_dir, true)
+            let first_code = try follow_marked(move first, box.db, "only in database a", "${box.root}/a.release", signals)
+            let second_code = try follow_marked(move second, "${box.root}/b.db", "only in database b", "${box.root}/b.release", signals)
+            assert sockets?.len() == 2
+            assert links?.len() == 3
+            assert first_code? == 0
+            assert second_code? == 0
+            assert std.sys.Fs.list(box.socket_dir)?.is_empty()
+
+            for (path, expected) in [(box.db.clone(), "only in database a"), ("${box.root}/b.db", "only in database b")] {
+                let store = procscope.store.Store.open(path)?
+                defer procscope.store.Store.close(move store)
+                assert only_run(mut store)?.id == 1
+                assert [event.message.clone() for event in store.events(1, [.Mark])?] == [expected.clone()]
+            }
+        }
+    }
+}
+
+priv fn session_request(sandbox: Sandbox, db: str) -> SessionRequest {
+    SessionRequest {
+        app: "sh", command: ["sh"], tag: .None, mode: .Run, interval_ns: 200_000_000, db: .Some(db.clone()),
+        directory: sandbox.root.clone(),
+    }
+}
+
+priv fn start_both(first: SessionRequest, second: SessionRequest) -> (LiveSession, LiveSession)
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.os.Libc, std.Log,
+    }
+    fails { Failure }
+{
+    let started = LiveSession.start(first)?
+    errdefer started.abandon("the other run did not start")
+    let other = LiveSession.start(second)?
+    (move started, move other)
+}
+
+/// Follows a new target with `session` while another task marks the run and lets the target end.
+priv fn follow_marked(move session: LiveSession, db: str, text: str, release_path: str, signals: std.sys.SignalWatcher) -> i32
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.sys.ProcSys,
+        std.sys.Stdio, std.os.Libc, std.Log, std.tasks.Tasks, procscope.gpu.Nvml,
+    }
+    fails { Failure }
+{
+    let mark = try MarkRequest.new(.Some(db.clone()), .None, text)
+    let pid = start_shell("sh", "until [ -e '$release_path' ]; do sleep 0.02; done") catch {
+        std.os.Errno { code } => {
+            session.abandon("failed to spawn sh")
+            fail io_failure(std.sys.io_of(code, "sh"))
+        }
+    }
+    let (followed, marked) = scope {
+        let user = fork {
+            let sampled = try wait_for_sample(db)
+            let delivered = try deliver_all(mark)
+            let _ = try std.sys.write_text(release_path, "")
+            sampled is .Ok(_) && delivered is .Ok(_)
+        }
+        let followed = try session.follow(
+            procscope.proc.procfs.ProcSource.system(), Followed { root_pid: pid, group: .None, is_child: true }, [], signals,
+        )
+        (followed, std.tasks.Task.join(move user))
+    }
+    assert marked is .Ok(true)
+    followed?
+}
+
+priv fn deliver_all(mark: std.Result<MarkRequest, Failure>) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } fails { Failure } {
+    match mark {
+        .Ok(request) => request.deliver()?,
+        .Err(failure) => fail failure.clone(),
+    }
+}
+
+test "run spawn failure finalizes run and cleans socket" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {
+            std.sys.Env.Fixed(environment(dir.path())?), std.sys.Stdio.Capture, std.Log.Null, std.os.Libc, std.sys.FsSys,
+            std.sys.ProcSys, std.tasks.PoolTasks, procscope.gpu.Nvml.Unavailable(.Uninitialized),
+        } {
+            let box = sandbox(dir.path())?
+            assert run_cli(box, box.root, ["run", "--db", box.db.clone(), "--", "/nonexistent/procscope-command"])?.code != 0
+            let store = procscope.store.Store.open(box.db)?
+            defer procscope.store.Store.close(move store)
+            let run = only_run(mut store)?
+            assert run.ended_at_ms.is_some()
+            assert (summary_of(box.db, run.id)?.get("error")?.as_str() ?? "").contains("failed to spawn")
+            assert std.sys.Fs.list(box.socket_dir)?.is_empty()
+        }
+    }
+}
+
+test "a signal finalizes the run and leaves the target alone" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {
+            std.sys.Env.Fixed(environment(dir.path())?), std.sys.Stdio.Capture, std.Log.Null, std.os.Libc, std.sys.FsSys,
+            std.sys.ProcSys, std.sys.Signals.Test, std.tasks.PoolTasks, procscope.gpu.Nvml.Unavailable(.Uninitialized),
+        } {
+            let box = sandbox(dir.path())?
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer { let _ = try std.sys.Signals.close(move signals) }
+            let pid = start_shell("sh", waiting(box))?
+            let session = LiveSession.start(session_request(box, box.db))?
+            std.sys.Signals.Test.inject(.Int)
+            let followed = try session.follow(
+                procscope.proc.procfs.ProcSource.system(), Followed { root_pid: pid, group: .None, is_child: true }, [], signals,
+            )
+            let still_running = try reap(pid, false)
+            release(box)
+            let ended = reap(pid, true)?
+            assert followed? == 130
+            assert still_running? == .None
+            assert ended == .Some(0)
+
+            let store = procscope.store.Store.open(box.db)?
+            defer procscope.store.Store.close(move store)
+            let run = only_run(mut store)?
+            assert run.exit_code.is_none()
+            assert run.ended_at_ms.is_some()
+            assert !store.tree_series(run.id)?.t_ms.is_empty()
+            assert std.sys.Fs.list(box.socket_dir)?.is_empty()
+        }
+    }
+}
+
+test "ui refuses a port in use and a path without recorded runs" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide {
+            std.sys.Env.Fixed(environment(dir.path())?), std.sys.Stdio.Capture, std.Log.Null, std.os.Libc, std.sys.FsSys,
+            std.sys.ProcSys, std.tasks.PoolTasks, procscope.gpu.Nvml.Unavailable(.Uninitialized),
+        } {
+            let box = sandbox(dir.path())?
+            let missing = run_cli(box, dir.path(), ["ui", "--db", box.db.clone()])?
+            assert missing.code == 1
+            assert missing.message == "there is no database at ${box.db}; record a run first"
+            assert !exists(box.db)
+
+            write_file(box.db, "")?
+            let empty = run_cli(box, dir.path(), ["ui", "--db", box.db.clone()])?
+            assert empty.message == "${box.db} has no recorded runs"
+            assert std.sys.Fs.stat(box.db)?.len == 0
+            std.sys.Fs.remove(box.db)?
+
+            procscope.store.Store.close(procscope.store.Store.open(box.db)?)
+            let holder = procscope.server.Server.bind(0)?
+            let port = holder.port()
+            let busy = try run_cli(box, dir.path(), ["ui", "--db", box.db.clone(), "--port", "$port"])
+            procscope.server.Server.close(move holder)
+            let reply = busy?
+            assert reply.code == 1
+            assert reply.message == "failed to listen on 127.0.0.1:$port: Address already in use (os error 98)"
+        }
+    }
+}
