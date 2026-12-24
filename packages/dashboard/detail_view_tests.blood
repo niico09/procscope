@@ -1,0 +1,207 @@
+/// Tests of the session detail on a headless screen.
+namespace procscope.dashboard.detail_view
+
+priv fn at(keys: [str]) -> ui.Id { procscope.dashboard.testing.within(procscope.dashboard.testing.page("detail"), keys) }
+
+priv fn chart(index: u64) -> ui.Id { at(["charts"]).index(index).child("chart") }
+
+priv fn plot(index: u64) -> ui.Id { chart(index).child("plot") }
+
+priv fn is_flagged(screen: procscope.dashboard.testing.Screen, id: ui.Id, flag: u8) -> bool {
+    screen.flags(id) is .Some(flags) && (flags & flag) != 0u8
+}
+
+priv fn mode_id(mode: str) -> ui.Id { at(["header", "top"]).child(mode) }
+
+priv fn page(screen: procscope.dashboard.testing.Screen) -> Option<procscope.dashboard.detail.DetailPage> {
+    if screen.app.page is .Detail(detail) { .Some(detail.clone()) } else { .None }
+}
+
+/// Labels of the lines of a chart, from its legend.
+priv fn legend_labels(screen: procscope.dashboard.testing.Screen, index: u64) -> Vec<str> {
+    let labels: Vec<str> = []
+    if page(screen) is .Some(detail) {
+        for i in 0..detail.charts[index].lines.len() {
+            let id = chart(index).child("legend").index(0).child("line$i").child("label")
+            if screen.text_of(id) is .Some(text) { labels.push(text) }
+        }
+    }
+    labels
+}
+
+/// Number of fixture events shown in the event list.
+priv fn event_rows(screen: procscope.dashboard.testing.Screen) -> u64 {
+    let rows: u64 = 0
+    for event in procscope.dashboard.fixtures.events() { if screen.has(at(["lists", "events", "body"]).child("event${event.id}")) { rows += 1 } }
+    rows
+}
+
+priv fn process_rows(screen: procscope.dashboard.testing.Screen) -> Vec<i32> {
+    let pids: Vec<i32> = []
+    for process in procscope.dashboard.fixtures.processes() {
+        if screen.has(at(["lists", "processes", "body"]).child("process${process.pid}")) { pids.push(process.pid) }
+    }
+    pids
+}
+
+/// Streams of the listed log lines.
+priv fn log_streams(screen: procscope.dashboard.testing.Screen) -> Vec<str> {
+    let streams: Vec<str> = []
+    for i in 0..100 {
+        if screen.text_of(at(["logs", "lines"]).index(i).child("stream")) is .Some(stream) { streams.push(stream) }
+    }
+    streams
+}
+
+/// The detail of a run whose machine has no GPU.
+priv fn without_gpu() -> procscope.dashboard.testing.Screen fails { procscope.dashboard.testing.Missing } {
+    let screen = procscope.dashboard.testing.Screen.open("#/runs/1")
+    let processes = [
+        procscope.core.model.ProcessSeries { series: procscope.dashboard.fixtures.series_no_gpu(), ..process.clone() }
+        for process in procscope.dashboard.fixtures.process_samples().processes
+    ]
+    let samples = std.json.encode(procscope.dashboard.contract.ProcessSamples { processes })
+    screen.respond("/api/runs/1/samples", 200, std.json.encode(procscope.dashboard.fixtures.series_no_gpu()))?
+    screen.respond("/api/runs/1/process-samples", 200, samples)?
+    screen.serve()
+    screen
+}
+
+test "renders run metadata and four charts, and toggles per-process lines" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/runs/1")
+    assert screen.text_of(at(["header", "top", "title"])) == .Some("firefox")
+    for part in ["Tag: after", "Branch: main", "Commit: abc1234"] { assert screen.shows(part) }
+    for title in ["Memory (RSS / PSS)", "CPU %", "GPU %", "VRAM"] { assert screen.shows(title) }
+    for i in 0..4 { assert screen.has(plot(i)) }
+    assert !screen.has(plot(4))
+    screen.activate(mode_id("subprocess"))
+    assert is_flagged(screen, mode_id("subprocess"), ui.CHECKED)
+    assert legend_labels(screen, 0) == ["firefox (#100)", "Web Content (#101)"]
+    screen.activate(mode_id("total"))
+    assert is_flagged(screen, mode_id("total"), ui.CHECKED)
+    assert legend_labels(screen, 0) == ["RSS", "PSS"]
+    screen.activate(at(["header", "top", "back"]))
+    assert screen.navigations() == ["#/"]
+}
+
+test "the four charts share the cursor and the zoom" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/runs/1")
+    screen.drag(plot(0), 100.0, 300.0)?
+    let .Some(detail) = page(screen) else { assert false; return }
+    let .Some(window) = detail.chart_view.zoom else { assert false; return }
+    assert window.min > 0.0 && window.max < 1000.0 && window.min < window.max
+    // Every chart now labels the zoomed window, which no longer reaches the first tick.
+    assert screen.painted("0.0s") == 0 && screen.painted("0.2s") == 4
+    screen.double_click_at(plot(3), 200.0)?
+    assert page(screen) is .Some(reset) && reset.chart_view.zoom == .None
+    assert screen.painted("0.0s") == 4
+}
+
+test "renders GPU and VRAM unavailable without drawing their charts" {
+    let screen = without_gpu()?
+    assert screen.has(plot(0)) && screen.has(plot(1)) && !screen.has(plot(2)) && !screen.has(plot(3))
+    assert screen.text_of(chart(2).child("unavailable").child("reason")) == .Some("GPU % unavailable for this run.")
+    assert screen.text_of(chart(3).child("unavailable").child("reason")) == .Some("VRAM unavailable for this run.")
+    assert screen.shows("Memory (RSS / PSS)") && screen.shows("CPU %")
+    screen.activate(mode_id("subprocess"))
+    assert screen.has(plot(1)) && !screen.has(plot(2)) && !screen.has(plot(3))
+}
+
+test "selecting a chart marker loads its log window and highlights the process" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/runs/1")
+    let .Some(detail) = page(screen) else { assert false; return }
+    let .Some(x) = screen.plot_x(plot(0), detail.charts[0], 500) else { assert false; return }
+    screen.click_at(plot(0), x)?
+    assert screen.shows("Loading logs around this marker…")
+    assert screen.request("/api/runs/1/logs?from_ms=0&to_ms=3500") is .Some(_)
+    screen.serve()
+    let panel = at(["marker"])
+    assert screen.text_of(panel.child("title").child("kind")) == .Some("spike_ram")
+    assert screen.text_of(panel.child("message")) == .Some("RSS spike detected")
+    assert screen.shows("Process: Web Content")
+    for line in ["ERROR: texture cache overflow", "Warning: GPU memory high"] { assert screen.count(line) == 2 }
+    assert is_flagged(screen, mode_id("subprocess"), ui.CHECKED)
+    assert is_flagged(screen, at(["lists", "events", "body", "event1"]), ui.SELECTED)
+    assert is_flagged(screen, at(["lists", "processes", "body", "process101"]), ui.SELECTED)
+    let .Some(selected) = page(screen) else { assert false; return }
+    for model in selected.charts {
+        for line in model.lines { assert (line.width == 3.0) == (line.label == "Web Content (#101)") }
+    }
+}
+
+test "shows No specific process for a mark and closes the marker panel" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/runs/1")
+    let row = at(["lists", "events", "body", "event3"])
+    screen.activate(row)
+    assert screen.request("/api/runs/1/logs?from_ms=0&to_ms=3450") is .Some(_)
+    screen.serve()
+    assert screen.text_of(at(["marker", "message"])) == .Some("opened inventory screen")
+    assert screen.shows("Process: No specific process")
+    assert is_flagged(screen, row, ui.SELECTED)
+    screen.activate(at(["marker", "title", "close"]))
+    assert !screen.has(at(["marker"]))
+    assert !is_flagged(screen, row, ui.SELECTED)
+}
+
+test "ignores logs of a marker that is no longer selected and shows a failure of the current one" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/runs/1")
+    screen.activate(at(["lists", "events", "body", "event3"]))
+    screen.activate(at(["lists", "events", "body", "event1"]))
+    screen.respond("/api/runs/1/logs?from_ms=0&to_ms=3450", 200, "[]")?
+    assert screen.shows("Loading logs around this marker…")
+    screen.break_request("/api/runs/1/logs?from_ms=0&to_ms=3500", "connection reset")?
+    assert screen.text_of(at(["marker", "logs_error", "message"])) == .Some("Failed to load marker logs: connection reset")
+}
+
+test "filters event kinds, processes, and log stream and text locally" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/runs/1")
+    let total = procscope.dashboard.fixtures.events().len()
+    assert event_rows(screen) == total
+    let .Some(detail) = page(screen) else { assert false; return }
+    let others = [kind for kind in detail.kinds if !kind.as_str().starts_with("spike_")]
+    for kind in others { screen.activate_kind(at(["lists", "events", "kinds"]), kind.as_str())? }
+    assert event_rows(screen) == 3
+    for kind in others { screen.activate_kind(at(["lists", "events", "kinds"]), kind.as_str())? }
+    assert event_rows(screen) == total
+
+    let process_filter = at(["lists", "processes", "filter", "box", "input"])
+    screen.type_into(process_filter, "content")?
+    assert process_rows(screen) == [101]
+    screen.type_into(process_filter, "")?
+    assert process_rows(screen) == [100, 101]
+
+    let query = at(["logs", "filters", "query", "box", "input"])
+    pick_stream(mut screen, 2)
+    assert log_streams(screen) == ["stderr", "stderr"]
+    screen.type_into(query, "overflow")?
+    assert log_streams(screen).len() == 1 && screen.shows("ERROR: texture cache overflow")
+    screen.type_into(query, "")?
+    assert log_streams(screen).len() == 2
+    pick_stream(mut screen, 0)
+    assert log_streams(screen).len() == procscope.dashboard.fixtures.logs().len()
+}
+
+priv fn pick_stream(mut screen: procscope.dashboard.testing.Screen, index: u64) {
+    let stream = at(["logs", "filters", "stream"])
+    screen.activate(stream.child("current"))
+    screen.activate(stream.child("menu").index(index).child("option"))
+}
+
+test "abandons its requests when the user leaves" {
+    let screen = procscope.dashboard.testing.Screen.open("#/runs/1")
+    let ids: Vec<u64> = []
+    for url in screen.requests() { if screen.request(url) is .Some(id) { ids.push(id) } }
+    assert ids.len() == 5
+    for id in ids { assert !screen.is_cancelled(id) }
+    screen.receive(.Hash { hash: "#/" })
+    for id in ids { assert screen.is_cancelled(id) }
+    assert !screen.has(at(["charts"]))
+}
+
+test "renders a load failure in place of the page" {
+    let screen = procscope.dashboard.testing.Screen.open("#/runs/1")
+    screen.break_request("/api/runs/1", "run unavailable")?
+    screen.serve()
+    assert screen.text_of(at(["error", "message"])) == .Some("run unavailable")
+    assert !screen.has(at(["charts"]))
+}

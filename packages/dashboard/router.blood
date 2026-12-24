@@ -1,0 +1,62 @@
+/// Hash routes of the dashboard: `#/`, `#/runs/:id` and `#/compare?a=&b=`.
+namespace procscope.dashboard.router
+
+/// A page of the dashboard.
+@derive(std.Eq, Copy)
+pub enum Route {
+    /// The session list.
+    Sessions,
+    /// One recorded run.
+    Detail { run_id: i64 },
+    /// Two runs side by side; an absent id is still to be chosen.
+    Compare { a: Option<i64>, b: Option<i64> },
+}
+
+/// Parses a location hash; anything unknown is the session list.
+pub fn parse(hash: str) -> Route {
+    let bare = if hash.starts_with("#") { hash[1..hash.len()].clone() } else { hash.clone() }
+    let (path, query) = split_query(bare)
+    let segments = [segment.clone() for segment in path.split("/") if !segment.is_empty()]
+    if segments.is_empty() { return .Sessions }
+
+    if segments[0] == "runs" && segments.len() == 2 {
+        if parse_id(segments[1]) is .Some(run_id) { return .Detail { run_id } }
+        return .Sessions
+    }
+    if segments[0] == "compare" { return .Compare { a: id_param(query, "a"), b: id_param(query, "b") } }
+    .Sessions
+}
+
+/// Location hash of `route`; the inverse of [[parse]].
+pub fn Route.to_hash(route: Route) -> str {
+    match route {
+        .Sessions => "#/"
+        .Detail { run_id } => "#/runs/$run_id"
+        .Compare { a, b } => {
+            let hash = "#/compare"
+            if a is .Some(id) { hash.push("?a=$id") }
+            if b is .Some(id) { hash.push(if a is .Some(_) { "&b=$id" } else { "?b=$id" }) }
+            hash
+        }
+    }
+}
+
+priv fn split_query(text: str) -> (str, str) {
+    let parts = [part.clone() for part in text.split("?")]
+    (parts[0].clone(), if parts.len() > 1 { parts[1].clone() } else { "" })
+}
+
+/// Reads an id parameter; a missing or malformed one is `.None`.
+priv fn id_param(query: str, key: str) -> Option<i64> {
+    let raw = std.url.query_param(query, key) catch {
+        NotFound {} => return .None
+        std.Malformed {} => return .None
+    }
+    parse_id(raw)
+}
+
+/// A non-negative decimal integer.
+priv fn parse_id(raw: str) -> Option<i64> {
+    let value = std.num.parse_i64(raw.trim()) catch { std.Malformed {} | std.Overflow {} => return .None }
+    if value >= 0 { .Some(value) } else { .None }
+}

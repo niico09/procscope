@@ -1,0 +1,126 @@
+/// Client-side filters of the session, event, log and process lists.
+///
+/// Every filter keeps the original order and returns a new list. Text matches are trimmed,
+/// case-insensitive substrings, and an empty query matches everything.
+namespace procscope.dashboard.filters
+
+priv const DAY_MS: i64 = 86400000
+priv const MINUTE_MS: i64 = 60000
+
+/// Criteria of [[runs]]; the defaults match every run.
+pub struct RunFilters {
+    /// Substring of the application name.
+    app: str = ""
+    /// Substring of the tag; an untagged run never matches a non-empty query.
+    tag: str = ""
+    /// Substring of the Git branch.
+    branch: str = ""
+    /// Substring of the Git commit.
+    commit: str = ""
+    /// Inclusive start-time bounds.
+    range: DateRange = DateRange {}
+}
+
+/// Inclusive epoch-millisecond bounds; `.None` leaves a side open.
+@derive(std.Eq, Copy)
+pub struct DateRange {
+    /// Earliest accepted instant.
+    from_ms: Option<i64> = .None
+    /// Latest accepted instant.
+    to_ms: Option<i64> = .None
+}
+
+/// A change of UTC offset, in effect from local midnight of `day` until the next change.
+@derive(std.Json, std.Eq, Copy)
+pub struct ZoneChange {
+    /// Days since 1970-01-01.
+    day: i64
+    /// Minutes to add to UTC to obtain local time.
+    offset_min: i64
+}
+
+/// The viewer's time zone as a list of offset changes sorted by day.
+///
+/// WebAssembly cannot read the time zone, so the host supplies it; an empty list means UTC.
+@derive(std.Json, std.Eq)
+pub struct Zone {
+    /// Offset changes in ascending day order.
+    changes: Vec<ZoneChange> = []
+}
+
+/// The runs that satisfy every filter.
+pub fn runs(all: [procscope.core.model.RunSummary], filters: RunFilters) -> Vec<procscope.core.model.RunSummary> {
+    [run.clone() for run in all if accepts(filters, run)]
+}
+
+/// Whether `run` satisfies every filter.
+pub fn accepts(filters: RunFilters, run: procscope.core.model.RunSummary) -> bool {
+    let started = run.started_at_ms.to_i64()
+    let after_from = if filters.range.from_ms is .Some(from) { started >= from } else { true }
+    let before_to = if filters.range.to_ms is .Some(to) { started <= to } else { true }
+    matches(run.app, filters.app) && matches_optional(run.tag, filters.tag)
+        && matches_optional(run.git_branch, filters.branch) && matches_optional(run.git_commit, filters.commit)
+        && after_from && before_to
+}
+
+/// Converts `YYYY-MM-DD` dates to the start of `from` and the end of `to` in the viewer's zone.
+///
+/// Missing, malformed and impossible dates leave their side open.
+pub fn date_range(from: str, to: str, zone: Zone) -> DateRange {
+    let range = DateRange {}
+    if parse_day(from) is .Some(day) { range.from_ms = .Some(zone.midnight_ms(day)) }
+    if parse_day(to) is .Some(day) { range.to_ms = .Some(zone.midnight_ms(day + 1) - 1) }
+    range
+}
+
+/// Epoch milliseconds of local midnight on `day`, in days since 1970-01-01.
+pub fn Zone.midnight_ms(zone: Zone, day: i64) -> i64 {
+    let offset: i64 = 0
+    for change in zone.changes {
+        if change.day > day { break }
+        offset = change.offset_min
+    }
+    day * DAY_MS - offset * MINUTE_MS
+}
+
+/// The events of the listed kinds; `.None` keeps them all.
+pub fn events(
+    all: [procscope.core.model.Event], kinds: Option<Vec<procscope.core.model.EventKind>>,
+) -> Vec<procscope.core.model.Event> {
+    if kinds is .Some(accepted) { [event.clone() for event in all if accepted.contains(event.kind)] }
+    else { [event.clone() for event in all] }
+}
+
+/// The log lines of `stream` (`.None` for every stream) whose text contains `query`.
+pub fn logs(
+    all: [procscope.core.model.LogLine], stream: Option<procscope.core.model.LogStream>, query: str,
+) -> Vec<procscope.core.model.LogLine> {
+    [log.clone() for log in all if stream_accepts(stream, log.stream) && matches(log.line, query)]
+}
+
+/// The processes whose name, command line or pid contains `query`.
+pub fn processes(all: [procscope.core.model.ProcessInfo], query: str) -> Vec<procscope.core.model.ProcessInfo> {
+    [
+        process.clone() for process in all
+        if matches(process.name, query) || matches(process.cmdline, query) || matches("${process.pid}", query)
+    ]
+}
+
+priv fn matches(value: str, query: str) -> bool {
+    let needle = query.trim().lower()
+    needle.is_empty() || value.lower().contains(needle)
+}
+
+priv fn matches_optional(value: Option<str>, query: str) -> bool {
+    if value is .Some(text) { matches(text, query) } else { query.trim().is_empty() }
+}
+
+priv fn stream_accepts(wanted: Option<procscope.core.model.LogStream>, stream: procscope.core.model.LogStream) -> bool {
+    if wanted is .Some(only) { only == stream } else { true }
+}
+
+/// Days since 1970-01-01 of a strict `YYYY-MM-DD` date.
+priv fn parse_day(text: str) -> Option<i64> {
+    let date = std.time.parse_date(text.trim()) catch { std.Malformed {} => return .None }
+    .Some(std.time.days_from_civil(date))
+}

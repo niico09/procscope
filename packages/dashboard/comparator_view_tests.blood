@@ -1,0 +1,160 @@
+/// Tests of the comparator on a headless screen.
+namespace procscope.dashboard.comparator_view
+
+priv fn at(keys: [str]) -> ui.Id { procscope.dashboard.testing.within(procscope.dashboard.testing.page("compare"), keys) }
+
+priv fn chart(index: u64) -> ui.Id { at(["charts"]).index(index).child("chart") }
+
+priv fn chart_titles(screen: procscope.dashboard.testing.Screen) -> Vec<str> {
+    let titles: Vec<str> = []
+    for i in 0..10 { if screen.text_of(chart(i).child("title")) is .Some(title) { titles.push(title) } }
+    titles
+}
+
+/// Text of a table cell such as `a.p50` or `delta.p95`.
+priv fn cell_text(screen: procscope.dashboard.testing.Screen, metric: str, name: str) -> Option<str> {
+    screen.text_of(at(["table", "cells"]).child("row$metric.$name"))
+}
+
+/// Entries of an open selector.
+priv fn options(screen: procscope.dashboard.testing.Screen, side: str) -> Vec<str> {
+    let labels: Vec<str> = []
+    for i in 0..10 {
+        if screen.text_of(at(["selectors"]).child(side).child("menu").index(i).child("option")) is .Some(label) { labels.push(label) }
+    }
+    labels
+}
+
+priv const METRICS: [str; 6] = ["rss_bytes", "pss_bytes", "cpu_pct", "gpu_pct", "vram_bytes", "peak_count"]
+
+test "renders fixture rows, formatted statistics and deltas" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/compare?a=1&b=2")
+    let names: Vec<str> = []
+    for metric in METRICS { if cell_text(screen, metric, "metric") is .Some(name) { names.push(name) } }
+    assert names == ["RAM RSS", "RAM PSS", "CPU %", "GPU %", "VRAM", "Peaks"]
+    for (key, text) in [("a", "Run A"), ("b", "Run B"), ("delta", "Δ B vs. A")] {
+        assert screen.text_of(at(["table", "groups"]).child(key)) == .Some(text.clone())
+    }
+    assert cell_text(screen, "rss_bytes", "a.p50") == .Some("110.0 MiB")
+    assert cell_text(screen, "cpu_pct", "a.p50") == .Some("30.0%")
+    assert cell_text(screen, "peak_count", "a.max") == .Some("3")
+    for stat in ["p50", "p95", "max"] {
+        assert cell_text(screen, "gpu_pct", "b.$stat") == .Some("—") && cell_text(screen, "gpu_pct", "delta.$stat") == .Some("—")
+    }
+    assert cell_text(screen, "rss_bytes", "delta.p95") == .Some("+8.0%")
+    assert cell_text(screen, "cpu_pct", "delta.p50") == .Some("-16.7%")
+    assert cell_text(screen, "rss_bytes", "delta.p50") == .Some("0.0%")
+    let deltas: u64 = 0
+    for metric in METRICS {
+        for stat in ["p50", "p95", "max"] { if cell_text(screen, metric, "delta.$stat") is .Some(_) { deltas += 1 } }
+    }
+    assert deltas == 18
+    assert delta_color(.Some(8.0)) == REGRESSION && delta_color(.Some(-16.7)) == IMPROVEMENT
+    assert delta_color(.Some(0.0)) == NEUTRAL && delta_color(.None) == NEUTRAL
+}
+
+test "loads selectors and comparison data and draws aligned charts" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/compare?a=1&b=2")
+    assert screen.text_of(at(["heading", "title"])) == .Some("Run A vs. Run B")
+    assert screen.requests() == ["/api/runs", "/api/compare?a=1&b=2"]
+    for side in ["a", "b"] {
+        screen.activate(at(["selectors"]).child(side).child("current"))
+        assert options(screen, side).len() == 5
+    }
+    let labels = options(screen, "b")
+    assert labels[0] == "Select run…"
+    assert labels[1].contains("firefox #1") && labels[1].contains("after") && labels[1].contains("main / abc1234")
+    assert labels[3].contains("no tag")
+    assert screen.text_of(at(["selectors", "a", "current"])) == .Some(labels[1].clone())
+    assert screen.text_of(at(["selectors", "b", "current"])) == .Some(labels[2].clone())
+    let side_a = at(["summary", "side_a"])
+    let side_b = at(["summary", "side_b"])
+    assert screen.text_of(side_a.child("title").child("name")) == .Some("firefox #1")
+    assert screen.text_of(side_b.child("title").child("name")) == .Some("firefox #2")
+    for part in ["Tag: after", "Branch / commit: main / abc1234", "Tag: before"] { assert screen.count(part) == 1 }
+    assert chart_titles(screen) == ["RAM RSS", "RAM PSS", "CPU %", "GPU %", "VRAM"]
+
+    let .Compare(page) = screen.app.page else { assert false; return }
+    let rss = page.charts[0]
+    assert rss.lines[0].label == "A — firefox #1" && rss.lines[0].color == 0x4c9aff
+    assert rss.lines[1].label == "B — firefox #2" && rss.lines[1].color == 0x4cc38a
+    assert rss.data.x == [0, 250, 500, 750, 1000]
+    let mib = 1048576.0
+    assert rss.data.columns[0] == [.Some(100.0 * mib), .Some(110.0 * mib), .None, .Some(120.0 * mib), .Some(130.0 * mib)]
+    assert rss.data.columns[1] == [.Some(90.0 * mib), .None, .Some(110.0 * mib), .None, .Some(140.0 * mib)]
+
+    screen.activate(side_a.child("open"))
+    screen.activate(side_b.child("open"))
+    assert screen.navigations() == ["#/runs/1", "#/runs/2"]
+}
+
+test "zooming one overlay leaves the others alone" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/compare?a=1&b=2")
+    screen.drag(chart(0).child("plot"), 100.0, 300.0)?
+    let .Compare(page) = screen.app.page else { assert false; return }
+    assert page.chart_views[0].zoom is .Some(_)
+    for i in 1..5 { assert page.chart_views[i].zoom == .None }
+}
+
+test "requires two different runs and does not compare otherwise" {
+    for hash in ["#/compare?b=2", "#/compare?a=1&b=1"] {
+        let screen = procscope.dashboard.testing.Screen.loaded(hash)
+        assert screen.shows("Select two different runs to compare their curves and statistics.")
+        assert screen.requests() == ["/api/runs"]
+        assert chart_titles(screen).is_empty()
+    }
+}
+
+test "drops a run that is not in the list" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/compare?a=1&b=77")
+    assert screen.text_of(at(["selectors", "b", "current"])) == .Some("Select run…")
+    assert screen.requests() == ["/api/runs"]
+}
+
+test "navigates with the updated selection and without an emptied run" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/compare?a=1&b=2")
+    pick(mut screen, "a", 3)
+    assert screen.navigations() == ["#/compare?a=3&b=2"]
+    pick(mut screen, "b", 0)
+    assert screen.navigations() == ["#/compare?a=3&b=2", "#/compare?a=3"]
+}
+
+priv fn pick(mut screen: procscope.dashboard.testing.Screen, side: str, index: u64) {
+    let selector = at(["selectors"]).child(side)
+    screen.activate(selector.child("current"))
+    screen.activate(selector.child("menu").index(index).child("option"))
+}
+
+test "renders a comparison failure without drawing charts" {
+    let screen = procscope.dashboard.testing.Screen.open("#/compare?a=1&b=2")
+    screen.respond("/api/runs", 200, std.json.encode(procscope.dashboard.fixtures.runs()))?
+    assert screen.shows("Comparing runs…")
+    screen.break_request("/api/compare?a=1&b=2", "compare exploded")?
+    assert screen.text_of(at(["error", "message"])) == .Some("compare exploded")
+    assert chart_titles(screen).is_empty()
+}
+
+test "shows GPU and VRAM as unavailable only when both runs lack them" {
+    let comparison = procscope.dashboard.fixtures.comparison()
+    comparison.a.samples = procscope.dashboard.fixtures.series_no_gpu()
+    let one_side = compared(comparison)?
+    for i in 0..5 { assert one_side.has(chart(i).child("plot")) }
+
+    comparison.b.samples = procscope.dashboard.fixtures.series_no_gpu()
+    let neither = compared(comparison)?
+    for i in 0..3 { assert neither.has(chart(i).child("plot")) }
+    for i in 3..5 {
+        assert !neither.has(chart(i).child("plot"))
+        assert neither.text_of(chart(i).child("unavailable").child("reason")) == .Some("unavailable")
+    }
+    assert chart_titles(neither) == ["RAM RSS", "RAM PSS", "CPU %", "GPU %", "VRAM"]
+}
+
+priv fn compared(
+    comparison: procscope.dashboard.contract.Comparison,
+) -> procscope.dashboard.testing.Screen fails { procscope.dashboard.testing.Missing } {
+    let screen = procscope.dashboard.testing.Screen.open("#/compare?a=1&b=2")
+    screen.respond("/api/runs", 200, std.json.encode(procscope.dashboard.fixtures.runs()))?
+    screen.respond("/api/compare?a=1&b=2", 200, std.json.encode(comparison))?
+    screen
+}

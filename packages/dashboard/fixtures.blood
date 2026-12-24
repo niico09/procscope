@@ -1,0 +1,225 @@
+/// Contract fixtures of the local HTTP API v1, shared by the tests.
+///
+/// They hold the same values as `ui/src/fixtures/contract.ts`; `web/demo/responses.json` is their
+/// JSON form for manual runs.
+namespace procscope.dashboard.fixtures
+
+/// Bytes in a mebibyte.
+pub const MIB: u64 = 1048576
+/// Bytes in a gibibyte.
+pub const GIB: u64 = 1073741824
+/// 2023-11-14T22:13:20.000Z, the anchor of every fixture timestamp.
+pub const BASE_TS: u64 = 1700000000000
+/// Milliseconds in a day.
+pub const DAY_MS: u64 = 86400000
+
+/// Four runs of three applications, newest first.
+pub fn runs() -> Vec<procscope.core.model.RunSummary> {
+    [
+        procscope.core.model.RunSummary {
+            id: 1, app: "firefox", command: ["firefox", "--new-instance"], tag: .Some("after")
+            git_branch: .Some("main"), git_commit: .Some("abc1234"), mode: .Run, interval_ms: 250
+            started_at_ms: BASE_TS, ended_at_ms: .Some(BASE_TS + 30000), exit_code: .Some(0)
+            max_rss_bytes: .Some(536870912), max_pss_bytes: .Some(419430400), max_cpu_pct: .Some(145.2)
+            max_gpu_pct: .Some(62.5), max_vram_bytes: .Some(GIB), alert_count: 3
+        },
+        procscope.core.model.RunSummary {
+            id: 2, app: "firefox", command: ["firefox"], tag: .Some("before")
+            git_branch: .Some("main"), git_commit: .Some("def5678"), mode: .Run, interval_ms: 250
+            started_at_ms: BASE_TS - DAY_MS, ended_at_ms: .Some(BASE_TS - DAY_MS + 30000), exit_code: .Some(0)
+            max_rss_bytes: .Some(402653184), max_pss_bytes: .Some(314572800), max_cpu_pct: .Some(120.0)
+            max_gpu_pct: .Some(55.0), max_vram_bytes: .Some(768 * MIB), alert_count: 1
+        },
+        procscope.core.model.RunSummary {
+            id: 3, app: "godot", command: ["godot", "--path", "project"], tag: .None
+            git_branch: .Some("feature/level"), git_commit: .Some("999ffff"), mode: .Attach, interval_ms: 500
+            started_at_ms: BASE_TS - 2 * DAY_MS, ended_at_ms: .None, exit_code: .None
+            max_rss_bytes: .Some(200 * MIB), max_pss_bytes: .Some(150 * MIB), max_cpu_pct: .Some(80.5)
+            max_gpu_pct: .None, max_vram_bytes: .None, alert_count: 0
+        },
+        procscope.core.model.RunSummary {
+            id: 4, app: "Electron App", command: ["electron", "."], tag: .Some("release")
+            git_branch: .Some("release/1.0"), git_commit: .Some("aaa1111"), mode: .Run, interval_ms: 250
+            started_at_ms: BASE_TS - 3 * DAY_MS, ended_at_ms: .Some(BASE_TS - 3 * DAY_MS + 12500), exit_code: .Some(1)
+            max_rss_bytes: .Some(320 * MIB), max_pss_bytes: .Some(280 * MIB), max_cpu_pct: .Some(95.4)
+            max_gpu_pct: .Some(30.0), max_vram_bytes: .Some(512 * MIB), alert_count: 2
+        },
+    ]
+}
+
+/// The run with id `id`.
+pub fn run(id: i64) -> procscope.core.model.RunSummary {
+    let all = runs()
+    for found in all { if found.id == id { return found.clone() } }
+    all[0].clone()
+}
+
+/// The two processes of run 1.
+pub fn processes() -> Vec<procscope.core.model.ProcessInfo> {
+    [
+        procscope.core.model.ProcessInfo {
+            pid: 100, ppid: 1, name: "firefox", cmdline: "/usr/bin/firefox --new-instance"
+            first_seen_ms: 0, last_seen_ms: 1200, exited: false
+        },
+        procscope.core.model.ProcessInfo {
+            pid: 101, ppid: 100, name: "Web Content", cmdline: "/usr/lib/firefox/firefox -contentproc"
+            first_seen_ms: 250, last_seen_ms: 1000, exited: true
+        },
+    ]
+}
+
+/// Tree totals of run 1 every 250 ms, with missing samples.
+pub fn series() -> procscope.core.model.Series {
+    procscope.core.model.Series {
+        t_ms: [0, 250, 500, 750, 1000]
+        rss_bytes: [.Some(100 * MIB), .Some(110 * MIB), .None, .Some(120 * MIB), .Some(130 * MIB)]
+        pss_bytes: mib([80, 88, 95, 90, 100])
+        cpu_pct: some([10.5, 25.0, 145.2, 40.0, 30.0])
+        gpu_pct: [.Some(10.0), .None, .Some(62.5), .Some(15.0), .Some(12.0)]
+        vram_bytes: mib([256, 300, 400, 320, 350])
+        threads: some([4, 5, 6, 6, 5])
+        fds: some([20, 22, 30, 28, 26])
+    }
+}
+
+/// Tree totals of run 2, with another length and interval.
+pub fn series_b() -> procscope.core.model.Series {
+    procscope.core.model.Series {
+        t_ms: [0, 500, 1000]
+        rss_bytes: mib([90, 110, 140])
+        pss_bytes: mib([70, 90, 100])
+        cpu_pct: some([12.0, 100.0, 25.0])
+        gpu_pct: some([8.0, 50.0, 10.0])
+        vram_bytes: mib([200, 350, 300])
+        threads: some([4, 5, 6])
+        fds: some([18, 20, 24])
+    }
+}
+
+/// Tree totals recorded without a supported GPU.
+pub fn series_no_gpu() -> procscope.core.model.Series {
+    procscope.core.model.Series {
+        t_ms: [0, 500, 1000]
+        rss_bytes: mib([100, 150, 200])
+        pss_bytes: mib([80, 120, 150])
+        cpu_pct: some([20.0, 40.0, 80.5])
+        gpu_pct: [.None, .None, .None]
+        vram_bytes: [.None, .None, .None]
+        threads: some([3, 4, 5])
+        fds: some([10, 12, 14])
+    }
+}
+
+/// Samples per subprocess: pid 100 every 250 ms and pid 101 every 500 ms.
+pub fn process_samples() -> procscope.dashboard.contract.ProcessSamples {
+    procscope.dashboard.contract.ProcessSamples {
+        processes: [
+            procscope.core.model.ProcessSeries {
+                pid: 100, name: "firefox"
+                series: procscope.core.model.Series {
+                    t_ms: [0, 250, 500, 750, 1000]
+                    rss_bytes: mib([60, 70, 75, 80, 90])
+                    pss_bytes: mib([50, 58, 62, 66, 72])
+                    cpu_pct: some([5.0, 15.0, 80.0, 20.0, 10.0])
+                    gpu_pct: some([5.0, 10.0, 30.0, 8.0, 6.0])
+                    vram_bytes: mib([128, 150, 200, 160, 170])
+                    threads: some([2, 3, 4, 4, 3])
+                    fds: some([12, 14, 18, 16, 15])
+                }
+            },
+            procscope.core.model.ProcessSeries {
+                pid: 101, name: "Web Content"
+                series: procscope.core.model.Series {
+                    t_ms: [0, 500, 1000]
+                    rss_bytes: mib([30, 50, 60])
+                    pss_bytes: mib([25, 40, 45])
+                    cpu_pct: some([2.0, 45.0, 12.0])
+                    gpu_pct: some([1.0, 20.0, 4.0])
+                    vram_bytes: mib([64, 128, 96])
+                    threads: some([1, 2, 2])
+                    fds: some([5, 8, 9])
+                }
+            },
+        ]
+    }
+}
+
+/// One event of every kind, in time order.
+pub fn events() -> Vec<procscope.core.model.Event> {
+    [
+        event(4, .Spawn, 250, .Some(101), "spawned", .None, "{}"),
+        event(3, .Mark, 450, .None, "opened inventory screen", .None, "{}"),
+        event(1, .SpikeRam, 500, .Some(101), "RSS spike detected", .Some((110 * MIB).to_f64()), "{\"pct\":45}"),
+        event(7, .SpikeCpu, 600, .Some(100), "CPU spike detected", .Some(145.2), "{\"pct\":60}"),
+        event(8, .SpikeGpu, 650, .Some(100), "GPU spike detected", .Some(62.5), "{\"pct\":50}"),
+        event(2, .MemoryLeak, 750, .Some(100), "Suspected memory leak", .Some(1.25), "{\"slope_mb_per_min\":1.25}"),
+        event(6, .FdLeak, 800, .Some(100), "FD leak suspected", .Some(30.0), "{}"),
+        event(9, .ThreadLeak, 850, .Some(100), "Thread leak suspected", .Some(6.0), "{}"),
+        event(5, .Exit, 900, .Some(101), "exited", .None, "{}"),
+    ]
+}
+
+/// Five captured lines of run 1.
+pub fn logs() -> Vec<procscope.core.model.LogLine> {
+    [
+        procscope.core.model.LogLine { t_ms: 0, stream: .Stdout, pid: .Some(100), line: "boot complete" },
+        procscope.core.model.LogLine { t_ms: 400, stream: .Stdout, pid: .Some(100), line: "opening inventory" },
+        procscope.core.model.LogLine { t_ms: 495, stream: .Stderr, pid: .Some(101), line: "Warning: GPU memory high" },
+        procscope.core.model.LogLine { t_ms: 510, stream: .Stderr, pid: .Some(101), line: "ERROR: texture cache overflow" },
+        procscope.core.model.LogLine { t_ms: 900, stream: .Stdout, pid: .Some(100), line: "shutdown" },
+    ]
+}
+
+/// Statistics of run 1 against run 2; run 2 has no GPU statistics.
+pub fn stat_table() -> Vec<procscope.core.model.StatRow> {
+    let m = MIB.to_f64()
+    [
+        stat_row(.RssBytes, stats(110.0 * m, 125.0 * m, 130.0 * m), stats(110.0 * m, 135.0 * m, 140.0 * m), stats(0.0, 8.0, 7.69)),
+        stat_row(.PssBytes, stats(90.0 * m, 98.0 * m, 100.0 * m), stats(90.0 * m, 95.0 * m, 100.0 * m), stats(0.0, -3.06, 0.0)),
+        stat_row(.CpuPct, stats(30.0, 120.0, 145.2), stats(25.0, 80.0, 100.0), stats(-16.67, -33.33, -31.13)),
+        stat_row(.GpuPct, stats(15.0, 50.0, 62.5), procscope.core.model.SeriesStats {}, procscope.core.model.SeriesStats {}),
+        stat_row(.VramBytes, stats(320.0 * m, 390.0 * m, 400.0 * m), stats(300.0 * m, 340.0 * m, 350.0 * m), stats(-6.25, -12.82, -12.5)),
+        stat_row(.PeakCount, stats(2.0, 3.0, 3.0), stats(2.0, 2.0, 2.0), stats(0.0, -33.33, -33.33)),
+    ]
+}
+
+/// Run 1 with its processes.
+pub fn run_detail() -> procscope.dashboard.contract.RunDetail {
+    procscope.dashboard.contract.RunDetail { run: run(1), processes: processes() }
+}
+
+/// Run 1 against run 2.
+pub fn comparison() -> procscope.dashboard.contract.Comparison {
+    procscope.dashboard.contract.Comparison {
+        a: procscope.dashboard.contract.CompareSide { run: run(1), samples: series() }
+        b: procscope.dashboard.contract.CompareSide { run: run(2), samples: series_b() }
+        table: stat_table()
+    }
+}
+
+priv fn event(
+    id: i64, kind: procscope.core.model.EventKind, t_ms: u64, pid: Option<i32>, message: str, value: Option<f64>,
+    details: str,
+) -> procscope.core.model.Event {
+    let process_name: Option<str> = match pid {
+        .Some(100) => .Some("firefox")
+        .Some(_) => .Some("Web Content")
+        .None => .None
+    }
+    procscope.core.model.Event { id, kind, t_ms, pid, process_name, message: message.clone(), value, details: details.clone() }
+}
+
+priv fn stats(p50: f64, p95: f64, max: f64) -> procscope.core.model.SeriesStats {
+    procscope.core.model.SeriesStats { p50: .Some(p50), p95: .Some(p95), max: .Some(max) }
+}
+
+priv fn stat_row(
+    metric: procscope.core.model.StatMetric, a: procscope.core.model.SeriesStats, b: procscope.core.model.SeriesStats,
+    delta_pct: procscope.core.model.SeriesStats,
+) -> procscope.core.model.StatRow {
+    procscope.core.model.StatRow { metric, a, b, delta_pct }
+}
+
+priv fn mib(values: Vec<u64>) -> Vec<Option<u64>> { [.Some(value * MIB) for value in values] }
+
+priv fn some<T: std.Clone>(values: Vec<T>) -> Vec<Option<T>> { [.Some(value.clone()) for value in values] }

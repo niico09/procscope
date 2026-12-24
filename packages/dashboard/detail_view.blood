@@ -1,0 +1,301 @@
+/// Draws the session detail.
+namespace procscope.dashboard.detail_view
+
+priv const CHART_MIN_W: f32 = 440.0
+priv const PANEL_MIN_W: f32 = 420.0
+priv const GAP: f32 = 14.0
+priv const PANEL_BODY_MAX_H: f32 = 320.0
+priv const TIME_W: f32 = 64.0
+priv const STREAM_W: f32 = 54.0
+priv const PID_W: f32 = 52.0
+
+/// The page, in `width` points.
+pub fn draw(
+    page: procscope.dashboard.detail.DetailPage, width: f32, mut v: ui.View<procscope.dashboard.detail.Msg>,
+) {
+    if page.status is .Failed { message } {
+        procscope.dashboard.widgets.error_banner(mut v, "error", message)
+        return
+    }
+    if page.status is .Ready && page.detail is .Some(detail) {
+        header(detail.run, page.mode, width, mut v)
+        charts(page, width, mut v)
+        if page.selected() is .Some(event) { marker_panel(page, event, width, mut v) }
+        lists(page, width, mut v)
+    } else {
+        procscope.dashboard.widgets.notice(mut v, "loading", "Loading session detail…")
+    }
+}
+
+priv fn header(
+    run: procscope.core.model.RunSummary, mode: procscope.dashboard.detail.Mode, width: f32,
+    mut v: ui.View<procscope.dashboard.detail.Msg>,
+) {
+    let inner = procscope.dashboard.widgets.card_inner(width)
+    let card = procscope.dashboard.widgets.card(mut v, procscope.dashboard.widgets.BORDER, 10.0)
+    v.col("header", card) { mut v =>
+        v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+            procscope.dashboard.widgets.button(mut v, "back", "← Sessions", .Secondary, .Back)
+            procscope.dashboard.widgets.label(mut v, "title", run.app, 24.0, ui.FACE_BOLD, procscope.dashboard.widgets.TEXT)
+            v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+            mode_button(mut v, "total", "Total", .Total, mode)
+            mode_button(mut v, "subprocess", "Per subprocess", .Subprocess, mode)
+        }
+        procscope.dashboard.widgets.wrapped(mut v, "meta", metadata(run), 13.0, inner, procscope.dashboard.widgets.MUTED)
+    }
+}
+
+priv fn mode_button(
+    mut v: ui.View<procscope.dashboard.detail.Msg>, key: str, content: str,
+    mode: procscope.dashboard.detail.Mode, current: procscope.dashboard.detail.Mode,
+) {
+    procscope.dashboard.widgets.button(mut v, key, content, .Toggle { pressed: mode == current }, .SetMode { mode })
+}
+
+priv fn metadata(run: procscope.core.model.RunSummary) -> Vec<str> {
+    let exit_code = if run.exit_code is .Some(code) { "$code" } else { procscope.dashboard.format.MISSING }
+    [
+        "App: ${run.app}", "Tag: ${procscope.dashboard.format.or_missing(run.tag)}",
+        "Branch: ${procscope.dashboard.format.or_missing(run.git_branch)}",
+        "Commit: ${procscope.dashboard.format.or_missing(run.git_commit)}", "Mode: ${run.mode.as_str()}",
+        "Interval: ${run.interval_ms} ms", "Start: ${procscope.dashboard.format.date_time(run.started_at_ms)}",
+        "Duration: ${procscope.dashboard.format.run_duration(run)}", "Exit code: $exit_code",
+    ]
+}
+
+priv fn charts(
+    page: procscope.dashboard.detail.DetailPage, width: f32, mut v: ui.View<procscope.dashboard.detail.Msg>,
+) {
+    let markers = procscope.dashboard.chart_model.event_markers(page.markers)
+    let columns = std.num.min<u64>(2, procscope.dashboard.widgets.columns(width, CHART_MIN_W, GAP))
+    let chart_w = procscope.dashboard.widgets.card_inner(procscope.dashboard.widgets.column_width(width, columns, GAP))
+    v.grid("charts", ui.Box { w: .Fill, h: .Hug, gap: GAP }, procscope.dashboard.widgets.tracks(columns)) { mut v =>
+        for i in 0..page.charts.len() {
+            let card = procscope.dashboard.widgets.card(mut v, procscope.dashboard.widgets.BORDER, 8.0)
+            v.col_ix(i, card) { mut v =>
+                v.scope("chart", { move gesture => procscope.dashboard.detail.Msg.Chart { gesture } }) { mut v =>
+                    procscope.dashboard.chart_view.chart(page.charts[i], page.chart_view, markers, chart_w, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn marker_panel(
+    page: procscope.dashboard.detail.DetailPage, event: procscope.core.model.Event, width: f32,
+    mut v: ui.View<procscope.dashboard.detail.Msg>,
+) {
+    let card = procscope.dashboard.widgets.card(mut v, procscope.dashboard.widgets.ACCENT, 10.0)
+    v.col("marker", card) { mut v =>
+        v.row("title", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            let kind = event.kind.as_str()
+            procscope.dashboard.widgets.label(mut v, "kind", kind, 15.0, ui.FACE_BOLD, procscope.dashboard.widgets.TEXT)
+            procscope.dashboard.widgets.badge(mut v, "badge", kind, kind_tone(event.kind))
+            v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+            procscope.dashboard.widgets.button(mut v, "close", "Close", .Secondary, .CloseMarker)
+            v.describe(0u8, "Close marker details")
+        }
+        let pid = if event.pid is .Some(known) { "$known" } else { procscope.dashboard.format.MISSING }
+        let meta: Vec<str> = [
+            "Time: ${procscope.dashboard.format.duration_ms(event.t_ms)}", "Process: ${page.responsible(event)}", "PID: $pid",
+        ]
+        let inner = procscope.dashboard.widgets.card_inner(width)
+        procscope.dashboard.widgets.wrapped(mut v, "meta", meta, 12.0, inner, procscope.dashboard.widgets.MUTED)
+        procscope.dashboard.widgets.text(
+            mut v, "message", event.message, 13.0, ui.FACE_REGULAR, procscope.dashboard.widgets.TEXT,
+        )
+        procscope.dashboard.widgets.label(
+            mut v, "logs_title", "Logs within ±3 s", 13.0, ui.FACE_BOLD, procscope.dashboard.widgets.TEXT,
+        )
+        match page.marker_logs {
+            .Loading => procscope.dashboard.widgets.notice(mut v, "logs_loading", "Loading logs around this marker…")
+            .Failed { message } => procscope.dashboard.widgets.error_banner(mut v, "logs_error", message)
+            .Ready { lines } => log_list(lines, mut v)
+        }
+    }
+}
+
+priv fn lists(
+    page: procscope.dashboard.detail.DetailPage, width: f32, mut v: ui.View<procscope.dashboard.detail.Msg>,
+) {
+    let columns = std.num.min<u64>(2, procscope.dashboard.widgets.columns(width, PANEL_MIN_W, GAP))
+    let inner = procscope.dashboard.widgets.card_inner(procscope.dashboard.widgets.column_width(width, columns, GAP))
+    v.grid("lists", ui.Box { w: .Fill, h: .Hug, gap: GAP }, procscope.dashboard.widgets.tracks(columns)) { mut v =>
+        events_panel(page, inner, mut v)
+        processes_panel(page, mut v)
+    }
+    logs_panel(page, mut v)
+}
+
+priv fn panel_title(mut v: ui.View<procscope.dashboard.detail.Msg>, content: str) {
+    procscope.dashboard.widgets.label(mut v, "title", content, 14.0, ui.FACE_BOLD, procscope.dashboard.widgets.TEXT)
+}
+
+priv fn scroll_box() -> ui.Box { ui.Box { w: .Fill, h: .Hug, max_h: PANEL_BODY_MAX_H, gap: 4.0 } }
+
+priv fn events_panel(
+    page: procscope.dashboard.detail.DetailPage, width: f32, mut v: ui.View<procscope.dashboard.detail.Msg>,
+) {
+    let card = procscope.dashboard.widgets.card(mut v, procscope.dashboard.widgets.BORDER, 10.0)
+    v.col("events", card) { mut v =>
+        panel_title(mut v, "Events")
+        kind_filter(page, width, mut v)
+        let events = page.visible_events()
+        if events.is_empty() { procscope.dashboard.widgets.notice(mut v, "empty", "No events match the selected kinds.") }
+        v.scroll("body", scroll_box()) { mut v =>
+            for event in events { event_row(event, page.selected_event == .Some(event.id), mut v) }
+        }
+    }
+}
+
+priv fn kind_filter(
+    page: procscope.dashboard.detail.DetailPage, width: f32, mut v: ui.View<procscope.dashboard.detail.Msg>,
+) {
+    let widths: Vec<f32> = [procscope.dashboard.widgets.text_width(kind.as_str(), 13.0) + 26.0 for kind in page.kinds]
+    let rows = procscope.dashboard.widgets.wrap(widths, 8.0, width)
+    v.col("kinds", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        for n in 0..rows.len() {
+            v.row_ix(n, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                for i in rows[n].0..rows[n].1 {
+                    let kind = page.kinds[i]
+                    let pressed = page.accepted.contains(kind)
+                    procscope.dashboard.widgets.button(mut v, kind.as_str(), kind.as_str(), .Toggle { pressed }, .ToggleKind { kind })
+                }
+            }
+        }
+    }
+}
+
+priv fn event_row(
+    event: procscope.core.model.Event, is_selected: bool, mut v: ui.View<procscope.dashboard.detail.Msg>,
+) {
+    let is_marker = procscope.dashboard.markers.is_marker(event.kind)
+    let style = row_style(is_selected, is_marker, mut v)
+    v.row("event${event.id}", ui.Box { style, w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        time(mut v, event.t_ms)
+        procscope.dashboard.widgets.badge(mut v, "kind", event.kind.as_str(), kind_tone(event.kind))
+        procscope.dashboard.widgets.label(
+            mut v, "process", process_text(event), 11.0, ui.FACE_REGULAR, procscope.dashboard.widgets.MUTED,
+        )
+        procscope.dashboard.widgets.clipped(
+            mut v, "message", event.message, 12.0, ui.FACE_SEMIBOLD, procscope.dashboard.widgets.TEXT,
+        )
+    }
+    if is_marker {
+        v.on_click(.SelectEvent { id: event.id })
+        v.describe(if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, event.message)
+    }
+}
+
+priv fn process_text(event: procscope.core.model.Event) -> str {
+    if event.process_name is .Some(name) { return name.clone() }
+    if event.pid is .Some(pid) { "PID $pid" } else { procscope.dashboard.format.MISSING }
+}
+
+priv fn processes_panel(
+    page: procscope.dashboard.detail.DetailPage, mut v: ui.View<procscope.dashboard.detail.Msg>,
+) {
+    let card = procscope.dashboard.widgets.card(mut v, procscope.dashboard.widgets.BORDER, 10.0)
+    v.col("processes", card) { mut v =>
+        panel_title(mut v, "Subprocesses")
+        procscope.dashboard.widgets.field(
+            mut v, "filter",
+            procscope.dashboard.widgets.FieldText {
+                caption: "Filter", name: "Filter subprocesses", placeholder: "Name, command, or pid"
+            },
+            page.process_query, { move text => .ProcessQuery { text } },
+        )
+        let processes = page.visible_processes()
+        if processes.is_empty() { procscope.dashboard.widgets.notice(mut v, "empty", "No subprocesses match.") }
+        v.scroll("body", scroll_box()) { mut v =>
+            for process in processes { process_row(process, page.highlighted == .Some(process.pid), mut v) }
+        }
+    }
+}
+
+priv fn process_row(
+    process: procscope.core.model.ProcessInfo, is_highlighted: bool, mut v: ui.View<procscope.dashboard.detail.Msg>,
+) {
+    let style = row_style(is_highlighted, true, mut v)
+    v.row("process${process.pid}", ui.Box { style, w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        fixed(mut v, "pid", "${process.pid}", PID_W, procscope.dashboard.widgets.MUTED)
+        procscope.dashboard.widgets.label(
+            mut v, "name", process.name, 12.0, ui.FACE_SEMIBOLD, procscope.dashboard.widgets.TEXT,
+        )
+        procscope.dashboard.widgets.clipped(
+            mut v, "cmdline", process.cmdline, 11.0, ui.FACE_MONO, procscope.dashboard.widgets.MUTED,
+        )
+        procscope.dashboard.widgets.badge(mut v, "state", if process.exited { "exited" } else { "live" }, .Neutral)
+    }
+    v.on_click(.SelectProcess { pid: process.pid })
+    v.describe(if is_highlighted { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, process.name)
+}
+
+priv fn logs_panel(page: procscope.dashboard.detail.DetailPage, mut v: ui.View<procscope.dashboard.detail.Msg>) {
+    let card = procscope.dashboard.widgets.card(mut v, procscope.dashboard.widgets.BORDER, 10.0)
+    v.col("logs", card) { mut v =>
+        panel_title(mut v, "Logs")
+        v.row("filters", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+            let stream: u64 = match page.stream { .None => 0, .Some(.Stdout) => 1, .Some(.Stderr) => 2 }
+            procscope.dashboard.widgets.select(
+                mut v, "stream", "Stream", procscope.dashboard.detail.STREAM_LABELS, stream, page.stream_menu,
+                .ToggleStreamMenu, { index => .PickStream { index } },
+            )
+            procscope.dashboard.widgets.field(
+                mut v, "query",
+                procscope.dashboard.widgets.FieldText {
+                    caption: "Text", name: "Filter log text", placeholder: "Filter log text"
+                },
+                page.log_query, { move text => .LogQuery { text } },
+            )
+        }
+        log_list(page.visible_logs(), mut v)
+    }
+}
+
+priv fn log_list(lines: [procscope.core.model.LogLine], mut v: ui.View<procscope.dashboard.detail.Msg>) {
+    if lines.is_empty() { procscope.dashboard.widgets.notice(mut v, "empty", "No log lines match."); return }
+    v.scroll("lines", scroll_box()) { mut v =>
+        for i in 0..lines.len() { log_row(i, lines[i], mut v) }
+    }
+}
+
+priv fn log_row(index: u64, line: procscope.core.model.LogLine, mut v: ui.View<procscope.dashboard.detail.Msg>) {
+    v.row_ix(index, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        time(mut v, line.t_ms)
+        let color = if line.stream == .Stderr { procscope.dashboard.widgets.WARNING } else { procscope.dashboard.widgets.ACCENT }
+        fixed(mut v, "stream", line.stream.as_str(), STREAM_W, color)
+        let pid = if line.pid is .Some(known) { "$known" } else { procscope.dashboard.format.MISSING }
+        fixed(mut v, "pid", pid, PID_W, procscope.dashboard.widgets.MUTED)
+        procscope.dashboard.widgets.text(mut v, "line", line.line, 11.5, ui.FACE_MONO, procscope.dashboard.widgets.TEXT)
+    }
+}
+
+priv fn time(mut v: ui.View<procscope.dashboard.detail.Msg>, t_ms: u64) {
+    fixed(mut v, "time", procscope.dashboard.format.duration_ms(t_ms), TIME_W, procscope.dashboard.widgets.MUTED)
+}
+
+/// Monospaced text in a column of fixed width.
+priv fn fixed(mut v: ui.View<procscope.dashboard.detail.Msg>, key: str, content: str, width: f32, rgb: u32) {
+    let style = procscope.dashboard.widgets.text_style(mut v, 11.0, ui.FACE_MONO, rgb)
+    v.text_box(key, content, .Fixed { pt: width }, .Hug, style)
+}
+
+priv fn row_style(is_selected: bool, is_clickable: bool, mut v: ui.View<procscope.dashboard.detail.Msg>) -> ui.StyleId {
+    let accent = procscope.dashboard.widgets.ACCENT
+    let hover = procscope.dashboard.widgets.ink(procscope.dashboard.widgets.SURFACE_2)
+    v.style(ui.Style {
+        bg: .Some(if is_selected { ui.Color.from_rgb(accent, 0.12) } else { ui.Color.clear() })
+        hover_bg: if is_clickable && !is_selected { .Some(hover) } else { .None }
+        border: .Some(if is_selected { ui.Color.from_rgb(accent, 0.45) } else { ui.Color.clear() })
+        border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(8.0, 5.0)
+    })
+}
+
+priv fn kind_tone(kind: procscope.core.model.EventKind) -> procscope.dashboard.widgets.Tone {
+    match kind {
+        .MemoryLeak | .FdLeak | .ThreadLeak => .Danger
+        .SpikeRam | .SpikeCpu | .SpikeGpu => .Warning
+        .Mark | .Spawn | .Exit => .Neutral
+    }
+}

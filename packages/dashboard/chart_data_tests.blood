@@ -1,0 +1,163 @@
+/// Port of `ui/tests/uplotData.test.ts` and of the `alignSeriesColumns` cases of `compare.test.ts`.
+///
+/// The assertions that a result is a new array are not ported: Blood values never alias.
+namespace procscope.dashboard.chart_data
+
+priv const MIB: f64 = 1048576.0
+
+priv fn mib(values: Vec<f64>) -> Vec<Option<f64>> { [.Some(value * MIB) for value in values] }
+
+test "align returns empty x and columns for empty input" {
+    assert align([], .Cpu) == ChartData { x: [], columns: [] }
+}
+
+test "align sorts the unique timestamp union of any number of series" {
+    let a = procscope.dashboard.fixtures.series()
+    a.t_ms = [500, 0]
+    a.cpu_pct = [.Some(50.0), .None]
+    let b = procscope.dashboard.fixtures.series_b()
+    b.t_ms = [250, 500]
+    b.cpu_pct = [.Some(25.0), .Some(75.0)]
+
+    let aligned = align([a, b], .Cpu)
+    assert aligned.x == [0, 250, 500]
+    assert aligned.columns.len() == 2
+    assert aligned.columns[0] == [.None, .None, .Some(50.0)]
+    assert aligned.columns[1] == [.None, .Some(25.0), .Some(75.0)]
+}
+
+test "align handles different lengths and intervals" {
+    let aligned = align([procscope.dashboard.fixtures.series(), procscope.dashboard.fixtures.series_b()], .Rss)
+    assert aligned.x == [0, 250, 500, 750, 1000]
+    assert aligned.columns[0] == [.Some(100.0 * MIB), .Some(110.0 * MIB), .None, .Some(120.0 * MIB), .Some(130.0 * MIB)]
+    assert aligned.columns[1] == [.Some(90.0 * MIB), .None, .Some(110.0 * MIB), .None, .Some(140.0 * MIB)]
+}
+
+test "align preserves missing values and fills only missing timestamps" {
+    let aligned = align([procscope.dashboard.fixtures.series(), procscope.dashboard.fixtures.series_b()], .Gpu)
+    assert aligned.x == [0, 250, 500, 750, 1000]
+    assert aligned.columns[0] == [.Some(10.0), .None, .Some(62.5), .Some(15.0), .Some(12.0)]
+    assert aligned.columns[1] == [.Some(8.0), .None, .Some(50.0), .None, .Some(10.0)]
+}
+
+test "align does not mutate its input" {
+    let a = procscope.dashboard.fixtures.series()
+    let b = procscope.dashboard.fixtures.series_b()
+    let _ = align([a.clone(), b.clone()], .Cpu)
+    assert a == procscope.dashboard.fixtures.series()
+    assert b == procscope.dashboard.fixtures.series_b()
+}
+
+test "totals copies the timestamps and selected metrics while preserving missing values" {
+    let data = totals(procscope.dashboard.fixtures.series(), [.Rss, .Cpu])
+    assert data.x == [0, 250, 500, 750, 1000]
+    assert data.columns.len() == 2
+    assert data.columns[0] == [.Some(100.0 * MIB), .Some(110.0 * MIB), .None, .Some(120.0 * MIB), .Some(130.0 * MIB)]
+    assert data.columns[1] == [.Some(10.5), .Some(25.0), .Some(145.2), .Some(40.0), .Some(30.0)]
+}
+
+test "totals returns only the time axis when no metrics are selected" {
+    let data = totals(procscope.dashboard.fixtures.series(), [])
+    assert data == ChartData { x: [0, 250, 500, 750, 1000], columns: [] }
+}
+
+test "total_dataset builds RAM, CPU, GPU and VRAM with their titles and labels" {
+    let series = procscope.dashboard.fixtures.series()
+    let ram = total_dataset(series, .Ram)
+    assert ram.title == "Memory (RSS / PSS)" && ram.labels == ["RSS", "PSS"]
+    assert ram.data == totals(series, [.Rss, .Pss])
+    let cpu = total_dataset(series, .Cpu)
+    assert cpu.title == "CPU %" && cpu.labels == ["CPU %"]
+    assert cpu.data == totals(series, [.Cpu])
+    let gpu = total_dataset(series, .Gpu)
+    assert gpu.title == "GPU %" && gpu.labels == ["GPU %"]
+    assert gpu.data == totals(series, [.Gpu])
+    let vram = total_dataset(series, .Vram)
+    assert vram.title == "VRAM" && vram.labels == ["VRAM"]
+    assert vram.data == totals(series, [.Vram])
+    assert ram.pids.is_empty()
+}
+
+test "is_gpu_unavailable when GPU and VRAM contain only missing samples" {
+    assert is_gpu_unavailable(procscope.dashboard.fixtures.series_no_gpu())
+}
+
+test "is_gpu_unavailable for empty and non-finite samples" {
+    let empty = procscope.dashboard.fixtures.series_no_gpu()
+    empty.t_ms = []
+    empty.gpu_pct = []
+    empty.vram_bytes = []
+    assert is_gpu_unavailable(empty)
+
+    let non_finite = procscope.dashboard.fixtures.series_no_gpu()
+    non_finite.gpu_pct = [.Some(std.f64.NAN), .Some(std.f64.INFINITY), .None]
+    assert is_gpu_unavailable(non_finite)
+}
+
+test "is_gpu_unavailable is false when either GPU metric contains a finite number" {
+    assert !is_gpu_unavailable(procscope.dashboard.fixtures.series())
+    let gpu = procscope.dashboard.fixtures.series_no_gpu()
+    gpu.gpu_pct = [.None, .Some(0.0), .None]
+    assert !is_gpu_unavailable(gpu)
+    let vram = procscope.dashboard.fixtures.series_no_gpu()
+    vram.vram_bytes = [.None, .Some(1048576), .None]
+    assert !is_gpu_unavailable(vram)
+}
+
+test "is_metric_unavailable treats finite byte and percentage samples as available" {
+    let rss = procscope.dashboard.fixtures.series_no_gpu()
+    rss.rss_bytes = [.Some(0), .Some(1024)]
+    assert !is_metric_unavailable(rss, .Rss)
+    let cpu = procscope.dashboard.fixtures.series_no_gpu()
+    cpu.cpu_pct = [.None, .Some(12.5)]
+    assert !is_metric_unavailable(cpu, .Cpu)
+}
+
+test "is_metric_unavailable treats missing and non-finite samples as unavailable" {
+    let series = procscope.dashboard.fixtures.series_no_gpu()
+    series.gpu_pct = [.None, .Some(std.f64.NAN), .Some(std.f64.INFINITY), .Some(-std.f64.INFINITY)]
+    assert is_metric_unavailable(series, .Gpu)
+}
+
+test "is_metric_unavailable treats partly missing data as available when any sample is finite" {
+    let series = procscope.dashboard.fixtures.series_no_gpu()
+    series.vram_bytes = [.None, .Some(1048576), .None]
+    assert !is_metric_unavailable(series, .Vram)
+}
+
+test "is_metric_unavailable treats an empty metric as unavailable" {
+    let series = procscope.dashboard.fixtures.series_no_gpu()
+    series.pss_bytes = []
+    assert is_metric_unavailable(series, .Pss)
+}
+
+test "process_dataset merges process samples onto a sorted unique timestamp union" {
+    let dataset = process_dataset(procscope.dashboard.fixtures.process_samples().processes, .Ram)
+    assert dataset.data.x == [0, 250, 500, 750, 1000]
+    assert dataset.data.columns.len() == 2
+    assert dataset.data.columns[0] == mib([50.0, 58.0, 62.0, 66.0, 72.0])
+    assert dataset.data.columns[1] == [.Some(25.0 * MIB), .None, .Some(40.0 * MIB), .None, .Some(45.0 * MIB)]
+    assert dataset.labels == ["firefox (#100)", "Web Content (#101)"]
+    assert dataset.pids == [100, 101]
+}
+
+test "process_dataset preserves missing values where a process has a sample" {
+    let first = procscope.dashboard.fixtures.process_samples().processes[0].clone()
+    first.series.pss_bytes[0] = .None
+    assert process_dataset([first], .Ram).data.columns[0][0] == .None
+}
+
+test "process_dataset returns an empty time axis and no columns for empty input" {
+    let dataset = process_dataset([], .Cpu)
+    assert dataset.data == ChartData { x: [], columns: [] }
+    assert dataset.labels.is_empty() && dataset.pids.is_empty()
+}
+
+test "process_dataset uses PSS, CPU, GPU and VRAM for the corresponding charts" {
+    let processes = procscope.dashboard.fixtures.process_samples().processes
+    let all = [process.series.clone() for process in processes]
+    assert process_dataset(processes, .Ram).data == align(all, .Pss)
+    assert process_dataset(processes, .Cpu).data == align(all, .Cpu)
+    assert process_dataset(processes, .Gpu).data == align(all, .Gpu)
+    assert process_dataset(processes, .Vram).data == align(all, .Vram)
+}

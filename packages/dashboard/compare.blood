@@ -1,0 +1,38 @@
+/// Labels, formatting and classification of the A vs. B statistics table.
+namespace procscope.dashboard.compare
+
+/// Smallest percentage change that is not rounding noise.
+priv const NEUTRAL_BELOW: f64 = 0.005
+
+/// How a change of a resource metric reads: less is better.
+@derive(std.Eq, Copy)
+pub enum Change { Improvement, Regression, Neutral }
+
+/// Classifies a percentage change; missing and negligible changes are neutral.
+pub fn classify(delta: Option<f64>) -> Change {
+    let .Some(change) = procscope.dashboard.format.finite(delta) else { return .Neutral }
+    if change.abs() < NEUTRAL_BELOW { return .Neutral }
+    if change < 0.0 { .Improvement } else { .Regression }
+}
+
+/// Display name of a metric.
+pub fn metric_label(metric: procscope.core.model.StatMetric) -> str {
+    match metric {
+        .RssBytes => "RAM RSS"
+        .PssBytes => "RAM PSS"
+        .CpuPct => "CPU %"
+        .GpuPct => "GPU %"
+        .VramBytes => "VRAM"
+        .PeakCount => "Peaks"
+    }
+}
+
+/// Formats `value` in the unit of `metric`.
+pub fn metric_value(metric: procscope.core.model.StatMetric, value: Option<f64>) -> str {
+    let .Some(number) = procscope.dashboard.format.finite(value) else { return procscope.dashboard.format.MISSING }
+    match metric {
+        .PeakCount => "${procscope.dashboard.format.round_half_up(number)}"
+        .CpuPct | .GpuPct => procscope.dashboard.format.percent(value)
+        .RssBytes | .PssBytes | .VramBytes => procscope.dashboard.format.bytes(value)
+    }
+}

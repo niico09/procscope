@@ -1,0 +1,185 @@
+/// Client side of the local HTTP API v1: request URLs, response decoding and error mapping.
+///
+/// The module performs no I/O. A request is a plain `GET` of [[Endpoint.url]] that any transport
+/// can carry, and [[decode]] turns the transport's [[Reply]] into a typed value.
+namespace procscope.dashboard.api
+
+/// A read-only resource of the API.
+pub enum Endpoint {
+    /// Runs matching the query.
+    Runs { query: RunsQuery },
+    /// A run and its processes.
+    Run { id: i64 },
+    /// Tree totals per tick.
+    Samples { id: i64 },
+    /// Per-process series, optionally of a single process.
+    ProcessSamples { id: i64, pid: Option<i32> },
+    /// Events, optionally of the listed kinds only.
+    Events { id: i64, kinds: Vec<procscope.core.model.EventKind> },
+    /// Captured log lines.
+    Logs { id: i64, query: LogsQuery },
+    /// Two runs and their statistics.
+    Compare { a: i64, b: i64 },
+    /// Everything recorded for a run.
+    Export { id: i64 },
+}
+
+/// Server-side filters of the run list; absent and empty values are not sent.
+pub struct RunsQuery {
+    /// Substring of the application name.
+    app: Option<str> = .None
+    /// Substring of the tag.
+    tag: Option<str> = .None
+    /// Substring of the Git branch.
+    branch: Option<str> = .None
+    /// Substring of the Git commit.
+    commit: Option<str> = .None
+    /// Earliest start, in epoch milliseconds.
+    from_ms: Option<u64> = .None
+    /// Latest start, in epoch milliseconds.
+    to_ms: Option<u64> = .None
+    /// Maximum number of runs.
+    limit: Option<u64> = .None
+}
+
+/// Server-side filters of the log list; absent and empty values are not sent.
+pub struct LogsQuery {
+    /// First run-relative millisecond.
+    from_ms: Option<u64> = .None
+    /// Last run-relative millisecond.
+    to_ms: Option<u64> = .None
+    /// Only this stream.
+    stream: Option<procscope.core.model.LogStream> = .None
+    /// Substring of the line.
+    q: Option<str> = .None
+    /// Maximum number of lines.
+    limit: Option<u64> = .None
+}
+
+/// What a transport received: any status, with the body as text.
+@derive(std.Eq)
+pub struct Reply {
+    /// HTTP status code.
+    status: u32
+    /// Response body.
+    body: str
+}
+
+/// Machine-readable reason of an [[ApiError]].
+@derive(std.Eq, Copy)
+pub enum ErrorCode { BadRequest, NotFound, Internal, Unknown }
+
+/// A response the dashboard cannot use.
+@derive(std.Eq)
+pub struct ApiError {
+    /// Text to show to the user.
+    message: str
+    /// HTTP status code.
+    status: u32
+    /// Reason reported by the server, or `Unknown` when it reported none.
+    code: ErrorCode
+}
+
+/// Path and query string of the request, without scheme or host.
+pub fn Endpoint.url(endpoint: Endpoint) -> str {
+    match endpoint {
+        .Runs { query } => runs_url(query)
+        .Run { id } => "/api/runs/$id"
+        .Samples { id } => "/api/runs/$id/samples"
+        .ProcessSamples { id, pid } => {
+            let url = "/api/runs/$id/process-samples"
+            if pid is .Some(value) { push_form(mut url, "pid", "$value") }
+            url
+        }
+        .Events { id, kinds } => {
+            let url = "/api/runs/$id/events"
+            push_text(mut url, "kind", .Some(std.text.join([kind.as_str() for kind in kinds], ",")))
+            url
+        }
+        .Logs { id, query } => logs_url(id, query)
+        .Compare { a, b } => "/api/compare?a=$a&b=$b"
+        .Export { id } => "/api/runs/$id/export"
+    }
+}
+
+/// Returns the body of a successful reply once it is known to be JSON.
+///
+/// A non-2xx reply fails with the server's own message and code when its body carries them.
+pub fn read_body(reply: Reply) -> str fails { ApiError } {
+    let status = reply.status
+    if status < 200 || status > 299 { fail server_error(reply) }
+    if reply.body.trim().is_empty() { fail ApiError { message: "Empty response body", status, code: .Unknown } }
+    let _: std.json.Value = std.json.decode<std.json.Value>(reply.body) catch { std.json.Bad {} => fail invalid_json(status) }
+    reply.body.clone()
+}
+
+/// Decodes the body of a successful reply.
+///
+/// JSON that does not have the shape of `T` fails like malformed JSON does.
+pub fn decode<T: std.Json>(reply: Reply) -> T fails { ApiError } {
+    let body = read_body(reply)?
+    std.json.decode<T>(body) catch { std.json.Bad {} => fail invalid_json(reply.status) }
+}
+
+priv fn invalid_json(status: u32) -> ApiError {
+    ApiError { message: "Invalid JSON in successful HTTP $status response", status, code: .Unknown }
+}
+
+priv fn server_error(reply: Reply) -> ApiError {
+    let status = reply.status
+    let malformed = ApiError {
+        message: "Request failed with HTTP $status: malformed error response"
+        status
+        code: .Unknown
+    }
+    let parsed = std.json.decode<procscope.dashboard.contract.ErrorBody>(reply.body) catch {
+        std.json.Bad {} => return malformed
+    }
+    let .Some(code) = parse_code(parsed.error.code) else { return malformed }
+    ApiError { message: parsed.error.message.clone(), status, code }
+}
+
+priv fn parse_code(code: str) -> Option<ErrorCode> {
+    if code == "bad_request" { .Some(.BadRequest) }
+    else if code == "not_found" { .Some(.NotFound) }
+    else if code == "internal" { .Some(.Internal) }
+    else { .None }
+}
+
+priv fn runs_url(query: RunsQuery) -> str {
+    let url = "/api/runs"
+    push_text(mut url, "app", query.app)
+    push_text(mut url, "tag", query.tag)
+    push_text(mut url, "branch", query.branch)
+    push_text(mut url, "commit", query.commit)
+    push_number(mut url, "from_ms", query.from_ms)
+    push_number(mut url, "to_ms", query.to_ms)
+    push_number(mut url, "limit", query.limit)
+    url
+}
+
+priv fn logs_url(id: i64, query: LogsQuery) -> str {
+    let url = "/api/runs/$id/logs"
+    push_number(mut url, "from_ms", query.from_ms)
+    push_number(mut url, "to_ms", query.to_ms)
+    if query.stream is .Some(stream) { push_form(mut url, "stream", stream.as_str()) }
+    push_text(mut url, "q", query.q)
+    push_number(mut url, "limit", query.limit)
+    url
+}
+
+priv fn push_text(mut url: str, key: str, value: Option<str>) {
+    if value is .Some(text) && !text.is_empty() { push_form(mut url, key, text) }
+}
+
+priv fn push_number(mut url: str, key: str, value: Option<u64>) {
+    if value is .Some(number) { push_form(mut url, key, "$number") }
+}
+
+/// Appends a form-encoded pair, writing spaces as `+` like `URLSearchParams`.
+priv fn push_form(mut url: str, key: str, value: str) {
+    url.push(if url.contains("?") { "&" } else { "?" })
+    url.push(key)
+    url.push("=")
+    std.url.encode_form(mut url, value)
+}

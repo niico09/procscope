@@ -1,0 +1,54 @@
+/// Port of `ui/tests/markers.test.ts`.
+namespace procscope.dashboard.markers
+
+test "is_marker classifies every event kind" {
+    let cases: Vec<(procscope.core.model.EventKind, bool)> = [
+        (.SpikeRam, true), (.SpikeCpu, true), (.SpikeGpu, true), (.MemoryLeak, true), (.FdLeak, true),
+        (.ThreadLeak, true), (.Mark, true), (.Spawn, false), (.Exit, false),
+    ]
+    for (kind, expected) in cases { assert is_marker(kind) == expected }
+}
+
+test "select keeps marker kinds only, sorted by timestamp, without touching its input" {
+    let input = procscope.dashboard.fixtures.events()
+    input.reverse()
+    let original = [event.id for event in input]
+    let selected = select(input)
+    assert [event.id for event in selected] == [3, 1, 7, 8, 2, 6, 9]
+    for event in selected { assert is_marker(event.kind) }
+    assert [event.id for event in input] == original
+}
+
+test "log_window spans three seconds on each side by default" {
+    assert LOG_WINDOW_MS == 3000
+    assert log_window(10000) == Window { from_ms: 7000, to_ms: 13000 }
+}
+
+test "log_window clamps the lower bound to zero" {
+    assert log_window(1000) == Window { from_ms: 0, to_ms: 4000 }
+}
+
+test "log_window supports a custom window" {
+    assert log_window(1000, 500) == Window { from_ms: 500, to_ms: 1500 }
+}
+
+priv const TIMES: [u64; 3] = [1000, 1070, 2000]
+
+test "nearest returns the nearest marker within tolerance" {
+    assert nearest(TIMES, 1040.0, 50.0) == .Some(1)
+}
+
+test "nearest includes markers exactly at the tolerance boundary" {
+    assert nearest(TIMES, 1050.0, 20.0) == .Some(1)
+}
+
+test "nearest breaks equal-distance ties by the smaller timestamp" {
+    let tied: [u64; 2] = [1020, 1000]
+    assert nearest(tied, 1010.0, 10.0) == .Some(1)
+}
+
+test "nearest finds nothing outside the tolerance" {
+    assert nearest(TIMES, 1500.0, 100.0) == .None
+    let none: Vec<u64> = []
+    assert nearest(none, 1000.0, 10.0) == .None
+}

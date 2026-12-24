@@ -1,0 +1,31 @@
+/// Messages between the dashboard and the page that hosts it.
+///
+/// The host owns what a browser alone can do: requests, location and time zone. It delivers
+/// [[Inbound]] messages and carries out [[Outbound]] ones, both as JSON tagged by `type`.
+namespace procscope.dashboard.host
+
+/// From the host to the dashboard.
+@derive(std.Json, std.Eq)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Inbound {
+    /// The location hash is now `hash`; the first one opens the first page.
+    Hash { hash: str },
+    /// The viewer's UTC offsets.
+    Zone { changes: Vec<procscope.dashboard.filters.ZoneChange> },
+    /// The answer to a fetch.
+    Response { id: u64, status: u32, body: str },
+    /// A fetch that never completed, with the browser's own description.
+    Failure { id: u64, message: str },
+}
+
+/// From the dashboard to the host.
+@derive(std.Json, std.Eq)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Outbound {
+    /// `GET` this URL and answer with the same id.
+    Fetch { id: u64, url: str },
+    /// Abandon a fetch whose page is gone.
+    Cancel { id: u64 },
+    /// Set the location hash, which comes back as [[Inbound.Hash]].
+    Navigate { hash: str },
+}

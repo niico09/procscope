@@ -1,0 +1,41 @@
+/// Carries [[procscope.dashboard.host]] messages between the application and raw bytes.
+namespace procscope.dashboard.bridge
+
+/// An application and the encoded messages its host has not collected yet.
+pub struct Bridge {
+    /// The application.
+    app: procscope.dashboard.app.App
+    priv outgoing: str
+}
+
+/// A bridge to an application that waits for its first location.
+pub fn Bridge.open() -> Bridge { Bridge { app: procscope.dashboard.app.App.idle(), outgoing: "" } }
+
+/// Applies one [[procscope.dashboard.host.Inbound]] message encoded as JSON. Returns `false`
+/// without changing anything when it is malformed.
+pub fn Bridge.deliver(mut bridge: Bridge, data: [u8]) -> bool {
+    let message = decode(data) catch { std.Malformed {} | std.json.Bad { .. } => return false }
+    bridge.app.receive(move message)
+    true
+}
+
+/// Copies the pending [[procscope.dashboard.host.Outbound]] messages as a JSON array and returns
+/// its length, or 0 when there are none. When `out` is too short nothing is copied or lost, so the
+/// host can retry with a longer one.
+pub fn Bridge.drain(mut bridge: Bridge, mut out: [u8]) -> u32 {
+    if bridge.outgoing.is_empty() {
+        let messages = bridge.app.take_outbox()
+        if messages.is_empty() { return 0u32 }
+        bridge.outgoing = std.json.encode(messages)
+    }
+    let len = bridge.outgoing.len()
+    if len <= out.len() {
+        for i in 0..len { out[i] = bridge.outgoing.byte(i) }
+        bridge.outgoing = ""
+    }
+    len.to_u32()
+}
+
+priv fn decode(data: [u8]) -> procscope.dashboard.host.Inbound fails { std.Malformed, std.json.Bad } {
+    std.json.decode<procscope.dashboard.host.Inbound>(std.text.from_utf8([byte for byte in data])?)?
+}

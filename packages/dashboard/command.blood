@@ -1,0 +1,70 @@
+/// What a page asks the application shell to do.
+///
+/// Pages never see the transport: they return commands, and the shell later hands the outcome of
+/// a fetch back to the page that asked for it.
+namespace procscope.dashboard.command
+
+/// Identifies what a fetch was for when its outcome arrives.
+@derive(std.Eq, Copy)
+pub enum Load {
+    /// The run list.
+    Runs,
+    /// A run and its processes.
+    Run,
+    /// Tree totals.
+    Samples,
+    /// Per-process series.
+    ProcessSamples,
+    /// Events of a run.
+    Events,
+    /// Log lines of a run.
+    Logs,
+    /// Log lines around a marker; `request` tells a superseded request from the current one.
+    MarkerLogs { request: u64 },
+    /// Two runs side by side.
+    Comparison,
+}
+
+/// A side effect requested by a page.
+pub enum Command {
+    /// Fetch `endpoint` and deliver the outcome as `load`.
+    Fetch { load: Load, endpoint: procscope.dashboard.api.Endpoint },
+    /// Show another route.
+    Navigate { route: procscope.dashboard.router.Route },
+}
+
+/// How a fetch ended.
+pub enum Outcome {
+    /// The server answered, with any status.
+    Answered { reply: procscope.dashboard.api.Reply },
+    /// The request never completed; `message` is the transport's own text.
+    Broken { message: str },
+}
+
+/// What a page shows while it has no data.
+@derive(std.Eq)
+pub enum Status {
+    /// Requests are in flight.
+    Loading,
+    /// Data is available.
+    Ready,
+    /// A request failed.
+    Failed { message: str },
+}
+
+/// A failure ready to be shown to the user.
+@derive(std.Eq)
+pub struct LoadError {
+    /// Text of the API error or of the transport failure.
+    message: str
+}
+
+/// Decodes the outcome of a fetch.
+pub fn Outcome.decode<T: std.Json>(outcome: Outcome) -> T fails { LoadError } {
+    match outcome {
+        .Answered { reply } => procscope.dashboard.api.decode<T>(reply) catch {
+            procscope.dashboard.api.ApiError { message, .. } => fail LoadError { message }
+        }
+        .Broken { message } => fail LoadError { message: message.clone() }
+    }
+}

@@ -1,0 +1,271 @@
+/// State of the session detail: charts, the selected marker and the event, process and log lists.
+namespace procscope.dashboard.detail
+
+/// Log lines requested when a run is opened.
+priv const LOG_LIMIT: u64 = 1000
+
+/// Which lines the charts draw.
+@derive(std.Eq, Copy)
+pub enum Mode { Total, Subprocess }
+
+/// Labels of the log stream filter, matching [[DetailPage.stream]] in order.
+pub const STREAM_LABELS: [str; 3] = ["All streams", "stdout", "stderr"]
+
+/// Logs around the selected marker.
+pub enum MarkerLogs {
+    /// The request is in flight.
+    Loading,
+    /// The surrounding lines.
+    Ready { lines: Vec<procscope.core.model.LogLine> },
+    /// The request failed.
+    Failed { message: str },
+}
+
+/// User actions on the page.
+pub enum Msg {
+    /// Return to the session list.
+    Back,
+    /// Switch between tree totals and subprocesses.
+    SetMode { mode: Mode },
+    /// Show or hide the events of a kind.
+    ToggleKind { kind: procscope.core.model.EventKind },
+    /// Select a marker event.
+    SelectEvent { id: i64 },
+    /// Close the marker panel.
+    CloseMarker,
+    /// Highlight a process on the charts.
+    SelectProcess { pid: i32 },
+    /// The process filter was edited.
+    ProcessQuery { text: str },
+    /// The log text filter was edited.
+    LogQuery { text: str },
+    /// Open or close the stream menu.
+    ToggleStreamMenu,
+    /// Choose an entry of [[STREAM_LABELS]].
+    PickStream { index: u64 },
+    /// The pointer acted on any chart; they share cursor and zoom.
+    Chart { gesture: procscope.dashboard.chart.Gesture },
+}
+
+/// The page.
+pub struct DetailPage {
+    /// The shown run.
+    run_id: i64
+    /// Whether every request arrived.
+    status: procscope.dashboard.command.Status
+    /// The run and its processes, once loaded.
+    detail: Option<procscope.dashboard.contract.RunDetail> = .None
+    /// Tree totals, once loaded.
+    samples: Option<procscope.core.model.Series> = .None
+    /// Per-process series, once loaded.
+    process_samples: Option<Vec<procscope.core.model.ProcessSeries>> = .None
+    /// Every event, once loaded.
+    events: Option<Vec<procscope.core.model.Event>> = .None
+    /// Captured log lines, once loaded.
+    logs: Option<Vec<procscope.core.model.LogLine>> = .None
+    /// Events drawn on the charts, by time.
+    markers: Vec<procscope.core.model.Event> = []
+    /// Kinds present in the run, in order of appearance.
+    kinds: Vec<procscope.core.model.EventKind> = []
+    /// Kinds shown in the event list.
+    accepted: Vec<procscope.core.model.EventKind> = []
+    /// The four charts of the current mode.
+    charts: Vec<procscope.dashboard.chart_model.ChartModel> = []
+    /// Cursor and zoom shared by the charts.
+    chart_view: procscope.dashboard.chart.ChartView = procscope.dashboard.chart.ChartView {}
+    /// Which lines the charts draw.
+    mode: Mode = Mode.Total
+    /// The selected marker event.
+    selected_event: Option<i64> = .None
+    /// The process emphasized on the charts.
+    highlighted: Option<i32> = .None
+    /// Logs around the selected marker.
+    marker_logs: MarkerLogs = MarkerLogs.Loading
+    /// Number of the latest marker log request.
+    marker_request: u64 = 0
+    /// Text of the process filter.
+    process_query: str = ""
+    /// Stream filter; `.None` shows every stream.
+    stream: Option<procscope.core.model.LogStream> = .None
+    /// Whether the stream menu is open.
+    stream_menu: bool = false
+    /// Text of the log filter.
+    log_query: str = ""
+}
+
+/// An empty page and the requests that fill it.
+pub fn DetailPage.open(run_id: i64) -> (DetailPage, Vec<procscope.dashboard.command.Command>) {
+    let logs = procscope.dashboard.api.LogsQuery { limit: .Some(LOG_LIMIT) }
+    let requests: Vec<procscope.dashboard.command.Command> = [
+        .Fetch { load: .Run, endpoint: .Run { id: run_id } },
+        .Fetch { load: .Samples, endpoint: .Samples { id: run_id } },
+        .Fetch { load: .ProcessSamples, endpoint: .ProcessSamples { id: run_id, pid: .None } },
+        .Fetch { load: .Events, endpoint: .Events { id: run_id, kinds: [] } },
+        .Fetch { load: .Logs, endpoint: .Logs { id: run_id, query: logs } },
+    ]
+    (DetailPage { run_id, status: .Loading }, requests)
+}
+
+/// Accepts the outcome of one request. The page is ready once all of them succeeded, and shows
+/// the first failure otherwise.
+pub fn DetailPage.loaded(
+    mut page: DetailPage, load: procscope.dashboard.command.Load, outcome: procscope.dashboard.command.Outcome,
+) {
+    if load is .MarkerLogs { request } { page.marker_logs_loaded(request, outcome); return }
+    if !(page.status is .Loading) { return }
+    page.store(load, outcome) catch {
+        procscope.dashboard.command.LoadError { message } => { page.status = .Failed { message }; return }
+    }
+    if page.is_complete() { page.prepare() }
+}
+
+/// Applies a user action.
+pub fn DetailPage.update(mut page: DetailPage, move msg: Msg) -> Vec<procscope.dashboard.command.Command> {
+    match move msg {
+        .Back => return [.Navigate { route: .Sessions }]
+        .SetMode { mode } => if page.mode != mode { page.mode = mode; page.rebuild_charts() }
+        .ToggleKind { kind } => page.toggle_kind(kind)
+        .SelectEvent { id } => return page.select_event(id)
+        .CloseMarker => page.close_marker()
+        .SelectProcess { pid } => {
+            page.highlighted = .Some(pid)
+            page.mode = .Subprocess
+            page.rebuild_charts()
+        }
+        .ProcessQuery { text } => page.process_query = move text
+        .LogQuery { text } => page.log_query = move text
+        .ToggleStreamMenu => page.stream_menu = !page.stream_menu
+        .PickStream { index } => {
+            page.stream = if index == 0 { .None } else { procscope.core.model.LogStream.parse(STREAM_LABELS[index]) }
+            page.stream_menu = false
+        }
+        .Chart { gesture } => if page.chart_view.apply(gesture) is .Some(click) { return page.click(click) }
+    }
+    []
+}
+
+/// The events of the accepted kinds.
+pub fn DetailPage.visible_events(page: DetailPage) -> Vec<procscope.core.model.Event> {
+    if page.events is .Some(events) { procscope.dashboard.filters.events(events, .Some(page.accepted.clone())) } else { [] }
+}
+
+/// The processes that match the process filter.
+pub fn DetailPage.visible_processes(page: DetailPage) -> Vec<procscope.core.model.ProcessInfo> {
+    if page.detail is .Some(detail) { procscope.dashboard.filters.processes(detail.processes, page.process_query) } else { [] }
+}
+
+/// The log lines that match the stream and text filters.
+pub fn DetailPage.visible_logs(page: DetailPage) -> Vec<procscope.core.model.LogLine> {
+    if page.logs is .Some(logs) { procscope.dashboard.filters.logs(logs, page.stream, page.log_query) } else { [] }
+}
+
+/// The selected marker event.
+pub fn DetailPage.selected(page: DetailPage) -> Option<procscope.core.model.Event> {
+    let .Some(id) = page.selected_event else { return .None }
+    for event in page.markers { if event.id == id { return .Some(event.clone()) } }
+    .None
+}
+
+/// Name of the process behind `event`, falling back to the process list and then to its pid.
+pub fn DetailPage.responsible(page: DetailPage, event: procscope.core.model.Event) -> str {
+    let .Some(pid) = event.pid else { return "No specific process" }
+    if event.process_name is .Some(name) { return name.clone() }
+    if page.detail is .Some(detail) {
+        for process in detail.processes { if process.pid == pid { return process.name.clone() } }
+    }
+    "PID $pid"
+}
+
+priv fn DetailPage.store(
+    mut page: DetailPage, load: procscope.dashboard.command.Load, outcome: procscope.dashboard.command.Outcome,
+) fails { procscope.dashboard.command.LoadError } {
+    match load {
+        .Run => page.detail = .Some(outcome.decode<procscope.dashboard.contract.RunDetail>()?)
+        .Samples => page.samples = .Some(outcome.decode<procscope.core.model.Series>()?)
+        .ProcessSamples => page.process_samples = .Some(outcome.decode<procscope.dashboard.contract.ProcessSamples>()?.processes)
+        .Events => page.events = .Some(outcome.decode<Vec<procscope.core.model.Event>>()?)
+        .Logs => page.logs = .Some(outcome.decode<Vec<procscope.core.model.LogLine>>()?)
+        .Runs | .Comparison | .MarkerLogs { .. } => ()
+    }
+}
+
+priv fn DetailPage.is_complete(page: DetailPage) -> bool {
+    page.detail is .Some(_) && page.samples is .Some(_) && page.process_samples is .Some(_)
+        && page.events is .Some(_) && page.logs is .Some(_)
+}
+
+/// Derives markers, kinds and charts from the loaded data.
+priv fn DetailPage.prepare(mut page: DetailPage) {
+    let kinds: Vec<procscope.core.model.EventKind> = []
+    if page.events is .Some(events) {
+        for event in events { if !kinds.contains(event.kind) { kinds.push(event.kind) } }
+        let markers = procscope.dashboard.markers.select(events)
+        page.markers = markers
+    }
+    page.accepted = kinds.clone()
+    page.kinds = kinds
+    page.status = .Ready
+    page.rebuild_charts()
+}
+
+/// Rebuilds the charts for the current mode and highlight, showing the whole run again.
+priv fn DetailPage.rebuild_charts(mut page: DetailPage) {
+    page.chart_view = procscope.dashboard.chart.ChartView {}
+    let charts: Vec<procscope.dashboard.chart_model.ChartModel> = match page.mode {
+        .Total => if page.samples is .Some(samples) { procscope.dashboard.chart_model.total_charts(samples) } else { [] }
+        .Subprocess => if page.process_samples is .Some(processes) {
+            procscope.dashboard.chart_model.process_charts(processes, page.highlighted)
+        } else { [] }
+    }
+    page.charts = charts
+}
+
+priv fn DetailPage.toggle_kind(mut page: DetailPage, kind: procscope.core.model.EventKind) {
+    if page.accepted.contains(kind) { page.accepted = [other for other in page.accepted if other != kind] }
+    else { page.accepted.push(kind) }
+}
+
+priv fn DetailPage.click(mut page: DetailPage, click: procscope.dashboard.chart.Click) -> Vec<procscope.dashboard.command.Command> {
+    let times: Vec<u64> = [event.t_ms for event in page.markers]
+    let .Some(index) = procscope.dashboard.markers.nearest(times, click.t_ms, click.tolerance_ms) else { return [] }
+    page.select_event(page.markers[index].id)
+}
+
+/// Selects a marker, highlights its process when it has series, and requests the logs around it.
+priv fn DetailPage.select_event(mut page: DetailPage, id: i64) -> Vec<procscope.dashboard.command.Command> {
+    page.selected_event = .Some(id)
+    let .Some(event) = page.selected() else { page.selected_event = .None; return [] }
+    page.highlighted = if event.pid is .Some(pid) && page.has_series(pid) { .Some(pid) } else { .None }
+    if page.highlighted is .Some(_) { page.mode = .Subprocess }
+    page.rebuild_charts()
+
+    page.marker_request += 1
+    page.marker_logs = .Loading
+    let window = procscope.dashboard.markers.log_window(event.t_ms)
+    let query = procscope.dashboard.api.LogsQuery { from_ms: .Some(window.from_ms), to_ms: .Some(window.to_ms) }
+    [.Fetch { load: .MarkerLogs { request: page.marker_request }, endpoint: .Logs { id: page.run_id, query } }]
+}
+
+priv fn DetailPage.has_series(page: DetailPage, pid: i32) -> bool {
+    let .Some(processes) = page.process_samples else { return false }
+    for process in processes { if process.pid == pid { return true } }
+    false
+}
+
+priv fn DetailPage.close_marker(mut page: DetailPage) {
+    page.selected_event = .None
+    page.highlighted = .None
+    page.marker_request += 1
+    page.rebuild_charts()
+}
+
+priv fn DetailPage.marker_logs_loaded(
+    mut page: DetailPage, request: u64, outcome: procscope.dashboard.command.Outcome,
+) {
+    if request != page.marker_request || page.selected_event is .None { return }
+    let decoded = try outcome.decode<Vec<procscope.core.model.LogLine>>()
+    page.marker_logs = match move decoded {
+        .Ok(lines) => .Ready { lines }
+        .Err(error) => .Failed { message: "Failed to load marker logs: ${error.message}" }
+    }
+}

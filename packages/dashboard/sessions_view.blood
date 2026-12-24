@@ -1,0 +1,152 @@
+/// Draws the session list.
+namespace procscope.dashboard.sessions_view
+
+priv const CARD_MIN_W: f32 = 360.0
+priv const FILTER_MIN_W: f32 = 150.0
+priv const GAP: f32 = 14.0
+
+/// The page, in `width` points. Dates are filtered in the viewer's `zone`.
+pub fn draw(
+    page: procscope.dashboard.sessions.SessionsPage, zone: procscope.dashboard.filters.Zone, width: f32,
+    mut v: ui.View<procscope.dashboard.sessions.Msg>,
+) {
+    match page.status {
+        .Loading => procscope.dashboard.widgets.notice(mut v, "loading", "Loading sessions…")
+        .Failed { message } => procscope.dashboard.widgets.error_banner(mut v, "error", message)
+        .Ready => {
+            procscope.dashboard.widgets.heading(mut v, "Sessions", "Profiled application runs")
+            filters(page, width, mut v)
+            results(page, zone, width, mut v)
+        }
+    }
+}
+
+priv fn filters(
+    page: procscope.dashboard.sessions.SessionsPage, width: f32, mut v: ui.View<procscope.dashboard.sessions.Msg>,
+) {
+    let columns = std.num.min<u64>(6, procscope.dashboard.widgets.columns(procscope.dashboard.widgets.card_inner(width), FILTER_MIN_W, 10.0))
+    let card = procscope.dashboard.widgets.card(mut v, procscope.dashboard.widgets.BORDER, 0.0)
+    v.col("filters", card) { mut v =>
+        v.grid("grid", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, procscope.dashboard.widgets.tracks(columns)) { mut v =>
+            for field in procscope.dashboard.sessions.FILTER_FIELDS { filter(field, page.filters.get(field), mut v) }
+        }
+    }
+}
+
+priv fn filter(
+    field: procscope.dashboard.sessions.FilterField, current: str, mut v: ui.View<procscope.dashboard.sessions.Msg>,
+) {
+    let (key, about) = describe(field)
+    procscope.dashboard.widgets.field(mut v, key, about, current, { move value => .Filter { field, value } })
+}
+
+/// Key and texts of a filter.
+priv fn describe(field: procscope.dashboard.sessions.FilterField) -> (str, procscope.dashboard.widgets.FieldText) {
+    let (key, caption, placeholder) = match field {
+        .App => ("app", "App", "app")
+        .Tag => ("tag", "Tag", "tag")
+        .Branch => ("branch", "Branch", "branch")
+        .Commit => ("commit", "Commit", "commit")
+        .From => ("from", "From date", "YYYY-MM-DD")
+        .To => ("to", "To date", "YYYY-MM-DD")
+    }
+    (key, procscope.dashboard.widgets.FieldText { caption: caption.clone(), name: caption, placeholder })
+}
+
+priv fn results(
+    page: procscope.dashboard.sessions.SessionsPage, zone: procscope.dashboard.filters.Zone, width: f32,
+    mut v: ui.View<procscope.dashboard.sessions.Msg>,
+) {
+    let runs = page.visible(zone)
+    v.row("results", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+        let count = if runs.len() == 1 { "1 run" } else { "${runs.len()} runs" }
+        procscope.dashboard.widgets.label(mut v, "count", count, 13.0, ui.FACE_REGULAR, procscope.dashboard.widgets.MUTED)
+        if page.selection.pair() is .Some(_) {
+            procscope.dashboard.widgets.button(mut v, "compare", "Compare A vs. B", .Primary, .Compare)
+        } else {
+            procscope.dashboard.widgets.disabled_button(mut v, "compare", "Compare A vs. B")
+        }
+    }
+    if runs.is_empty() { procscope.dashboard.widgets.notice(mut v, "empty", "No runs match these filters."); return }
+
+    let columns = procscope.dashboard.widgets.columns(width, CARD_MIN_W, GAP)
+    let card_w = procscope.dashboard.widgets.column_width(width, columns, GAP)
+    v.grid("runs", ui.Box { w: .Fill, h: .Hug, gap: GAP }, procscope.dashboard.widgets.tracks(columns)) { mut v =>
+        for run in runs { card(run, page.selection, procscope.dashboard.widgets.card_inner(card_w), mut v) }
+    }
+}
+
+priv fn card(
+    run: procscope.core.model.RunSummary, selection: procscope.dashboard.sessions.Selection, width: f32,
+    mut v: ui.View<procscope.dashboard.sessions.Msg>,
+) {
+    let is_a = selection.a == .Some(run.id)
+    let is_b = selection.b == .Some(run.id)
+    let border = if is_a { procscope.dashboard.widgets.ACCENT } else if is_b { procscope.dashboard.widgets.ACCENT_2 }
+        else { procscope.dashboard.widgets.BORDER }
+    let card = procscope.dashboard.widgets.card(mut v, border, 12.0)
+    v.col("run${run.id}", card) { mut v =>
+        v.row("header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            procscope.dashboard.widgets.link(
+                mut v, "open", run.app, 16.0, procscope.dashboard.widgets.ACCENT_STRONG, .Open { run_id: run.id },
+            )
+            if run.tag is .Some(tag) { procscope.dashboard.widgets.badge(mut v, "tag", tag, .Neutral) }
+            if is_a { procscope.dashboard.widgets.badge(mut v, "role_a", "A", .RoleA) }
+            if is_b { procscope.dashboard.widgets.badge(mut v, "role_b", "B", .RoleB) }
+            v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+            let mode = "${run.mode.as_str()} · ${run.interval_ms} ms"
+            procscope.dashboard.widgets.label(mut v, "mode", mode, 12.0, ui.FACE_REGULAR, procscope.dashboard.widgets.MUTED)
+        }
+        procscope.dashboard.widgets.wrapped(mut v, "meta", metadata(run), 12.0, width, procscope.dashboard.widgets.MUTED)
+        let command = std.text.join(run.command, " ")
+        procscope.dashboard.widgets.clipped(mut v, "command", command, 12.0, ui.FACE_MONO, procscope.dashboard.widgets.MUTED)
+        v.grid("summary", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, procscope.dashboard.widgets.tracks(4)) { mut v =>
+            summary(mut v, "max_rss", "Max RAM", procscope.dashboard.format.bytes(whole(run.max_rss_bytes)))
+            summary(mut v, "max_cpu", "Max CPU", procscope.dashboard.format.percent(run.max_cpu_pct))
+            summary(mut v, "max_gpu", "Max GPU", procscope.dashboard.format.percent(run.max_gpu_pct))
+            summary(mut v, "alerts", "Alerts", "${run.alert_count}")
+        }
+        v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            procscope.dashboard.widgets.button(
+                mut v, "select_a", "Select as A", .Toggle { pressed: is_a }, .Select { run_id: run.id, side: .A },
+            )
+            procscope.dashboard.widgets.button(
+                mut v, "select_b", "Select as B", .Toggle { pressed: is_b }, .Select { run_id: run.id, side: .B },
+            )
+        }
+    }
+}
+
+priv fn metadata(run: procscope.core.model.RunSummary) -> Vec<str> {
+    let commit = if run.git_commit is .Some(full) { short(full) } else { procscope.dashboard.format.MISSING.clone() }
+    [
+        procscope.dashboard.format.date_time(run.started_at_ms),
+        "Duration ${procscope.dashboard.format.run_duration(run)}",
+        "Branch ${procscope.dashboard.format.or_missing(run.git_branch)}", "Commit $commit",
+    ]
+}
+
+priv fn whole(value: Option<u64>) -> Option<f64> { if value is .Some(known) { .Some(known.to_f64()) } else { .None } }
+
+/// The first seven characters of a commit.
+priv fn short(commit: str) -> str {
+    let out = ""
+    let taken: u64 = 0
+    for c in commit.chars() {
+        if taken == 7 { return out }
+        out.push_char(c)
+        taken += 1
+    }
+    out
+}
+
+priv fn summary(mut v: ui.View<procscope.dashboard.sessions.Msg>, key: str, caption: str, value: str) {
+    let style = v.style(ui.Style {
+        bg: .Some(procscope.dashboard.widgets.ink(procscope.dashboard.widgets.SURFACE_2)), radius: 6.0
+        pad: ui.Insets.all(8.0), clip_children: true
+    })
+    v.col(key, ui.Box { style, w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        procscope.dashboard.widgets.label(mut v, "caption", caption, 10.0, ui.FACE_SEMIBOLD, procscope.dashboard.widgets.MUTED)
+        procscope.dashboard.widgets.label(mut v, "value", value, 14.0, ui.FACE_BOLD, procscope.dashboard.widgets.TEXT)
+    }
+}

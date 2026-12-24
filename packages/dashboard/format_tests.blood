@@ -1,0 +1,60 @@
+/// Port of `ui/tests/format.test.ts`. JavaScript's `undefined` has no counterpart: `.None` covers it.
+namespace procscope.dashboard.format
+
+priv const NAN: f64 = std.f64.NAN
+priv const INFINITY: f64 = std.f64.INFINITY
+priv const MIB: f64 = 1048576.0
+priv const GIB: f64 = 1073741824.0
+
+test "bytes formats every unit and missing values" {
+    let cases: Vec<(Option<f64>, str)> = [
+        (.None, "—"), (.Some(NAN), "—"), (.Some(INFINITY), "—"), (.Some(0.0), "0 B"),
+        (.Some(512.0), "512 B"), (.Some(1.4), "1 B"), (.Some(1023.0), "1023 B"), (.Some(1024.0), "1.0 KiB"),
+        (.Some(1536.0), "1.5 KiB"), (.Some(MIB), "1.0 MiB"), (.Some(512.0 * MIB), "512.0 MiB"),
+        (.Some(1.5 * GIB), "1.5 GiB"), (.Some(1024.0 * GIB), "1.0 TiB"),
+        (.Some(1024.0 * 1024.0 * GIB), "1.0 PiB"), (.Some(-GIB), "-1.0 GiB"),
+    ]
+    for (value, expected) in cases { assert bytes(value) == expected }
+}
+
+test "percent formats values and missing values" {
+    let cases: Vec<(Option<f64>, str)> = [
+        (.None, "—"), (.Some(NAN), "—"), (.Some(INFINITY), "—"), (.Some(0.0), "0.0%"), (.Some(12.34), "12.3%"),
+        (.Some(-2.25), "-2.3%"),
+    ]
+    for (value, expected) in cases { assert percent(value) == expected }
+}
+
+test "percent supports custom decimal digits" {
+    assert percent(.Some(12.345), 2) == "12.35%"
+    assert percent(.Some(12.0), 0) == "12%"
+}
+
+test "delta_percent formats signs, zeros and missing values" {
+    let cases: Vec<(Option<f64>, str)> = [
+        (.Some(12.34), "+12.3%"), (.Some(-12.34), "-12.3%"), (.Some(0.0), "0.0%"), (.Some(-0.0), "0.0%"),
+        (.Some(0.004), "0.0%"), (.Some(-0.004), "0.0%"), (.None, "—"), (.Some(NAN), "—"), (.Some(INFINITY), "—"),
+    ]
+    for (value, expected) in cases { assert delta_percent(value) == expected }
+}
+
+test "delta_percent supports custom decimal digits and signs rounded values" {
+    assert delta_percent(.Some(1.234), 2) == "+1.23%"
+    assert delta_percent(.Some(-1.234), 2) == "-1.23%"
+    assert delta_percent(.Some(1.0), 0) == "+1%"
+}
+
+test "date_time formats epoch milliseconds deterministically in UTC" {
+    assert date_time(1700000000000) == "2023-11-14 22:13:20 UTC"
+    assert date_time(0) == "1970-01-01 00:00:00 UTC"
+}
+
+test "duration formats every range and missing values" {
+    let cases: Vec<(Option<f64>, str)> = [
+        (.None, "—"), (.Some(NAN), "—"), (.Some(INFINITY), "—"), (.Some(0.0), "0 ms"), (.Some(999.4), "999 ms"),
+        (.Some(999.6), "1000 ms"), (.Some(1000.0), "1.0 s"), (.Some(1500.0), "1.5 s"), (.Some(59999.0), "60.0 s"),
+        (.Some(60000.0), "1m 00s"), (.Some(61999.0), "1m 01s"), (.Some(3599999.0), "59m 59s"),
+        (.Some(3600000.0), "60m 00s"),
+    ]
+    for (value, expected) in cases { assert duration(value) == expected }
+}

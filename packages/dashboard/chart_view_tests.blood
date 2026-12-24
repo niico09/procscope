@@ -1,0 +1,52 @@
+/// Tests of what a chart paints and of how it reads the pointer.
+namespace procscope.dashboard.chart_view
+
+priv fn cpu_chart() -> procscope.dashboard.chart_model.ChartModel {
+    procscope.dashboard.chart_model.total_charts(procscope.dashboard.fixtures.series())[1].clone()
+}
+
+priv fn plot_of(model: procscope.dashboard.chart_model.ChartModel) -> procscope.dashboard.chart.Plot {
+    procscope.dashboard.chart.layout(model.data, 500.0, 168.0, procscope.dashboard.chart.ChartView {})
+        ?? procscope.dashboard.chart.Plot {
+            w: 1.0, h: 1.0, x: procscope.dashboard.chart.Range { min: 0.0, max: 1.0 }
+            y: procscope.dashboard.chart.Range { min: 0.0, max: 1.0 }
+        }
+}
+
+test "markers are vertical lines over the data at the time of their events" {
+    let model = cpu_chart()
+    let events = procscope.dashboard.markers.select(procscope.dashboard.fixtures.events())
+    let markers = procscope.dashboard.chart_model.event_markers(events)
+    let drawn = strokes(model, plot_of(model), markers)
+    let first = drawn.len() - markers.len()
+    for i in 0..markers.len() {
+        let stroke = drawn[first + i]
+        assert stroke.at.x0 == markers[i].t_ms.to_f64() / 2.0 && stroke.at.x1 == stroke.at.x0
+        assert stroke.color == markers[i].color && stroke.width == 1.0
+    }
+    // Mark, spikes and leaks have different colors.
+    assert [marker.color for marker in markers] == [
+        0x79b8ff, 0xe3b341, 0xe3b341, 0xe3b341, 0xf47067, 0xf47067, 0xf47067,
+    ]
+}
+
+test "highlighting widens one process and dims the rest" {
+    let processes = procscope.dashboard.fixtures.process_samples().processes
+    let model = procscope.dashboard.chart_model.process_charts(processes, .Some(101))[0].clone()
+    assert model.lines[0].width == 1.5 && model.lines[0].alpha == 0.45
+    assert model.lines[1].width == 3.0 && model.lines[1].alpha == 1.0 && model.lines[1].highlighted
+    let plain = procscope.dashboard.chart_model.process_charts(processes, .None)[0].clone()
+    for line in plain.lines { assert line.width == 1.5 && line.alpha == 1.0 }
+    assert plain.fingerprint != model.fingerprint
+}
+
+test "the wheel and secondary buttons are left to the page" {
+    let plot = plot_of(cpu_chart())
+    let event = ui.InputEvent {
+        kind: .Wheel { dx: 0.0, dy: 10.0, precise: false }, x: 100.0, y: 50.0, rect: ui.Rect.new(0.0, 0.0, 584.0, 200.0)
+        mods: ui.Mods {}, time_ns: 0
+    }
+    assert gesture(event, plot) is .Pass
+    event.kind = .Down { button: ui.Button.Right, clicks: 1u32 }
+    assert gesture(event, plot) is .Pass
+}

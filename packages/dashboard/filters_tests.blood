@@ -1,0 +1,120 @@
+/// Port of `ui/tests/filters.test.ts`.
+namespace procscope.dashboard.filters
+
+priv const BASE: i64 = 1700000000000
+priv const DAY: i64 = 86400000
+
+priv fn run_ids(filters: RunFilters) -> Vec<i64> {
+    [run.id for run in runs(procscope.dashboard.fixtures.runs(), filters)]
+}
+
+priv fn range(from_ms: Option<i64>, to_ms: Option<i64>) -> RunFilters {
+    RunFilters { range: DateRange { from_ms, to_ms } }
+}
+
+test "runs match app, tag, branch and commit by trimmed case-insensitive substring" {
+    assert run_ids(RunFilters { app: " FIRE " }) == [1, 2]
+    assert run_ids(RunFilters { tag: "BEFORE" }) == [2]
+    assert run_ids(RunFilters { branch: "level" }) == [3]
+    assert run_ids(RunFilters { commit: "AbC" }) == [1]
+}
+
+test "runs ignore empty filters and never match a non-empty tag filter against a missing tag" {
+    assert runs(procscope.dashboard.fixtures.runs(), RunFilters { app: "  ", tag: "\t" }) == procscope.dashboard.fixtures.runs()
+    assert run_ids(RunFilters { tag: "after" }) == [1]
+    assert run_ids(RunFilters { tag: "e" }) == [1, 2, 4]
+}
+
+test "runs apply inclusive start-time bounds" {
+    assert run_ids(range(.Some(BASE - DAY), .Some(BASE))) == [1, 2]
+    assert run_ids(range(.Some(BASE), .None)) == [1]
+    assert run_ids(range(.None, .Some(BASE - 2 * DAY))) == [3, 4]
+}
+
+test "runs ignore missing date bounds" {
+    assert runs(procscope.dashboard.fixtures.runs(), range(.None, .None)) == procscope.dashboard.fixtures.runs()
+}
+
+test "runs combine every filter while preserving order" {
+    let filters = RunFilters {
+        app: "fire", tag: "bef", branch: "mai", commit: "567"
+        range: DateRange { from_ms: .Some(BASE - DAY), to_ms: .Some(BASE - DAY) }
+    }
+    assert run_ids(filters) == [2]
+}
+
+test "date_range uses the local start and end of day" {
+    // 2023-11-14 is day 19675 since the epoch.
+    let utc = date_range("2023-11-14", "2023-11-14", Zone {})
+    assert utc == DateRange { from_ms: .Some(19675 * DAY), to_ms: .Some(19676 * DAY - 1) }
+
+    let minus_three = Zone { changes: [ZoneChange { day: 0, offset_min: -180 }] }
+    let local = date_range("2023-11-14", "2023-11-14", minus_three)
+    assert local == DateRange { from_ms: .Some(19675 * DAY + 10800000), to_ms: .Some(19676 * DAY + 10800000 - 1) }
+}
+
+test "date_range uses the offset in effect on each day" {
+    // A day that starts at UTC+1 and ends at UTC+2 lasts 23 hours.
+    let zone = Zone { changes: [ZoneChange { day: 0, offset_min: 60 }, ZoneChange { day: 19676, offset_min: 120 }] }
+    let day = date_range("2023-11-14", "2023-11-14", zone)
+    assert day == DateRange { from_ms: .Some(19675 * DAY - 3600000), to_ms: .Some(19676 * DAY - 7200000 - 1) }
+}
+
+test "date_range omits missing, empty, malformed and impossible dates independently" {
+    let from = 19675 * DAY
+    let to = 19676 * DAY - 1
+    assert date_range("", "", Zone {}) == DateRange {}
+    assert date_range("", "   ", Zone {}) == DateRange {}
+    assert date_range("2023-2-14", "not-a-date", Zone {}) == DateRange {}
+    assert date_range("2023-02-30", "2023-11-14", Zone {}) == DateRange { to_ms: .Some(to) }
+    assert date_range("2023-11-14", "2023-02-30", Zone {}) == DateRange { from_ms: .Some(from) }
+}
+
+priv fn event_ids(kinds: Option<Vec<procscope.core.model.EventKind>>) -> Vec<i64> {
+    [event.id for event in events(procscope.dashboard.fixtures.events(), kinds)]
+}
+
+test "events are all returned without a kind selection" {
+    assert event_ids(.None) == [4, 3, 1, 7, 8, 2, 6, 9, 5]
+}
+
+test "events are empty for an empty kind selection" {
+    assert event_ids(.Some([])).is_empty()
+}
+
+test "events keep only the listed kinds in their original order" {
+    assert event_ids(.Some([.Exit, .SpikeRam])) == [1, 5]
+}
+
+priv fn log_times(stream: Option<procscope.core.model.LogStream>, query: str) -> Vec<u64> {
+    [log.t_ms for log in logs(procscope.dashboard.fixtures.logs(), stream, query)]
+}
+
+test "logs filter by exact stream unless every stream is selected" {
+    assert log_times(.Some(.Stderr), "") == [495, 510]
+    assert logs(procscope.dashboard.fixtures.logs(), .None, "") == procscope.dashboard.fixtures.logs()
+}
+
+test "logs filter text by trimmed case-insensitive substring" {
+    assert log_times(.None, " gpu MEMORY ") == [495]
+    assert logs(procscope.dashboard.fixtures.logs(), .None, "   ") == procscope.dashboard.fixtures.logs()
+}
+
+test "logs combine stream and text filters" {
+    assert log_times(.Some(.Stderr), "ERROR") == [510]
+    assert log_times(.Some(.Stderr), "boot").is_empty()
+}
+
+priv fn pids(query: str) -> Vec<i32> {
+    [process.pid for process in processes(procscope.dashboard.fixtures.processes(), query)]
+}
+
+test "processes match name, command line or pid case-insensitively" {
+    assert pids(" web ") == [101]
+    assert pids("CONTENTPROC") == [101]
+    assert pids("100") == [100]
+}
+
+test "processes are all returned in order for an empty query" {
+    assert processes(procscope.dashboard.fixtures.processes(), "  ") == procscope.dashboard.fixtures.processes()
+}

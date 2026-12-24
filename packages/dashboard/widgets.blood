@@ -1,0 +1,271 @@
+/// Palette and small controls shared by every view.
+namespace procscope.dashboard.widgets
+
+/// Page background.
+pub const BG: u32 = 0x0f1216
+/// Card background.
+pub const SURFACE: u32 = 0x171c22
+/// Nested card background.
+pub const SURFACE_2: u32 = 0x1e252d
+/// Pressed and current item background.
+pub const SURFACE_3: u32 = 0x252e38
+/// Card border.
+pub const BORDER: u32 = 0x2b343f
+/// Main text.
+pub const TEXT: u32 = 0xe6edf3
+/// Secondary text.
+pub const MUTED: u32 = 0x8b98a5
+/// Primary actions and role A.
+pub const ACCENT: u32 = 0x4c9aff
+/// Links.
+pub const ACCENT_STRONG: u32 = 0x79b8ff
+/// Role B.
+pub const ACCENT_2: u32 = 0x4cc38a
+/// Spikes.
+pub const WARNING: u32 = 0xe3b341
+/// Leaks and errors.
+pub const DANGER: u32 = 0xf47067
+
+priv const ERROR_TEXT: u32 = 0xffb3ae
+priv const BUTTON_TEXT_ON_ACCENT: u32 = 0x08111f
+/// Space between the border of a card and its content.
+pub const CARD_PAD: f32 = 14.0
+priv const TINT: f32 = 0.18
+priv const DISABLED_OPACITY: f32 = 0.45
+priv const MENU_MAX_H: f32 = 280.0
+/// Average advance of a character as a fraction of its size, for wrapping rows of labels.
+priv const CHAR_ADVANCE: f32 = 0.6
+
+/// Meaning of a badge.
+@derive(std.Eq, Copy)
+pub enum Tone { Neutral, RoleA, RoleB, Warning, Danger }
+
+/// Prominence of a button.
+@derive(std.Eq, Copy)
+pub enum Emphasis { Primary, Secondary, Toggle { pressed: bool } }
+
+/// An opaque palette color.
+pub fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+/// Text of one size, weight and color.
+pub fn text_style<Msg>(mut v: ui.View<Msg>, size: f32, face: u8, rgb: u32) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(ink(rgb)) })
+}
+
+/// Text that wraps inside its container.
+pub fn text<Msg>(mut v: ui.View<Msg>, key: str, content: str, size: f32, face: u8, rgb: u32) {
+    let style = text_style(mut v, size, face, rgb)
+    v.text_box(key, content, .Fill, .Hug, style)
+}
+
+/// Text on one line, as wide as it needs.
+pub fn label<Msg>(mut v: ui.View<Msg>, key: str, content: str, size: f32, face: u8, rgb: u32) {
+    let style = text_style(mut v, size, face, rgb)
+    v.text(key, content, style)
+}
+
+/// Text on one line that fills its container and is cut at its edge.
+pub fn clipped<Msg>(mut v: ui.View<Msg>, key: str, content: str, size: f32, face: u8, rgb: u32) {
+    let box = ui.Box { style: v.style(ui.Style { clip_children: true }), w: .Fill, h: .Fixed { pt: size * 1.5 }, align: .Center }
+    v.row(key, box) { mut v =>
+        label(mut v, "text", content, size, face, rgb)
+    }
+}
+
+/// Layout of a bordered card.
+pub fn card<Msg>(mut v: ui.View<Msg>, border: u32, gap: f32) -> ui.Box {
+    let style = v.style(ui.Style {
+        bg: .Some(ink(SURFACE)), border: .Some(ink(border)), border_w: 1.0, radius: 10.0, pad: ui.Insets.all(CARD_PAD)
+    })
+    ui.Box { style, w: .Fill, h: .Hug, gap }
+}
+
+/// Width left inside a card of the given outer width.
+pub fn card_inner(width: f32) -> f32 { width - 2.0 * CARD_PAD }
+
+/// A pill with a short text.
+pub fn badge<Msg>(mut v: ui.View<Msg>, key: str, content: str, tone: Tone) {
+    let (bg, fg) = match tone {
+        .Neutral => (ink(SURFACE_3), MUTED)
+        .RoleA => (ui.Color.from_rgb(ACCENT, TINT), ACCENT_STRONG)
+        .RoleB => (ui.Color.from_rgb(ACCENT_2, TINT), ACCENT_2)
+        .Warning => (ui.Color.from_rgb(WARNING, TINT), WARNING)
+        .Danger => (ui.Color.from_rgb(DANGER, TINT), DANGER)
+    }
+    let style = v.style(ui.Style { bg: .Some(bg), radius: 9.0, pad: ui.Insets.xy(8.0, 1.0) })
+    v.row(key, ui.Box { style, w: .Hug, h: .Hug }) { mut v => label(mut v, "text", content, 11.0, ui.FACE_BOLD, fg) }
+}
+
+/// A button. A toggle announces whether it is pressed.
+pub fn button<Msg>(mut v: ui.View<Msg>, key: str, content: str, emphasis: Emphasis, move msg: Msg) {
+    v.button_box(key, content, .Hug, .Hug, v.style(button_style(emphasis)), move msg)
+    if emphasis is .Toggle { pressed } { v.describe(if pressed { ui.CHECKED } else { 0u8 }, "") }
+}
+
+/// The dimmed form of a primary button, which cannot be activated.
+pub fn disabled_button<Msg>(mut v: ui.View<Msg>, key: str, content: str) {
+    let style = ui.Style { opacity: DISABLED_OPACITY, ..button_style(.Primary) }
+    v.row(key, ui.Box { style: v.style(style), w: .Hug, h: .Hug }) { mut v =>
+        label(mut v, "text", content, 13.0, ui.FACE_SEMIBOLD, BUTTON_TEXT_ON_ACCENT)
+    }
+    v.describe(ui.DISABLED, content)
+}
+
+/// A text-only button that leads somewhere else.
+pub fn link<Msg>(mut v: ui.View<Msg>, key: str, content: str, size: f32, rgb: u32, move msg: Msg) {
+    let style = v.style(ui.Style {
+        font: ui.Font.sized(size, ui.FACE_SEMIBOLD), color: .Some(ink(rgb)), bg: .Some(ui.Color.clear()),
+        hover_color: .Some(ink(ACCENT_STRONG)), pad: ui.Insets.xy(0.0, 1.0)
+    })
+    v.button_box(key, content, .Hug, .Hug, style, move msg)
+}
+
+/// What a text field says about itself.
+pub struct FieldText {
+    /// Label above the field.
+    caption: str
+    /// Accessible name.
+    name: str
+    /// Hint shown while the field is empty.
+    placeholder: str
+}
+
+/// A labeled text field.
+pub fn field<Msg>(mut v: ui.View<Msg>, key: str, about: FieldText, value: str, send: |move str| -> Msg) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        label(mut v, "caption", about.caption, 11.0, ui.FACE_SEMIBOLD, MUTED)
+        v.stack("box", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 } }) { mut v =>
+            let style = v.style(ui.Style {
+                bg: .Some(ink(SURFACE)), border: .Some(ink(BORDER)), border_w: 1.0, radius: 6.0
+                pad: ui.Insets.xy(10.0, 7.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(ink(TEXT))
+            })
+            v.field("input", about.name, value, ui.FieldSpec { style }, send)
+            if value.is_empty() {
+                v.row("placeholder", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    v.decorative()
+                    label(mut v, "text", about.placeholder, 13.0, ui.FACE_REGULAR, MUTED)
+                }
+            }
+        }
+    }
+}
+
+/// A labeled choice. Opening it lists every option below the current one.
+pub fn select<Msg>(
+    mut v: ui.View<Msg>, key: str, caption: str, options: [str], selected: u64, open: bool,
+    move toggle: Msg, pick: |u64| -> Msg,
+) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        label(mut v, "caption", caption, 11.0, ui.FACE_SEMIBOLD, MUTED)
+        let style = v.style(ui.Style {
+            bg: .Some(ink(SURFACE_2)), border: .Some(ink(if open { ACCENT } else { BORDER })), border_w: 1.0, radius: 6.0
+            pad: ui.Insets.xy(10.0, 7.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(ink(TEXT))
+            clip_children: true
+        })
+        v.button_box("current", options[selected], .Fill, .Fixed { pt: 34.0 }, style, move toggle)
+        v.describe(if open { ui.EXPANDED } else { 0u8 }, caption)
+        if open { select_menu(mut v, options, selected, pick) }
+    }
+}
+
+priv fn select_menu<Msg>(mut v: ui.View<Msg>, options: [str], selected: u64, pick: |u64| -> Msg) {
+    let frame = v.style(ui.Style {
+        bg: .Some(ink(SURFACE_2)), border: .Some(ink(BORDER)), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(4.0)
+    })
+    v.scroll("menu", ui.Box { style: frame, w: .Fill, h: .Hug, max_h: MENU_MAX_H }) { mut v =>
+        for i in 0..options.len() {
+            v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                let bg = if i == selected { ink(SURFACE_3) } else { ui.Color.clear() }
+                let style = v.style(ui.Style {
+                    bg: .Some(bg), hover_bg: .Some(ink(SURFACE_3)), radius: 4.0, pad: ui.Insets.xy(8.0, 5.0)
+                    font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(ink(TEXT))
+                })
+                v.button_box("option", options[i], .Fill, .Hug, style, pick(i))
+                v.describe(if i == selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+            }
+        }
+    }
+}
+
+/// A failure message.
+pub fn error_banner<Msg>(mut v: ui.View<Msg>, key: str, message: str) {
+    let style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(DANGER, 0.12)), border: .Some(ui.Color.from_rgb(DANGER, 0.45)), border_w: 1.0
+        radius: 10.0, pad: ui.Insets.xy(16.0, 12.0)
+    })
+    v.col(key, ui.Box { style, w: .Fill, h: .Hug }) { mut v =>
+        text(mut v, "message", message, 15.0, ui.FACE_REGULAR, ERROR_TEXT)
+    }
+}
+
+/// A notice shown in place of content.
+pub fn notice<Msg>(mut v: ui.View<Msg>, key: str, message: str) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
+        text(mut v, "message", message, 14.0, ui.FACE_REGULAR, MUTED)
+    }
+}
+
+/// Page title and its explanation.
+pub fn heading<Msg>(mut v: ui.View<Msg>, title: str, subtitle: str) {
+    v.col("heading", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        label(mut v, "title", title, 24.0, ui.FACE_BOLD, TEXT)
+        text(mut v, "subtitle", subtitle, 13.0, ui.FACE_REGULAR, MUTED)
+    }
+}
+
+/// Short texts side by side, on as many lines as `width` requires.
+pub fn wrapped<Msg>(mut v: ui.View<Msg>, key: str, items: [str], size: f32, width: f32, rgb: u32) {
+    let widths: Vec<f32> = [text_width(item, size) for item in items]
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        let lines = wrap(widths, 14.0, width)
+        for n in 0..lines.len() {
+            v.row_ix(n, ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+                for i in lines[n].0..lines[n].1 { label(mut v, "item$i", items[i], size, ui.FACE_REGULAR, rgb) }
+            }
+        }
+    }
+}
+
+/// Estimated width of a one-line text.
+pub fn text_width(content: str, size: f32) -> f32 {
+    let count: u64 = 0
+    for _ in content.chars() { count += 1 }
+    count.to_f32() * size * CHAR_ADVANCE
+}
+
+/// Splits items into lines no wider than `width`; an item wider than that gets its own line.
+pub fn wrap(widths: [f32], gap: f32, width: f32) -> Vec<(u64, u64)> {
+    let lines: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let used: f32 = 0.0
+    for i in 0..widths.len() {
+        if i > start && used + gap + widths[i] > width {
+            lines.push((start, i))
+            start = i
+        }
+        used = if i == start { widths[i] } else { used + gap + widths[i] }
+    }
+    if start < widths.len() { lines.push((start, widths.len())) }
+    lines
+}
+
+/// Number of equal columns at least `min` wide that fit in `width`.
+pub fn columns(width: f32, min: f32, gap: f32) -> u64 { std.num.max<u64>(1, ((width + gap) / (min + gap)).to_u64()) }
+
+/// Width of each of `count` equal columns.
+pub fn column_width(width: f32, count: u64, gap: f32) -> f32 { (width - gap * (count - 1).to_f32()) / count.to_f32() }
+
+/// `count` equal grid tracks.
+pub fn tracks(count: u64) -> Vec<ui.GridTrack> { [.Fr { n: 1.0 } for _ in 0..count] }
+
+priv fn button_style(emphasis: Emphasis) -> ui.Style {
+    let (bg, hover, border, fg) = match emphasis {
+        .Primary => (ACCENT, ACCENT_STRONG, ACCENT, BUTTON_TEXT_ON_ACCENT)
+        .Secondary => (SURFACE_2, SURFACE_3, BORDER, TEXT)
+        .Toggle { pressed } => if pressed { (SURFACE_3, SURFACE_3, ACCENT, TEXT) } else { (SURFACE_2, SURFACE_3, BORDER, MUTED) }
+    }
+    ui.Style {
+        bg: .Some(ink(bg)), hover_bg: .Some(ink(hover)), border: .Some(ink(border)), border_w: 1.0, radius: 6.0
+        pad: ui.Insets.xy(12.0, 6.0), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(ink(fg))
+    }
+}

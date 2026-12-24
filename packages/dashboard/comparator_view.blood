@@ -1,0 +1,189 @@
+/// Draws the A vs. B comparator.
+namespace procscope.dashboard.comparator_view
+
+priv const CHART_MIN_W: f32 = 440.0
+priv const SIDE_MIN_W: f32 = 360.0
+priv const GAP: f32 = 14.0
+/// Delta that lowers resource use.
+pub const IMPROVEMENT: u32 = 0x3fb950
+/// Delta that raises resource use.
+pub const REGRESSION: u32 = 0xf85149
+/// Delta without a direction.
+pub const NEUTRAL: u32 = 0x9aa7b4
+
+/// The page, in `width` points.
+pub fn draw(
+    page: procscope.dashboard.comparator.ComparePage, width: f32,
+    mut v: ui.View<procscope.dashboard.comparator.Msg>,
+) {
+    procscope.dashboard.widgets.heading(
+        mut v, "Run A vs. Run B",
+        "Overlay resource curves from each run start and compare percentile statistics.",
+    )
+    match page.runs_status {
+        .Loading => procscope.dashboard.widgets.notice(mut v, "loading", "Loading runs…")
+        .Failed { message } => procscope.dashboard.widgets.error_banner(mut v, "error", message)
+        .Ready => { selectors(page, mut v); content(page, width, mut v) }
+    }
+}
+
+priv fn selectors(
+    page: procscope.dashboard.comparator.ComparePage, mut v: ui.View<procscope.dashboard.comparator.Msg>,
+) {
+    let options = page.options()
+    let card = procscope.dashboard.widgets.card(mut v, procscope.dashboard.widgets.BORDER, 12.0)
+    v.row("selectors", card) { mut v =>
+        selector(mut v, "a", "Run A", options, page, .A)
+        selector(mut v, "b", "Run B", options, page, .B)
+    }
+}
+
+priv fn selector(
+    mut v: ui.View<procscope.dashboard.comparator.Msg>, key: str, caption: str, options: [str],
+    page: procscope.dashboard.comparator.ComparePage, side: procscope.dashboard.sessions.Side,
+) {
+    procscope.dashboard.widgets.select(
+        mut v, key, caption, options, page.selected_index(side), page.open_menu == .Some(side), .ToggleMenu { side },
+        { index => .Pick { side, index } },
+    )
+}
+
+priv fn content(
+    page: procscope.dashboard.comparator.ComparePage, width: f32,
+    mut v: ui.View<procscope.dashboard.comparator.Msg>,
+) {
+    if page.selection.pair() is .None {
+        procscope.dashboard.widgets.notice(
+            mut v, "empty", "Select two different runs to compare their curves and statistics.",
+        )
+        return
+    }
+    match page.status {
+        .Loading => procscope.dashboard.widgets.notice(mut v, "comparing", "Comparing runs…")
+        .Failed { message } => procscope.dashboard.widgets.error_banner(mut v, "error", message)
+        .Ready => if page.comparison is .Some(comparison) {
+            summary(comparison, width, mut v)
+            charts(page, width, mut v)
+            table(comparison.table, mut v)
+        }
+    }
+}
+
+priv fn summary(
+    comparison: procscope.dashboard.contract.Comparison, width: f32,
+    mut v: ui.View<procscope.dashboard.comparator.Msg>,
+) {
+    let columns = std.num.min<u64>(2, procscope.dashboard.widgets.columns(width, SIDE_MIN_W, GAP))
+    let inner = procscope.dashboard.widgets.card_inner(procscope.dashboard.widgets.column_width(width, columns, GAP))
+    v.grid("summary", ui.Box { w: .Fill, h: .Hug, gap: GAP }, procscope.dashboard.widgets.tracks(columns)) { mut v =>
+        side(mut v, "side_a", "A", .RoleA, comparison.a.run, inner)
+        side(mut v, "side_b", "B", .RoleB, comparison.b.run, inner)
+    }
+}
+
+priv fn side(
+    mut v: ui.View<procscope.dashboard.comparator.Msg>, key: str, role: str,
+    tone: procscope.dashboard.widgets.Tone, run: procscope.core.model.RunSummary, width: f32,
+) {
+    let card = procscope.dashboard.widgets.card(mut v, procscope.dashboard.widgets.BORDER, 8.0)
+    v.col(key, card) { mut v =>
+        v.row("title", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            procscope.dashboard.widgets.badge(mut v, "role", role, tone)
+            let name = "${run.app} #${run.id}"
+            procscope.dashboard.widgets.label(mut v, "name", name, 13.0, ui.FACE_BOLD, procscope.dashboard.widgets.TEXT)
+        }
+        procscope.dashboard.widgets.wrapped(mut v, "meta", metadata(run), 12.0, width, procscope.dashboard.widgets.MUTED)
+        procscope.dashboard.widgets.link(
+            mut v, "open", "View run details", 12.0, procscope.dashboard.widgets.ACCENT_STRONG, .Open { run_id: run.id },
+        )
+    }
+}
+
+priv fn metadata(run: procscope.core.model.RunSummary) -> Vec<str> {
+    let exit_code = if run.exit_code is .Some(code) { "$code" } else { procscope.dashboard.format.MISSING }
+    [
+        "Tag: ${procscope.dashboard.format.or_missing(run.tag)}",
+        "Branch / commit: ${procscope.dashboard.comparator.branch_commit(run)}", "Mode: ${run.mode.as_str()}",
+        "Interval: ${run.interval_ms} ms", "Start: ${procscope.dashboard.format.date_time(run.started_at_ms)}",
+        "Duration: ${procscope.dashboard.format.run_duration(run)}", "Exit code: $exit_code",
+    ]
+}
+
+priv fn charts(
+    page: procscope.dashboard.comparator.ComparePage, width: f32,
+    mut v: ui.View<procscope.dashboard.comparator.Msg>,
+) {
+    let columns = std.num.min<u64>(2, procscope.dashboard.widgets.columns(width, CHART_MIN_W, GAP))
+    let chart_w = procscope.dashboard.widgets.card_inner(procscope.dashboard.widgets.column_width(width, columns, GAP))
+    v.grid("charts", ui.Box { w: .Fill, h: .Hug, gap: GAP }, procscope.dashboard.widgets.tracks(columns)) { mut v =>
+        for index in 0..page.charts.len() {
+            let card = procscope.dashboard.widgets.card(mut v, procscope.dashboard.widgets.BORDER, 8.0)
+            v.col_ix(index, card) { mut v =>
+                v.scope("chart", { move gesture => procscope.dashboard.comparator.Msg.Chart { index, gesture } }) { mut v =>
+                    procscope.dashboard.chart_view.chart(page.charts[index], page.chart_views[index], [], chart_w, mut v)
+                }
+            }
+        }
+    }
+}
+
+/// Percentile statistics, one row per metric.
+pub fn table(rows: [procscope.core.model.StatRow], mut v: ui.View<procscope.dashboard.comparator.Msg>) {
+    let card = procscope.dashboard.widgets.card(mut v, procscope.dashboard.widgets.BORDER, 0.0)
+    v.col("table", card) { mut v =>
+        let groups: Vec<ui.GridTrack> = [.Fr { n: 1.0 }, .Fr { n: 3.0 }, .Fr { n: 3.0 }, .Fr { n: 3.0 }]
+        v.grid("groups", ui.Box { w: .Fill, h: .Hug }, groups) { mut v =>
+            cell(mut v, "metric", "Metric", .Left, procscope.dashboard.widgets.MUTED)
+            cell(mut v, "a", "Run A", .Center, procscope.dashboard.widgets.MUTED)
+            cell(mut v, "b", "Run B", .Center, procscope.dashboard.widgets.MUTED)
+            cell(mut v, "delta", "Δ B vs. A", .Center, procscope.dashboard.widgets.MUTED)
+        }
+        v.grid("cells", ui.Box { w: .Fill, h: .Hug }, procscope.dashboard.widgets.tracks(10)) { mut v =>
+            cell(mut v, "corner", "", .Left, procscope.dashboard.widgets.MUTED)
+            for group in ["a", "b", "delta"] {
+                for stat in ["p50", "p95", "max"] {
+                    cell(mut v, "head_${group}_$stat", stat, .Right, procscope.dashboard.widgets.MUTED)
+                }
+            }
+            for row in rows { statistics(row, mut v) }
+        }
+    }
+}
+
+priv fn statistics(row: procscope.core.model.StatRow, mut v: ui.View<procscope.dashboard.comparator.Msg>) {
+    let key = "row${row.metric.as_str()}"
+    let name = procscope.dashboard.compare.metric_label(row.metric)
+    cell(mut v, "$key.metric", name, .Left, procscope.dashboard.widgets.TEXT)
+    for (group, stats) in [("a", row.a), ("b", row.b)] {
+        for (stat, value) in named(stats) {
+            let content = procscope.dashboard.compare.metric_value(row.metric, value)
+            cell(mut v, "$key.$group.$stat", content, .Right, procscope.dashboard.widgets.TEXT)
+        }
+    }
+    for (stat, delta) in named(row.delta_pct) {
+        cell(mut v, "$key.delta.$stat", procscope.dashboard.format.delta_percent(delta), .Right, delta_color(delta))
+    }
+}
+
+priv fn named(stats: procscope.core.model.SeriesStats) -> [(str, Option<f64>); 3] {
+    [("p50", stats.p50), ("p95", stats.p95), ("max", stats.max)]
+}
+
+/// Color of a delta: less resource use is an improvement.
+pub fn delta_color(delta: Option<f64>) -> u32 {
+    match procscope.dashboard.compare.classify(delta) {
+        .Improvement => IMPROVEMENT
+        .Regression => REGRESSION
+        .Neutral => NEUTRAL
+    }
+}
+
+priv fn cell(
+    mut v: ui.View<procscope.dashboard.comparator.Msg>, key: str, content: str, align: ui.TextAlign, rgb: u32,
+) {
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, align), color: .Some(procscope.dashboard.widgets.ink(rgb))
+        pad: ui.Insets.xy(6.0, 7.0)
+    })
+    v.text_box(key, content, .Fill, .Hug, style)
+}

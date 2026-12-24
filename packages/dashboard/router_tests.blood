@@ -1,0 +1,36 @@
+/// Port of `ui/tests/router.test.ts`.
+namespace procscope.dashboard.router
+
+test "parse defaults to the session list for empty or unknown hashes" {
+    assert parse("") == .Sessions
+    assert parse("#/") == .Sessions
+    assert parse("#/unknown/path") == .Sessions
+    assert parse("#/compare") == .Compare { a: .None, b: .None }
+}
+
+test "parse reads run detail routes with or without a leading hash" {
+    assert parse("#/runs/1") == .Detail { run_id: 1 }
+    assert parse("/runs/42") == .Detail { run_id: 42 }
+    assert parse("#/runs/nope") == .Sessions
+    assert parse("#/runs/-3") == .Sessions
+}
+
+test "parse reads compare routes and validates ids" {
+    assert parse("#/compare?a=1&b=2") == .Compare { a: .Some(1), b: .Some(2) }
+    assert parse("#/compare?b=7") == .Compare { a: .None, b: .Some(7) }
+    assert parse("#/compare?a=bad&b=2") == .Compare { a: .None, b: .Some(2) }
+}
+
+test "to_hash serializes every route" {
+    assert Route.Sessions.to_hash() == "#/"
+    assert Route.Detail { run_id: 9 }.to_hash() == "#/runs/9"
+    assert Route.Compare { a: .Some(1), b: .Some(2) }.to_hash() == "#/compare?a=1&b=2"
+    assert Route.Compare { a: .Some(1), b: .None }.to_hash() == "#/compare?a=1"
+    assert Route.Compare { a: .None, b: .None }.to_hash() == "#/compare"
+    assert Route.Compare { a: .None, b: .Some(2) }.to_hash() == "#/compare?b=2"
+}
+
+test "to_hash round-trips through parse" {
+    let routes: Vec<Route> = [.Sessions, .Detail { run_id: 7 }, .Compare { a: .Some(1), b: .Some(2) }]
+    for route in routes { assert parse(route.to_hash()) == route }
+}

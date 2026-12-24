@@ -1,0 +1,43 @@
+/// Tests of the byte-level message channel.
+namespace procscope.dashboard.bridge
+
+priv fn bytes(text: str) -> Vec<u8> { [text.byte(i) for i in 0..text.len()] }
+
+priv fn drained(mut bridge: Bridge) -> str fails { std.Malformed } {
+    let out = [0u8; 512]
+    let len = bridge.drain(mut out).to_u64()
+    std.text.from_utf8([out[i] for i in 0..len])?
+}
+
+test "messages cross as JSON in both directions" {
+    let bridge = Bridge.open()
+    assert drained(mut bridge)? == ""
+    assert bridge.deliver(bytes("{\"type\":\"zone\",\"changes\":[{\"day\":0,\"offset_min\":-180}]}"))
+    assert bridge.app.zone.changes == [procscope.dashboard.filters.ZoneChange { day: 0, offset_min: -180 }]
+    assert bridge.deliver(bytes("{\"type\":\"hash\",\"hash\":\"#/\"}"))
+    assert drained(mut bridge)? == "[{\"type\":\"fetch\",\"id\":1,\"url\":\"/api/runs\"}]"
+    assert drained(mut bridge)? == ""
+    assert bridge.deliver(bytes("{\"type\":\"response\",\"id\":1,\"status\":200,\"body\":\"[]\"}"))
+    assert bridge.deliver(bytes("{\"type\":\"hash\",\"hash\":\"#/compare\"}"))
+    assert drained(mut bridge)? == "[{\"type\":\"fetch\",\"id\":2,\"url\":\"/api/runs\"}]"
+    assert bridge.deliver(bytes("{\"type\":\"hash\",\"hash\":\"#/\"}"))
+    assert drained(mut bridge)? == "[{\"type\":\"cancel\",\"id\":2},{\"type\":\"fetch\",\"id\":3,\"url\":\"/api/runs\"}]"
+}
+
+test "a short buffer loses nothing" {
+    let bridge = Bridge.open()
+    assert bridge.deliver(bytes("{\"type\":\"hash\",\"hash\":\"#/\"}"))
+    let short = [0u8; 4]
+    let needed = bridge.drain(mut short)
+    assert short == [0u8; 4]
+    let whole = drained(mut bridge)?
+    assert whole == "[{\"type\":\"fetch\",\"id\":1,\"url\":\"/api/runs\"}]" && whole.len() == needed.to_u64()
+}
+
+test "rejects malformed messages without side effects" {
+    let bridge = Bridge.open()
+    assert !bridge.deliver(bytes("{\"type\":\"surprise\"}"))
+    assert !bridge.deliver(bytes("not json"))
+    assert !bridge.deliver([255u8])
+    assert drained(mut bridge)? == ""
+}

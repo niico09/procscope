@@ -1,0 +1,157 @@
+/// Tests of the session list on a headless screen.
+namespace procscope.dashboard.sessions_view
+
+priv fn at(keys: [str]) -> ui.Id { procscope.dashboard.testing.within(procscope.dashboard.testing.page("sessions"), keys) }
+
+priv fn input(field: str) -> ui.Id { at(["filters", "grid", field.clone(), "box", "input"]) }
+
+priv fn role(run: i64, button: str) -> ui.Id { at(["runs", "run$run", "actions", button.clone()]) }
+
+/// Ids of the listed runs, in screen order.
+priv fn visible(screen: procscope.dashboard.testing.Screen) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    for found in screen.texts() {
+        for run in procscope.dashboard.fixtures.runs() {
+            if found.id == at(["runs", "run${run.id}", "header", "open"]) { ids.push(run.id) }
+        }
+    }
+    ids
+}
+
+priv fn is_pressed(screen: procscope.dashboard.testing.Screen, id: ui.Id) -> bool {
+    screen.flags(id) is .Some(flags) && (flags & ui.CHECKED) != 0u8
+}
+
+priv fn is_selected_as(screen: procscope.dashboard.testing.Screen, run: i64, role_badge: str) -> bool {
+    screen.has(at(["runs", "run$run", "header", role_badge.clone()]))
+}
+
+test "renders fixture cards in API order with metadata and summary values" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/")
+    assert visible(screen) == [1, 2, 3, 4]
+    let one = at(["runs", "run1"])
+    assert screen.text_of(one.child("header").child("open")) == .Some("firefox")
+    for part in ["after", "2023-11-14 22:13:20 UTC", "Duration 30.0 s", "Branch main", "Commit abc1234", "firefox --new-instance"] {
+        assert screen.shows(part)
+    }
+    let summary = one.child("summary")
+    for (key, label, value) in [
+        ("max_rss", "Max RAM", "512.0 MiB"), ("max_cpu", "Max CPU", "145.2%"), ("max_gpu", "Max GPU", "62.5%"), ("alerts", "Alerts", "3"),
+    ] {
+        assert screen.text_of(summary.child(key).child("caption")) == .Some(label.clone())
+        assert screen.text_of(summary.child(key).child("value")) == .Some(value.clone())
+    }
+    let three = at(["runs", "run3"])
+    assert screen.text_of(three.child("summary").child("max_gpu").child("value")) == .Some("—")
+    assert screen.text_of(three.child("header").child("mode")) == .Some("attach · 500 ms")
+    assert screen.shows("Branch feature/level")
+    screen.activate(one.child("header").child("open"))
+    assert screen.navigations() == ["#/runs/1"]
+}
+
+test "filters by app, tag, branch and commit as the user types" {
+    let cases: Vec<(str, str, Vec<i64>)> = [("app", "fire", [1, 2]), ("tag", "after", [1]), ("branch", "feature", [3]), ("commit", "aaa1", [4])]
+    for (field, value, expected) in cases {
+        let screen = procscope.dashboard.testing.Screen.loaded("#/")
+        screen.type_into(input(field), value)?
+        assert visible(screen) == expected
+    }
+}
+
+test "filters by a local calendar date range" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/")
+    screen.type_into(input("to"), "2023-11-14")?
+    screen.type_into(input("from"), "2023-11-14")?
+    assert visible(screen) == [1]
+    // At UTC+2 the run of 22:13 UTC started on the following day.
+    let ahead: Vec<procscope.dashboard.filters.ZoneChange> = [procscope.dashboard.filters.ZoneChange { day: 0, offset_min: 120 }]
+    screen.receive(.Zone { changes: ahead })
+    assert visible(screen) == [2]
+}
+
+test "combines filters and keeps their current state" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/")
+    for (field, value) in [
+        ("app", "FIRE"), ("tag", "before"), ("branch", "main"), ("commit", "def5"), ("from", "2023-11-13"), ("to", "2023-11-13"),
+    ] { screen.type_into(input(field), value)? }
+    assert visible(screen) == [2]
+    let .Sessions(page) = screen.app.page else { assert false; return }
+    assert page.filters == procscope.dashboard.sessions.FilterText {
+        app: "FIRE", tag: "before", branch: "main", commit: "def5", from_date: "2023-11-13", to_date: "2023-11-13"
+    }
+    assert page.selection == procscope.dashboard.sessions.Selection {}
+}
+
+test "shows an empty state for no matches and restores all runs when cleared" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/")
+    screen.type_into(input("app"), "not-an-app")?
+    assert visible(screen).is_empty()
+    assert screen.shows("No runs match these filters.")
+    screen.type_into(input("app"), "")?
+    assert visible(screen) == [1, 2, 3, 4]
+    assert !screen.shows("No runs match these filters.")
+}
+
+test "keeps the focused filter and the selection while results change" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/")
+    screen.activate(role(1, "select_a"))
+    screen.type_into(input("app"), "fire")?
+    assert screen.focused() == input("app")
+    assert visible(screen) == [1, 2]
+    assert is_selected_as(screen, 1, "role_a")
+    let .Sessions(page) = screen.app.page else { assert false; return }
+    assert page.filters.app == "fire"
+    assert page.selection == procscope.dashboard.sessions.Selection { a: .Some(1) }
+}
+
+test "tracks A/B selection and compares two different runs" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/")
+    let compare = at(["results", "compare"])
+    assert screen.flags(compare) is .Some(flags) && (flags & ui.DISABLED) != 0u8
+    screen.activate(role(1, "select_a"))
+    screen.activate(role(2, "select_b"))
+    assert is_selected_as(screen, 1, "role_a") && is_selected_as(screen, 2, "role_b")
+    assert screen.text_of(at(["runs", "run1", "header", "role_a", "text"])) == .Some("A")
+    assert screen.text_of(at(["runs", "run2", "header", "role_b", "text"])) == .Some("B")
+    assert is_pressed(screen, role(1, "select_a")) && is_pressed(screen, role(2, "select_b"))
+    assert screen.flags(compare) is .Some(flags) && (flags & ui.DISABLED) == 0u8
+    screen.activate(compare)
+    assert screen.navigations() == ["#/compare?a=1&b=2"]
+}
+
+test "clears the opposite role on the same run and keeps a role when chosen again" {
+    let screen = procscope.dashboard.testing.Screen.loaded("#/")
+    screen.activate(role(1, "select_b"))
+    screen.activate(role(1, "select_b"))
+    assert is_selected_as(screen, 1, "role_b")
+    screen.activate(role(1, "select_a"))
+    assert is_selected_as(screen, 1, "role_a") && !is_selected_as(screen, 1, "role_b")
+    assert is_pressed(screen, role(1, "select_a")) && !is_pressed(screen, role(1, "select_b"))
+    screen.activate(role(1, "select_a"))
+    screen.activate(role(1, "select_b"))
+    assert !is_selected_as(screen, 1, "role_a") && is_selected_as(screen, 1, "role_b")
+    let compare = at(["results", "compare"])
+    assert screen.flags(compare) is .Some(flags) && (flags & ui.DISABLED) != 0u8
+    screen.activate(compare)
+    assert screen.navigations().is_empty()
+}
+
+test "loads runs without a query and navigates to compare" {
+    let screen = procscope.dashboard.testing.Screen.open("#/")
+    assert screen.shows("Loading sessions…")
+    assert screen.requests() == ["/api/runs"]
+    screen.serve()
+    assert !screen.shows("Loading sessions…")
+    assert visible(screen) == [1, 2, 3, 4]
+    screen.activate(role(1, "select_a"))
+    screen.activate(role(2, "select_b"))
+    screen.activate(at(["results", "compare"]))
+    assert screen.navigations() == ["#/compare?a=1&b=2"]
+}
+
+test "renders a load failure in place of the list" {
+    let screen = procscope.dashboard.testing.Screen.open("#/")
+    screen.break_request("/api/runs", "storage unavailable")?
+    assert screen.text_of(at(["error", "message"])) == .Some("storage unavailable")
+    assert !screen.shows("Loading sessions…")
+}
