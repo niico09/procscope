@@ -29,7 +29,7 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - [x] T6 (S2-S4) CLI: run, attach, mark, diff, export. Depends on T2-T5. Route: delegated (parent context backstop).
 - [x] T9 (S3, S6) Dashboard in Blood compiled to Wasm on `pkg/ui/web`, replacing `ui/`. Only the JavaScript a browser needs to load Wasm and call `fetch` remains. Route: delegated (parallel), feasibility gate first.
 - [x] T10 (S4, S7) HTTP server and `ui` command. Depends on T5 and T6. Route: delegated (parent context backstop).
-- [ ] T11 (S6, S7) Route: delegated (parent context backstop). Integrate the dashboard: embed its Wasm assets in the `procscope` binary, serve them from `procscope ui`, and check it end to end against the real API. Depends on T9 and T10. Also fix the comparator gaps recorded in the Log.
+- [x] T11 (S6, S7) Route: delegated (parent context backstop). Integrate the dashboard: embed its Wasm assets in the `procscope` binary, serve them from `procscope ui`, and check it end to end against the real API. Depends on T9 and T10. Also fix the comparator gaps recorded in the Log.
 - [ ] T7 (S2) Parity check between the Rust and Blood binaries, with overhead measured.
 - [ ] T8 (S5) Remove Rust, update README, `CLAUDE.md` and `docs/plan.md`.
 - [ ] T12 (S1) Independent verification of the whole branch, then push `feat/blood-migration` and open one PR to `main`. Depends on every other task.
@@ -67,5 +67,11 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - T10 deviations: 403 (foreign `Host`, cross-site) and 405 reuse the code `bad_request`; requests the `http` package cannot parse get its plain-text refusal; unknown or repeated query parameters are 400; `ui` refuses a missing database.
 - T10 worker measurements: 142 MB export from a 62 MB database in 1.0 s, peaking near 480 MB of memory per export; binary 6.76 to 7.43 MB; start-up unchanged at about 0.5 ms.
 - T10 limitation: `Store.open` has no read-only mode, so closing the last connection may checkpoint the WAL and an older schema would be migrated.
+- T11: the dashboard is embedded with C23 `#embed` (package `procscope.dashboard.web`); build with `packages/dashboard/tools/build.sh <output>` (Clang 19+). Any other `blood build` has the placeholder page. Whole suite: `packages/dashboard/tools/test.sh`, 292 passed, 0 refused; plain `blood test` refuses 136 of them where desktop headers are installed. `node packages/dashboard/tools/e2e.mjs <binary>` checks the views in headless Chromium against the real API, with no console error or policy violation.
+- T11 fixes: comparator curves join across ticks a run did not sample (RED observed); long command lines are cut instead of squeezed (RED observed in `e2e.mjs`). Pointer moves on a synthetic one-hour run went from 99 to 76 ms; the rest is the vendored canvas host.
+- T7 metrics: both release binaries attached to the same mixed workload (NVENC encode, growing memory and descriptors, short-lived children), 4 rounds. Same sample count, events, threads and descriptors; RSS, PSS and CPU means within 0.3%; per-process VRAM equal on an RTX 3070. GPU % differs in single samples because each binary polls at its own instant.
+- T7 overhead, deciding measurement: one profiler at a time on that workload, alternating order, 6 rounds each at 250 ms: Rust 5.52% of a core (sd 0.08), Blood 5.15% (sd 0.08). Blood does not exceed Rust. Both miss the 1% target of `CLAUDE.md`; most of the time is kernel time reading `/proc`.
+- T7 overhead, contrary measurement: with both started together, Blood used more in all 4 rounds (5.22% against 4.90%; 2.8% against 2.7% at 500 ms). Both then sample at the same instant and compete for the same kernel locks, so it does not represent normal use. With several staggered pairs, Blood used less in all 7 workloads tried.
+- T7 memory and size: RSS 41 against 34 MB; binary 9.3 MB with the dashboard against 6.7 MB without one.
 
 Sources: https://blood-lang.org/, https://github.com/anomalyco/blood/tree/v0.0.22
