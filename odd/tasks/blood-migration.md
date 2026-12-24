@@ -10,7 +10,12 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - **S2 (parity, derived).** The Rust code and its tests are the behavior reference: CLI commands, options, messages, exit codes, JSON export and SQLite schema stay the same. Databases written by the Rust binary must open in the Blood binary, and real `sqlite3` must read databases written by Blood.
 - **S3 (tests, derived).** Every Rust test is ported with its assertions, or listed in the Log with the reason it cannot be.
 - **S4 (repository rules, from `CLAUDE.md`).** `/proc` access is read-only; the profiled application is never signalled or modified; no external processes on the sampling path; GPU tests need no GPU; tests use temporary directories and databases.
-- **S5 (removal, derived).** The Rust crates are deleted only after S2 and S3 hold.
+- **S5 (removal, owner).** "si hay paridad, borrá Rust y actualizá los docs": T8 is authorized only if T7 shows parity. Parity means all of:
+  - every Rust test is ported and passes, or its exception is recorded in the Log;
+  - the side-by-side run of all five commands shows no difference beyond those recorded in the Log;
+  - both binaries report equivalent metrics for the same application;
+  - Blood stays under the 1% CPU target of `CLAUDE.md`, or does not exceed Rust's measured overhead.
+  Otherwise nothing is deleted and the results go to the owner. `ui/` is removed only once T11 works end to end.
 - **S6 (dashboard, owner).** "todo en blood, estoy testeandolo": the `ui/` dashboard is ported to Blood too, keeping the views, API contract and test coverage described in `odd/tasks/ui-dashboard.md`.
 - **S7 (server, owner).** "después de la CLI seguí con el servidor en Blood": build Phase 3a of `docs/plan.md` in Blood, meaning the local JSON API and `procscope ui [--port 4747]`, following the contract in `odd/tasks/ui-dashboard.md` (S10, S11) and serving the embedded dashboard from the single binary.
 
@@ -46,5 +51,7 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - T5: 14 Rust tests ported plus 13 new; full workspace suite 90 passed. Parent checks: the export of a database recorded by the Rust binary is byte-identical (12,638 bytes); 7,500 events, 5,000 of them from two concurrent processes with open `sqlite3` readers and forced checkpoints, were stored exactly once, with `integrity_check` ok.
 - T5 differences: read-only database files do not open (Rust reads them); `file:` URIs and non-UTF-8 paths are unsupported; some SQLite, JSON and UTF-8 error wording differs. `bsqlite` refuses an `ORDER BY` above 128 MiB, so rows are sorted in Blood.
 - L5 (2026-12-24, owner, verbatim): "después del servidor integrá el dashboard". Adds T11.
+- L6 (2026-12-24, owner, verbatim): "después del dashboard hacé la comparación con Rustnp". Confirms T7 after T11.
+- L7 (2026-12-24, owner, verbatim): "si hay paridad, borrá Rust y actualizá los docs". Authorizes T8 under the condition in S5.
 
 Sources: https://blood-lang.org/, https://github.com/anomalyco/blood/tree/v0.0.22
