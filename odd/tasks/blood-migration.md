@@ -12,6 +12,7 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - **S4 (repository rules, from `CLAUDE.md`).** `/proc` access is read-only; the profiled application is never signalled or modified; no external processes on the sampling path; GPU tests need no GPU; tests use temporary directories and databases.
 - **S5 (removal, derived).** The Rust crates are deleted only after S2 and S3 hold.
 - **S6 (dashboard, owner).** "todo en blood, estoy testeandolo": the `ui/` dashboard is ported to Blood too, keeping the views, API contract and test coverage described in `odd/tasks/ui-dashboard.md`.
+- **S7 (server, owner).** "después de la CLI seguí con el servidor en Blood": build Phase 3a of `docs/plan.md` in Blood, meaning the local JSON API and `procscope ui [--port 4747]`, following the contract in `odd/tasks/ui-dashboard.md` (S10, S11) and serving the embedded dashboard from the single binary.
 
 ## Tasks
 
@@ -22,6 +23,7 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - [ ] T5 (S2, S3) `store` on `bsqlite`. Route: delegated (parallel).
 - [ ] T6 (S2-S4) CLI: run, attach, mark, diff, export. Depends on T2-T5.
 - [ ] T9 (S3, S6) Dashboard in Blood compiled to Wasm on `pkg/ui/web`, replacing `ui/`. Only the JavaScript a browser needs to load Wasm and call `fetch` remains. Route: delegated (parallel), feasibility gate first.
+- [ ] T10 (S4, S7) HTTP server and `ui` command. Depends on T5, T6 and T9 (assets).
 - [ ] T7 (S2) Parity check between the Rust and Blood binaries, with overhead measured.
 - [ ] T8 (S5) Remove Rust, update README, `CLAUDE.md` and `docs/plan.md`.
 
@@ -38,5 +40,7 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - T2: 10 Rust tests ported plus 5 new. The worker measured about 2.2 ms per full scan with 446 processes (about 0.9% of one core at 250 ms, before per-process samples), so T7 must measure total overhead. Differences: EPERM reads as EACCES; the log target is `procscope.proc.procfs`; the CLI must provide a `std.Log` layer that shows errors only by default.
 - T4: 22 Rust tests ported plus 2 new. The worker compared 600 generated cases (about 10,600 events) and reported byte-identical output. `analyze` returns `NewEvent` directly; `details` structs keep alphabetical fields to match `serde_json`.
 - T3: 14 Rust tests ported plus 4 new. NVML is reached through a C shim behind the `Nvml` service; backends are a closed enum because Blood traits cannot declare `needs`. The live NVML path and the shim have only a manual smoke check (real driver, fake library, missing library), not an automated test.
+- L3 (2026-12-24, owner, verbatim): "seguí con la CLI cuando termine el store".
+- L4 (2026-12-24, owner, verbatim): "después de la CLI seguí con el servidor en Blood". Adds S7 and T10.
 
 Sources: https://blood-lang.org/, https://github.com/anomalyco/blood/tree/v0.0.22
