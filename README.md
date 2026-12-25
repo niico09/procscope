@@ -101,6 +101,13 @@ procscope run --tag baseline -- sh -c 'sleep 5'
 procscope mark "opened inventory screen"
 ```
 
+### How fresh each metric is
+
+CPU, RSS, threads, descriptors and the process tree are read at every interval. Two sources cost too much for that, so they are read less often:
+
+- **PSS:** the kernel walks every page of a process to compute it. It is read every 2 to 10 seconds, depending on the size of the process, and at once when its memory changes by 8 MB or when a large process starts, shrinks or exits. In between, the last value follows the change in resident memory, as RSS does.
+- **NVIDIA metrics:** once per second. A GPU peak shorter than that can be missed.
+
 ### Open the dashboard
 
 ```sh

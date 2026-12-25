@@ -110,3 +110,132 @@ test "a zombie counts as exited" {
     assert tree.refresh_with_stats(stats) == [exit(600, "root")]
     assert tree.pids().is_empty()
 }
+
+test "a process outside the tree is not read again until the next full scan" {
+    provide { std.sys.Host, std.Log.Null } {
+        let dir = std.r#test.TempDir.with_prefix("tree")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        write_proc(root, 700, "root", 1, 700)?
+        write_proc(root, 710, "outsider", 1, 710)?
+        let source = procscope.proc.procfs.ProcSource.new(root)
+        let tree = procscope.proc.tree.ProcessTree.new(700, .Some(700))
+        let first = tree.advance(source, 0)?
+        assert first.events == [spawn(700, 1, "root")]
+        assert first.stats.keys_cloned() == [700, 710]
+
+        // New processes are found at once, also when only their group links them to the tree.
+        write_proc(root, 701, "child", 700, 700)?
+        write_proc(root, 702, "orphan", 1, 700)?
+        write_proc(root, 711, "stranger", 710, 710)?
+        let second = tree.advance(source, 250_000_000)?
+        assert second.events == [spawn(701, 700, "child"), spawn(702, 1, "orphan")]
+        assert second.stats.keys_cloned() == [700, 701, 702, 711]
+
+        // The child leaves the group and loses its parent, and stays in the tree until it exits.
+        write_proc(root, 701, "child", 1, 701)?
+        assert tree.advance(source, 500_000_000)?.events == []
+        remove_proc(root, 701)?
+        assert tree.advance(source, 750_000_000)?.events == [exit(701, "child")]
+
+        // An outsider that joins the group enters on the next full scan.
+        write_proc(root, 710, "outsider", 1, 700)?
+        assert tree.advance(source, 9_999_999_999)?.events == []
+        assert tree.advance(source, 10_000_000_000)?.events == [spawn(710, 1, "outsider"), spawn(711, 710, "stranger")]
+    }
+}
+
+test "a recycled or unreadable pid is read again" {
+    provide { std.sys.Host, std.Log.Null } {
+        let dir = std.r#test.TempDir.with_prefix("tree")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        write_proc(root, 800, "root", 1, 800)?
+        write_proc(root, 810, "outsider", 1, 810)?
+        procscope.proc.fixture_tests.write_file("$root/811/stat", "malformed")?
+        let source = procscope.proc.procfs.ProcSource.new(root)
+        let tree = procscope.proc.tree.ProcessTree.new(800, .None)
+        assert tree.advance(source, 0)?.events == [spawn(800, 1, "root")]
+
+        remove_proc(root, 810)?
+        write_proc(root, 811, "late", 800, 800)?
+        assert tree.advance(source, 1)?.events == [spawn(811, 800, "late")]
+        write_proc(root, 810, "recycled", 800, 800)?
+        assert tree.advance(source, 2)?.events == [spawn(810, 800, "recycled")]
+    }
+}
+
+priv fn write_newest_id(root: str, id: i32) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    procscope.proc.fixture_tests.write_file("$root/loadavg", "0.50 0.40 0.30 2/900 $id\n")?
+}
+
+test "new ids are looked up without listing every process" {
+    provide { std.sys.Host, std.Log.Null } {
+        let dir = std.r#test.TempDir.with_prefix("tree")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        write_proc(root, 900, "root", 1, 900)?
+        let source = procscope.proc.procfs.ProcSource.new(root)
+        let tree = procscope.proc.tree.ProcessTree.new(900, .Some(900))
+        for tick in 0..2 {
+            write_newest_id(root, 900)?
+            let _ = tree.advance(source, tick)?
+        }
+
+        // A stranger does not cause a listing, so the unlisted child stays unseen.
+        write_proc(root, 902, "stranger", 1, 902)?
+        write_proc(root, 890, "unannounced", 900, 900)?
+        write_newest_id(root, 902)?
+        let quiet = tree.advance(source, 2)?
+        assert quiet.events == []
+        assert quiet.stats.keys_cloned() == [900]
+
+        // An id can be assigned one tick before its process is visible.
+        write_newest_id(root, 903)?
+        assert tree.advance(source, 3)?.events == []
+        write_proc(root, 903, "child", 900, 900)?
+        assert tree.advance(source, 4)?.events == [spawn(890, 900, "unannounced"), spawn(903, 900, "child")]
+
+        // A group mate without a parent in the tree is found, and exits are seen without a listing.
+        write_proc(root, 904, "mate", 1, 900)?
+        remove_proc(root, 890)?
+        write_newest_id(root, 904)?
+        assert tree.advance(source, 5)?.events == [spawn(904, 1, "mate"), exit(890, "unannounced")]
+        remove_proc(root, 903)?
+        assert tree.advance(source, 6)?.events == [exit(903, "child")]
+        assert tree.advance(source, 7)?.events == []
+        assert tree.pids() == [900, 904]
+    }
+}
+
+test "wrapped, distant and recycled ids are not missed" {
+    provide { std.sys.Host, std.Log.Null } {
+        let dir = std.r#test.TempDir.with_prefix("tree")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        write_proc(root, 1000, "root", 1, 1000)?
+        write_proc(root, 1001, "outsider", 1, 1001)?
+        let source = procscope.proc.procfs.ProcSource.new(root)
+        let tree = procscope.proc.tree.ProcessTree.new(1000, .None)
+        for tick in 0..3 {
+            write_newest_id(root, 1001)?
+            let _ = tree.advance(source, tick)?
+        }
+
+        write_proc(root, 1200, "distant", 1000, 1000)?
+        write_newest_id(root, 1200)?
+        assert tree.advance(source, 3)?.events == [spawn(1200, 1000, "distant")]
+        write_proc(root, 300, "wrapped", 1000, 1000)?
+        write_newest_id(root, 300)?
+        assert tree.advance(source, 4)?.events == [spawn(300, 1000, "wrapped")]
+
+        // The ids go on from 300 and reach the one an outsider had.
+        for tick in 5..7 {
+            write_newest_id(root, 1000)?
+            let _ = tree.advance(source, tick)?
+        }
+        write_proc(root, 1001, "recycled", 1000, 1000)?
+        write_newest_id(root, 1001)?
+        assert tree.advance(source, 7)?.events == [spawn(1001, 1000, "recycled")]
+    }
+}

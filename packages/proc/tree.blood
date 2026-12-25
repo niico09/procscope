@@ -3,7 +3,21 @@
 /// The tree starts from a root PID and an optional process group, follows descendants recursively
 /// by PPID, and keeps previously seen descendants tracked while they remain alive even after
 /// re-parenting.
+///
+/// Most processes of a desktop never belong to the tree. A process found outside it is not read
+/// again until the next full scan, because it cannot become a descendant later: only a recycled PID
+/// or a process that changes its group can enter the tree without being new.
 namespace procscope.proc.tree
+
+/// Time between two scans that read every process again.
+priv const FULL_SCAN_PERIOD_NS: u64 = 10_000_000_000
+
+/// Most new ids worth looking up one by one; beyond it, listing `/proc` costs less.
+priv const MAX_PROBED_IDS: i32 = 64
+
+/// Ids assigned after `after`, up to `newest`. Zero means unknown.
+@derive(Copy)
+priv struct RecentIds { after: i32, newest: i32 }
 
 /// Tracks the live process tree around a root PID across sampling ticks.
 pub struct ProcessTree {
@@ -11,12 +25,29 @@ pub struct ProcessTree {
     priv pgid: Option<i32>,
     /// Persisted membership only needs each tracked PID's last name.
     priv tracked: std.BTreeMap<i32, str>,
+    /// Running PIDs known to be outside the tree.
+    priv outsiders: Set<i32>,
+    priv next_full_scan_ns: u64,
+    /// Newest id the kernel had assigned at the last tick and at the one before; zero when unknown.
+    priv newest_id: i32,
+    priv previous_id: i32,
+}
+
+/// What one tick learned about the tree.
+pub struct TreeTick {
+    /// Spawns, then exits, each in ascending PID order.
+    events: Vec<procscope.core.model.ProcessEvent>,
+    /// `/proc/<pid>/stat` of every process read on this tick, which includes the whole tree.
+    stats: std.BTreeMap<i32, procscope.proc.procfs.ProcStat>,
 }
 
 /// Creates a tree rooted at `root_pid`, optionally including every process whose process group
 /// equals `pgid`.
 pub fn ProcessTree.new(root_pid: i32, pgid: Option<i32>) -> ProcessTree {
-    ProcessTree { root_pid, pgid, tracked: std.BTreeMap.new() }
+    ProcessTree {
+        root_pid, pgid, tracked: std.BTreeMap.new(), outsiders: Set.new(), next_full_scan_ns: 0,
+        newest_id: 0, previous_id: 0,
+    }
 }
 
 /// Root PID of this tree.
@@ -34,6 +65,59 @@ pub fn ProcessTree.pids(tree: ProcessTree) -> Vec<i32> { tree.tracked.keys_clone
 /// Unreadable or vanished pid entries are skipped with a warning.
 pub fn ProcessTree.refresh(mut tree: ProcessTree, source: procscope.proc.procfs.ProcSource) -> Vec<procscope.core.model.ProcessEvent> needs { std.sys.Fs, std.Log } fails { procscope.proc.procfs.ProcError } {
     tree.refresh_with_stats(source.stat_snapshot()?)
+}
+
+/// Like [[ProcessTree.refresh]], but at `now_ns` it only reads the processes that can belong to the
+/// tree: the tracked ones and the new ones. Every process is read again every few seconds.
+pub fn ProcessTree.advance(mut tree: ProcessTree, source: procscope.proc.procfs.ProcSource, now_ns: u64) -> TreeTick needs { std.sys.Fs, std.Log } fails { procscope.proc.procfs.ProcError } {
+    // Read before anything else: an id assigned after this point belongs to the next tick.
+    let newest = source.newest_id() ?? 0
+    let recent = RecentIds { after: tree.previous_id, newest }
+    let stats = if now_ns < tree.next_full_scan_ns && !may_have_grown(tree, source, recent) {
+        source.stats_of_present(tree.pids())
+    } else {
+        scan_candidates(mut tree, source, recent, now_ns)?
+    }
+    tree.previous_id = tree.newest_id
+    tree.newest_id = newest
+    let events = tree.refresh_with_stats(stats)
+    stats.for_each { pid, _ => if !tree.tracked.contains(pid) { let _ = tree.outsiders.insert(pid) } }
+    TreeTick { events, stats }
+}
+
+/// Whether a process or thread started since the tick before the last one is linked to the tree.
+///
+/// Ids are looked up for two ticks, because the kernel assigns an id before the process is visible.
+/// Without a usable range the answer is yes, which costs a listing of `/proc` and misses nothing.
+priv fn may_have_grown(tree: ProcessTree, source: procscope.proc.procfs.ProcSource, recent: RecentIds) -> bool needs { std.sys.Fs, std.Log } {
+    // Ids wrap around, so the newest one can be lower than an older one.
+    if recent.after == 0 || tree.newest_id < recent.after || recent.newest < tree.newest_id { return true }
+    if recent.newest - recent.after > MAX_PROBED_IDS { return true }
+    let ids = [id for id in recent.after + 1..recent.newest + 1 if !tree.tracked.contains(id)]
+    let grown = false
+    source.stats_of_present(ids).for_each { _, stat =>
+        if tree.tracked.contains(stat.ppid) || tree.pgid == .Some(stat.pgrp) { grown = true }
+    }
+    grown
+}
+
+/// Lists `/proc` and reads every process that is not a known outsider, or all of them when a full
+/// scan is due.
+priv fn scan_candidates(mut tree: ProcessTree, source: procscope.proc.procfs.ProcSource, recent: RecentIds, now_ns: u64) -> std.BTreeMap<i32, procscope.proc.procfs.ProcStat> needs { std.sys.Fs, std.Log } fails { procscope.proc.procfs.ProcError } {
+    let running = source.pids()?
+    if now_ns >= tree.next_full_scan_ns {
+        tree.outsiders = Set.new()
+        tree.next_full_scan_ns = now_ns.saturating_add(FULL_SCAN_PERIOD_NS)
+    }
+    let outsiders: Set<i32> = Set.new()
+    let candidates: Vec<i32> = []
+    for pid in running {
+        // A recent id is a new process, even when an outsider had the same one before.
+        let is_recent = pid > recent.after && pid <= recent.newest
+        if tree.outsiders.contains(pid) && !is_recent { let _ = outsiders.insert(pid) } else { candidates.push(pid) }
+    }
+    tree.outsiders = move outsiders
+    source.stats_of(candidates)
 }
 
 /// Updates the tracked tree from an already read `/proc/<pid>/stat` snapshot. Spawns come first,

@@ -33,6 +33,7 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - [x] T7 (S2) Parity check between the Rust and Blood binaries, with overhead measured.
 - [x] T8 (S5) Remove Rust, update README, `CLAUDE.md` and `docs/plan.md`.
 - [x] T12 (S1) Independent verification of the whole branch, then push `feat/blood-migration` and open one PR to `main`. Depends on every other task.
+- [x] T13 (S2, L9) Bring sampling overhead under 1% of a core. Route: inline. Branch `perf/sampling-cpu`, on top of `feat/blood-migration`.
 
 ## Log
 
@@ -80,5 +81,12 @@ Toolchain: Blood 0.0.22, pinned in `workspace.blood`. Runner: `blood check`, `bl
 - Accepted differences: under extreme output (a target that runs `yes`) Ctrl-C took 95 s against 5 s, with no line lost, because Blood stores lines about three times slower; at 150,000 lines/s it took fewer samples (10 against 18). Under a mixed stress load, 5 of 150 marks were refused with `database is locked`, against none. A version 0 database that already has a `runs` table gives another error text. Long command lines have no tooltip with the full text.
 - Not checked: AMD hardware, NVML failures on a live driver, and the WebGPU path of the dashboard.
 - T8: Rust and `ui/` removed after the conditions of S5 were met; README, `CLAUDE.md` and `docs/plan.md` updated.
+- L9 (2026-12-25, owner, verbatim): "seguí con la CPU, bajala a menos de 1%".
+- T13 cause, CPU per tick after a 250 ms sleep: `smaps_rollup` of one 526 MB process 4.5 ms, `stat` of all 490 processes 4.1 ms, NVML about 2 ms, and 5.9 ms with an idle GPU. The budget for 1% is 2.5 ms.
+- T13 changes: `ProcessTree.advance` reads the tracked processes and the ids assigned since the last ticks, with a full scan every 10 s; `MemoryTracker` keeps a rollup for 2 to 10 s and shifts it by the change in `VmRSS`; NVML is queried once per second, and utilization only when the tree uses the device. `VmRSS` cannot replace the rollup: with NVENC it was 54% higher.
+- T13 result, one profiler at a time at 250 ms: mixed workload 0.89% (0.86, 0.87, 0.93) against 5.27% before; twelve processes of 150 MB 0.74% against 4.75% (one round); an idle target 0.39% against 2.89% with only the first change.
+- T13 fidelity: both binaries attached to the same applications recorded the same spawn and exit events (20 and 54) and the same anomalies, with RSS and PSS means within 0.6%. Fixed during the work: after a fork the parent kept its old PSS and the tree counted shared pages twice, so a large process that starts, shrinks or exits discards every rollup.
+- T13 tradeoffs: GPU peaks under one second can be missed (maximum 5% against 10% in one run), and PSS between rollups is an estimate. A process that joins the group without being new is found up to 10 s later. Trees with many large processes that start and exit constantly fall back to the old cost of a rollup per tick.
+- T13 checks: 304 tests, `binary_check.sh`, `e2e.mjs` and `blood lint` passed; six deliberate faults each made a test fail.
 
 Sources: https://blood-lang.org/, https://github.com/anomalyco/blood/tree/v0.0.22

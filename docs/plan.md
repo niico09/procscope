@@ -45,7 +45,7 @@ Constraints:
 
 ## Metrics and collection
 
-The collector must introduce the lowest possible overhead (target: < 1% CPU, minimal memory; not met yet, see Risks) and measure the **whole process tree** (essential for Tauri/WebKitGTK, Electron or Godot apps that spawn renderer, GPU and worker processes):
+The collector must introduce the lowest possible overhead (target: < 1% CPU, minimal memory) and measure the **whole process tree** (essential for Tauri/WebKitGTK, Electron or Godot apps that spawn renderer, GPU and worker processes):
 
 - **Process tree:** dynamic discovery of the root PID and its descendants at each interval (200-500 ms configurable), recording subprocess spawn/exit. In `run`, the target starts in its own process group (`setpgid`); a recursive PPID scan of `/proc` also captures subprocesses re-parented elsewhere. Descendants previously seen in the tree stay tracked while alive.
 - **CPU:** total % of the tree and per-subprocess breakdown (`/proc/<pid>/stat` deltas relative to system ticks).
@@ -115,7 +115,7 @@ The layout may change as long as the core stays testable without a GPU, without 
 | Risk | Mitigation |
 | --- | --- |
 | Collector overhead distorts measurements | Read `/proc` directly, no external processes on the sampling path, batch SQLite writes, configurable interval |
-| Overhead is above the 1% target: about 5% of a core on a mixed workload at 250 ms, most of it kernel time reading `/proc` | Open. Reduce the reads per tick, for example the scan of every process on the system |
+| Overhead grows with the system or with the application | Measured 0.89% of a core on a mixed workload at 250 ms. Each tick only reads the processes of the tree and the new ones; PSS and NVML are read less often than the rest. Very busy trees can still exceed 1% |
 | Blood is pre-alpha and may break or disappear | Pinned toolchain; the Rust implementation stays in the history up to commit `aac1c6d` |
 | Subprocesses escape the tree (re-parenting, double fork) | Own process group plus recursive PPID scan and tracking of previously seen descendants |
 | RSS double counts shared memory in WebKit/Chromium trees | Use PSS from `smaps_rollup` as the primary memory metric |
