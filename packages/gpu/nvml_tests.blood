@@ -90,7 +90,7 @@ test "failing nvml loader degrades to noop without trapping" {
 test "sampling merges devices, degrades failed metrics and warns once" {
     let messages = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move messages)
-    provide { Nvml.TwoGpus, std.Log.Recorder(messages) } {
+    provide { Nvml.TwoGpus, std.sys.Clock.Test, std.Log.Recorder(messages) } {
         let collector = NvmlGpuCollector.init()?
         let first = collector.sample([10, 11])
         assert first.device_gpu_pct == .Some(50.0)
@@ -99,6 +99,7 @@ test "sampling merges devices, degrades failed metrics and warns once" {
         assert first.processes.lookup(10) == .Some(GpuProcessMetrics { gpu_pct: .Some(25.0), vram_bytes: .Some(601) })
         assert first.processes.len() == 1
 
+        std.sys.Clock.Test.advance(std.time.seconds(1))
         // The newest timestamp of any process is remembered, so old samples are not reported again.
         let second = collector.sample([10, 11])
         assert second.processes.lookup(10) == .Some(GpuProcessMetrics { gpu_pct: .None, vram_bytes: .Some(601) })
@@ -118,4 +119,37 @@ test "nvml codes and sentinels are decoded" {
     assert nvml_error(9, "") == .DriverNotLoaded
     assert nvml_error(999, "") == .Unknown
     assert nvml_error(500, "") == .Unexpected(500)
+}
+
+test "an answer of the driver is used for one second and only for live processes" {
+    provide { Nvml.TwoGpus, std.sys.Clock.Test, std.Log.Null } {
+        let collector = NvmlGpuCollector.init()?
+        let first = collector.sample([10])
+        assert first.processes.lookup(10) == .Some(GpuProcessMetrics { gpu_pct: .Some(25.0), vram_bytes: .Some(601) })
+
+        std.sys.Clock.Test.advance(std.time.millis(999))
+        assert collector.sample([10]) == first
+        let without = collector.sample([11])
+        assert without.processes.is_empty()
+        assert without.device_gpu_pct == .Some(50.0)
+
+        // The driver has no newer utilization, which shows that it was asked again.
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        assert collector.sample([10]).processes.lookup(10) == .Some(GpuProcessMetrics { gpu_pct: .None, vram_bytes: .Some(601) })
+    }
+}
+
+test "utilization is not queried for processes that do not use the gpu" {
+    let messages = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move messages)
+    provide { Nvml.TwoGpus, std.sys.Clock.Test, std.Log.Recorder(messages) } {
+        let collector = NvmlGpuCollector.init()?
+        let snapshot = collector.sample([42])
+        assert snapshot.processes.is_empty()
+        assert snapshot.device_gpu_pct == .Some(50.0)
+    }
+    // Device 1 fails that query, so asking would have left a warning.
+    assert std.sync.Shared.with_mutex(messages, { mut kept => kept.clone() }) == [
+        "NVML memory_info failed: the requested operation is not available on the target device",
+    ]
 }

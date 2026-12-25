@@ -4,6 +4,10 @@
 /// process utilization samples for SM utilization since the previous timestamp. Device totals come
 /// from the utilization rates and memory info. The library itself sits behind the `Nvml` service.
 ///
+/// The per-process queries cost milliseconds of CPU, most of all on an idle GPU, so the driver is
+/// asked once per second and the answer stays in use until the next time. The utilization query is
+/// skipped while no wanted process uses the device.
+///
 /// Every NVML error degrades the affected metric to `.None` and logs a warning once per error
 /// category, so a permanently failing call does not spam the log on every sampling tick.
 ///
@@ -15,26 +19,45 @@ namespace procscope.gpu
 /// Log target of sampling warnings.
 priv const SAMPLING_LOG_TARGET: str = "procscope::gpu"
 
+/// Time between two rounds of NVML queries.
+priv const QUERY_PERIOD_NS: u64 = 1_000_000_000
+
 /// NVIDIA backend over a runtime-loaded NVML library.
 pub struct NvmlGpuCollector {
     /// Last process-utilization timestamp (microseconds) queried per device index.
     priv last_timestamps: Map<u32, u64>,
     /// Warning categories already emitted, to avoid per-tick log spam.
     priv warned: Set<str>,
+    /// Answer of the last round, for every process of the tree at that time.
+    priv latest: GpuSnapshot,
+    priv next_query_ns: u64,
 }
 
 /// Builds a collector, failing with the reason when NVML is not available or cannot be
 /// initialized, so callers can degrade to another backend.
 pub fn NvmlGpuCollector.init() -> NvmlGpuCollector needs { Nvml } fails { NvmlError } {
     Nvml.load()?
-    NvmlGpuCollector { last_timestamps: Map.new(), warned: Set.new() }
+    NvmlGpuCollector { last_timestamps: Map.new(), warned: Set.new(), latest: GpuSnapshot.new(), next_query_ns: 0 }
 }
 
-/// Samples every device and keeps the processes listed in `pids`.
-pub fn NvmlGpuCollector.sample(mut collector: NvmlGpuCollector, pids: [i32]) -> GpuSnapshot needs { Nvml, std.Log } {
-    let snapshot = GpuSnapshot.new()
+/// Metrics of the processes listed in `pids` and of the devices, at most one second old. A process
+/// that starts between two rounds has no metrics until the next one.
+pub fn NvmlGpuCollector.sample(mut collector: NvmlGpuCollector, pids: [i32]) -> GpuSnapshot needs { Nvml, std.sys.Clock, std.Log } {
     let wanted: Set<i32> = Set.new()
     for pid in pids { let _ = wanted.insert(pid) }
+    let now_ns = std.sys.Clock.now()
+    if now_ns >= collector.next_query_ns {
+        collector.latest = collector.query(wanted)
+        collector.next_query_ns = now_ns.saturating_add(QUERY_PERIOD_NS)
+    }
+    let snapshot = collector.latest.clone()
+    snapshot.processes.retain { pid, _ => wanted.contains(pid) }
+    snapshot
+}
+
+/// Asks every device and keeps the `wanted` processes.
+priv fn NvmlGpuCollector.query(mut collector: NvmlGpuCollector, wanted: Set<i32>) -> GpuSnapshot needs { Nvml, std.Log } {
+    let snapshot = GpuSnapshot.new()
 
     let device_count = try { Nvml.device_count()? } catch { error => {
         warn_call_failed(mut collector.warned, "device_count", error)
@@ -48,9 +71,14 @@ pub fn NvmlGpuCollector.sample(mut collector: NvmlGpuCollector, pids: [i32]) -> 
         } }
         if collector.device_gpu_pct(device) is .Some(value) { device_gpu_values.push(value) }
         snapshot.device_vram_bytes = sum_opt_u64(snapshot.device_vram_bytes, collector.device_vram(device))
+        let is_used = false
         collector.process_vram(device).for_each { pid, vram_bytes =>
-            if wanted.contains(pid) { add_process_metrics(mut snapshot.processes, pid, GpuProcessMetrics { vram_bytes }) }
+            if wanted.contains(pid) {
+                is_used = true
+                add_process_metrics(mut snapshot.processes, pid, GpuProcessMetrics { vram_bytes })
+            }
         }
+        if !is_used { continue }
         collector.process_gpu_pct(index, device, wanted).for_each { pid, gpu_pct =>
             add_process_metrics(mut snapshot.processes, pid, GpuProcessMetrics { gpu_pct: .Some(gpu_pct) })
         }
