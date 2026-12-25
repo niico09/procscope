@@ -1,0 +1,87 @@
+/// When a rollup is read again and what is reported in between.
+namespace procscope.proc.procfs
+
+priv const MB: u64 = 1024 * 1024
+priv const SECOND_NS: u64 = 1_000_000_000
+
+priv fn write_memory(root: str, vm_rss_mb: u64, rss_mb: u64, pss_mb: u64) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    procscope.proc.fixture_tests.write_file("$root/70/status", "VmRSS:\t${vm_rss_mb * 1024} kB\nThreads:\t1\n")?
+    procscope.proc.fixture_tests.write_file("$root/70/smaps_rollup", "Rss: ${rss_mb * 1024} kB\nPss: ${pss_mb * 1024} kB\n")?
+}
+
+priv fn read_mb(mut tracker: MemoryTracker, source: ProcSource, now_ns: u64) -> (u64, u64) needs { std.sys.Fs } fails { ProcError } {
+    let memory = tracked_memory(mut tracker, source, 70, source.status(70)?, now_ns)?
+    (memory.rss_bytes / MB, memory.pss_bytes / MB)
+}
+
+test "a rollup is shifted by VmRSS until it is old" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("memory")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = ProcSource.new(dir.path())
+        let tracker = MemoryTracker.new()
+        // VmRSS counts 50 MB of device mappings that the rollup leaves out.
+        write_memory(dir.path(), 150, 100, 80)?
+        assert read_mb(mut tracker, source, 0)? == (100, 80)
+
+        write_memory(dir.path(), 153, 103, 40)?
+        assert read_mb(mut tracker, source, SECOND_NS)? == (103, 83)
+        write_memory(dir.path(), 148, 98, 40)?
+        assert read_mb(mut tracker, source, SECOND_NS)? == (98, 78)
+        assert read_mb(mut tracker, source, 4 * SECOND_NS)? == (98, 40)
+    }
+}
+
+test "a jump in VmRSS reads a new rollup in the same tick" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("memory")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = ProcSource.new(dir.path())
+        let tracker = MemoryTracker.new()
+        write_memory(dir.path(), 100, 100, 80)?
+        assert read_mb(mut tracker, source, 0)? == (100, 80)
+        // Mapping 60 MB of shared memory raises RSS, and PSS by much less.
+        write_memory(dir.path(), 160, 160, 95)?
+        assert read_mb(mut tracker, source, 1)? == (160, 95)
+        write_memory(dir.path(), 100, 100, 70)?
+        assert read_mb(mut tracker, source, 2)? == (100, 70)
+    }
+}
+
+test "a larger process keeps its rollup for longer, up to a limit" {
+    assert rollup_period_ns(0) == 2 * SECOND_NS
+    assert rollup_period_ns(100_000_000) == 2 * SECOND_NS
+    assert rollup_period_ns(250_000_000) == 5 * SECOND_NS
+    assert rollup_period_ns(std.u64.MAX) == 10 * SECOND_NS
+}
+
+priv fn statuses(entries: [(i32, u64)]) -> std.BTreeMap<i32, StatusInfo> {
+    let result: std.BTreeMap<i32, StatusInfo> = std.BTreeMap.new()
+    for (pid, mb) in entries { result.insert(pid, StatusInfo { threads: .Some(1), vm_rss_bytes: .Some(mb * MB) }) }
+    result
+}
+
+/// Whether the rollup of process 70, of 100 MB, is still in use after the tree went from `before`
+/// to `after`.
+priv fn keeps_rollup(before: [(i32, u64)], after: [(i32, u64)]) -> bool {
+    let tracker = MemoryTracker.new()
+    for (pid, mb) in before {
+        let memory = MemoryInfo { rss_bytes: mb * MB, pss_bytes: mb * MB }
+        tracker.readings.insert(pid, MemoryReading { memory, vm_rss_bytes: mb * MB, read_ns: 0 })
+    }
+    tracker.begin_tick(statuses(after))
+    tracker.readings.contains(70)
+}
+
+test "a fork, an exec or an exit of a large process discards every rollup" {
+    assert keeps_rollup([(70, 100)], [(70, 100)])
+    // A fork shares the pages of its parent, whose VmRSS does not change.
+    assert !keeps_rollup([(70, 100)], [(70, 100), (71, 100)])
+    // The child runs another program, or exits, and the parent owns its pages alone again.
+    assert !keeps_rollup([(70, 100), (71, 100)], [(70, 100), (71, 5)])
+    assert !keeps_rollup([(70, 100), (71, 100)], [(70, 100)])
+    // Small processes cannot move the total enough, and growth is not sharing.
+    assert keeps_rollup([(70, 100)], [(70, 100), (71, 7)])
+    assert keeps_rollup([(70, 100), (71, 7)], [(70, 100)])
+    assert keeps_rollup([(70, 100), (71, 7)], [(70, 100), (71, 90)])
+}

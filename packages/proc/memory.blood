@@ -1,0 +1,88 @@
+/// Memory of each process at every tick without a page-table walk at every tick.
+///
+/// `/proc/<pid>/smaps_rollup` is the only source of PSS, and the kernel walks every page of the
+/// process to produce it: milliseconds for a large one. `VmRSS` costs microseconds, but it also
+/// counts device mappings that `smaps_rollup` leaves out, so it cannot replace the rollup. It does
+/// move with it, so between two rollups the last one is shifted by the change in `VmRSS`.
+///
+/// Source: <https://docs.kernel.org/filesystems/proc.html>
+namespace procscope.proc.procfs
+
+/// Shortest and longest time a rollup stays in use.
+priv const MIN_ROLLUP_PERIOD_NS: u64 = 2_000_000_000
+priv const MAX_ROLLUP_PERIOD_NS: u64 = 10_000_000_000
+
+/// Time a rollup stays in use per resident byte: 2 s for every 100 MB. A rollup costs in proportion
+/// to its pages, so this keeps its share of CPU the same for a large process and a small one.
+priv const ROLLUP_PERIOD_NS_PER_BYTE: u64 = 20
+
+/// Change in `VmRSS` that makes a rollup unusable. It is half of the smallest jump the anomaly
+/// engine reports by default, so every reported spike rests on a rollup of its own tick.
+priv const MAX_SHIFT_BYTES: u64 = 8 * 1024 * 1024
+
+/// A rollup and what `VmRSS` was when it was read.
+@derive(Copy)
+priv struct MemoryReading { memory: MemoryInfo, vm_rss_bytes: u64, read_ns: u64 }
+
+/// Remembers the last rollup of each process of a tree.
+pub struct MemoryTracker { priv readings: Map<i32, MemoryReading> }
+
+/// Creates an empty tracker, which reads a rollup for every process it meets.
+pub fn MemoryTracker.new() -> MemoryTracker { MemoryTracker { readings: Map.new() } }
+
+/// Starts a tick with the `status` of every process of the tree.
+///
+/// PSS splits shared pages among the processes that map them, so a fork, an exec or an exit changes
+/// the PSS of the relatives while their `VmRSS` stays the same. When a process large enough to
+/// matter appears, shrinks or goes away, every rollup is read again; otherwise the tree would count
+/// the same pages twice until the next rollup.
+pub fn MemoryTracker.begin_tick(mut tracker: MemoryTracker, statuses: std.BTreeMap<i32, StatusInfo>) {
+    let kept: Map<i32, MemoryReading> = Map.with_capacity(statuses.len())
+    let sharing_changed = false
+    statuses.for_each { pid, status =>
+        let vm_rss_bytes = status.vm_rss_bytes ?? 0
+        match tracker.readings.lookup(pid) {
+            .Some(reading) => {
+                if reading.vm_rss_bytes.saturating_sub(vm_rss_bytes) >= MAX_SHIFT_BYTES { sharing_changed = true }
+                kept.insert(pid, reading)
+            }
+            .None => if vm_rss_bytes >= MAX_SHIFT_BYTES { sharing_changed = true },
+        }
+    }
+    tracker.readings.for_each { pid, reading =>
+        if !statuses.contains(pid) && reading.vm_rss_bytes >= MAX_SHIFT_BYTES { sharing_changed = true }
+    }
+    tracker.readings = if sharing_changed { Map.new() } else { move kept }
+}
+
+/// Memory of `pid` at `now_ns`: a new rollup when the last one is missing, old or far from the
+/// current `VmRSS`, and otherwise the last one shifted by the change in `VmRSS`.
+priv fn tracked_memory(mut tracker: MemoryTracker, source: ProcSource, pid: i32, status: StatusInfo, now_ns: u64) -> MemoryInfo needs { std.sys.Fs } fails { ProcError } {
+    let .Some(vm_rss_bytes) = status.vm_rss_bytes else { return memory_with(source, pid, status)? }
+    if tracker.readings.lookup(pid) is .Some(reading) && is_usable(reading, vm_rss_bytes, now_ns) {
+        return shifted(reading, vm_rss_bytes)
+    }
+    let memory = memory_with(source, pid, status)?
+    tracker.readings.insert(pid, MemoryReading { memory, vm_rss_bytes, read_ns: now_ns })
+    memory
+}
+
+priv fn is_usable(reading: MemoryReading, vm_rss_bytes: u64, now_ns: u64) -> bool {
+    let shift = std.num.max(vm_rss_bytes, reading.vm_rss_bytes) - std.num.min(vm_rss_bytes, reading.vm_rss_bytes)
+    now_ns.saturating_sub(reading.read_ns) < rollup_period_ns(vm_rss_bytes) && shift < MAX_SHIFT_BYTES
+}
+
+priv fn rollup_period_ns(vm_rss_bytes: u64) -> u64 {
+    std.num.min(std.num.max(vm_rss_bytes.saturating_mul(ROLLUP_PERIOD_NS_PER_BYTE), MIN_ROLLUP_PERIOD_NS), MAX_ROLLUP_PERIOD_NS)
+}
+
+/// The rollup moved by the change in `VmRSS` since it was read, with PSS never above RSS.
+priv fn shifted(reading: MemoryReading, vm_rss_bytes: u64) -> MemoryInfo {
+    let rss_bytes = shift(reading.memory.rss_bytes, reading.vm_rss_bytes, vm_rss_bytes)
+    let pss_bytes = shift(reading.memory.pss_bytes, reading.vm_rss_bytes, vm_rss_bytes)
+    MemoryInfo { rss_bytes, pss_bytes: std.num.min(pss_bytes, rss_bytes) }
+}
+
+priv fn shift(value: u64, from: u64, to: u64) -> u64 {
+    if to >= from { value.saturating_add(to - from) } else { value.saturating_sub(from - to) }
+}

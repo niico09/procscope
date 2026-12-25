@@ -19,6 +19,7 @@ pub struct Sampler {
     priv gpu: procscope.gpu.GpuCollector,
     priv writer: procscope.store.BatchWriter,
     priv cpu: procscope.proc.procfs.CpuTracker,
+    priv memory: procscope.proc.procfs.MemoryTracker,
     priv tree: procscope.proc.tree.ProcessTree,
     /// Monotonic instant of `t_ms = 0`.
     priv start_ns: u64,
@@ -29,7 +30,8 @@ pub fn Sampler.new(
     move source: procscope.proc.procfs.ProcSource, move gpu: procscope.gpu.GpuCollector,
     move writer: procscope.store.BatchWriter, move tree: procscope.proc.tree.ProcessTree, start_ns: u64,
 ) -> Sampler {
-    Sampler { source, gpu, writer, cpu: procscope.proc.procfs.CpuTracker.new(), tree, start_ns }
+    Sampler { source, gpu, writer, cpu: procscope.proc.procfs.CpuTracker.new(),
+        memory: procscope.proc.procfs.MemoryTracker.new(), tree, start_ns }
 }
 
 /// Samples the tree once and buffers the result.
@@ -42,12 +44,11 @@ pub fn Sampler.tick(mut sampler: Sampler, mut store: procscope.store.Store, run_
 {
     let now_ns = std.sys.Clock.now()
     let t_ms = now_ns.saturating_sub(sampler.start_ns) / 1_000_000
-    // Every /proc/<pid>/stat is read once per tick, and the same snapshot feeds tree discovery,
+    // Each /proc/<pid>/stat is read at most once per tick, and the same snapshot feeds tree discovery,
     // CPU accounting and process metrics.
-    let stats = sampler.source.stat_snapshot() catch { error => fail proc_failure(error) }
-    let changes = sampler.tree.refresh_with_stats(stats)
+    let scan = sampler.tree.advance(sampler.source, now_ns) catch { error => fail proc_failure(error) }
     let pids = sampler.tree.pids()
-    let processes = sample_processes(mut sampler, stats, pids)
+    let processes = sample_processes(mut sampler, scan.stats, pids, now_ns)
     let device = sampler.gpu.sample(pids)
     for index in 0..processes.len() {
         if device.processes.get_view(processes[index].pid) is .Some(metrics) {
@@ -58,7 +59,7 @@ pub fn Sampler.tick(mut sampler: Sampler, mut store: procscope.store.Store, run_
     let sample = aggregate_tree(t_ms, processes, device)
     sampler.writer.push_sample(run_id, sample)
     for process in processes { sampler.writer.push_process_sample(run_id, t_ms, process) }
-    for event in events_for_tick(t_ms, changes) { sampler.writer.push_event(run_id, event) }
+    for event in events_for_tick(t_ms, scan.events) { sampler.writer.push_event(run_id, event) }
     let _ = sampler.writer.flush_if_due(mut store, now_ns) catch {
         error => {
             if !error.is_transient() { fail store_failure(error) }
@@ -83,7 +84,7 @@ pub fn Sampler.finish(move sampler: Sampler, mut store: procscope.store.Store)
 
 /// The metrics of every tracked process that is still there, without its GPU use.
 priv fn sample_processes(
-    mut sampler: Sampler, stats: std.BTreeMap<i32, procscope.proc.procfs.ProcStat>, pids: Vec<i32>,
+    mut sampler: Sampler, stats: std.BTreeMap<i32, procscope.proc.procfs.ProcStat>, pids: Vec<i32>, now_ns: u64,
 ) -> Vec<procscope.core.model.ProcessSample> needs { std.sys.Fs, std.Log } {
     let ticks: Vec<(i32, u64)> = []
     for pid in pids { if stats.get_cloned(pid) is .Some(stat) { ticks.push((pid, stat.cpu_ticks())) } }
@@ -94,10 +95,13 @@ priv fn sample_processes(
             Map.new()
         }
     }
+    let statuses = sampler.source.statuses_of(pids)
+    sampler.memory.begin_tick(statuses)
     let samples: Vec<procscope.core.model.ProcessSample> = []
     for pid in pids {
         let .Some(stat) = stats.get_cloned(pid) else { continue }
-        if sampler.source.sample_process_or_skip_with(stat, usage.get(pid) ?? 0.0) is .Some(sample) { samples.push(sample) }
+        let .Some(status) = statuses.get_cloned(pid) else { continue }
+        if sampler.source.sample_process_or_skip_with(stat, status, usage.get(pid) ?? 0.0, mut sampler.memory, now_ns) is .Some(sample) { samples.push(sample) }
     }
     samples
 }

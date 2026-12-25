@@ -41,9 +41,16 @@ pub fn ProcSource.stat(source: ProcSource, pid: i32) -> ProcStat needs { std.sys
 ///
 /// Unreadable or vanished entries are skipped with a warning.
 pub fn ProcSource.stat_snapshot(source: ProcSource) -> std.BTreeMap<i32, ProcStat> needs { std.sys.Fs, std.Log } fails { ProcError } {
+    source.stats_of(source.pids()?)
+}
+
+/// Reads and parses `/proc/<pid>/stat` for each of `pids`, keyed by PID.
+///
+/// Unreadable or vanished entries are skipped with a warning.
+pub fn ProcSource.stats_of(source: ProcSource, pids: [i32]) -> std.BTreeMap<i32, ProcStat> needs { std.sys.Fs, std.Log } {
     let stats: std.BTreeMap<i32, ProcStat> = std.BTreeMap.new()
     let buffer = std.bytes.Bytes.with_capacity(READ_CAPACITY)
-    for pid in source.pids()? {
+    for pid in pids {
         try {
             let stat = read_stat(source, pid, mut buffer)?
             stats.insert(pid, move stat)
@@ -52,6 +59,32 @@ pub fn ProcSource.stat_snapshot(source: ProcSource) -> std.BTreeMap<i32, ProcSta
         }
     }
     stats
+}
+
+/// Reads and parses `/proc/<pid>/stat` for those of `ids` that exist, keyed by PID. Unlike
+/// [[ProcSource.stats_of]], it expects some to be gone and only warns about the others.
+pub fn ProcSource.stats_of_present(source: ProcSource, ids: [i32]) -> std.BTreeMap<i32, ProcStat> needs { std.sys.Fs, std.Log } {
+    let stats: std.BTreeMap<i32, ProcStat> = std.BTreeMap.new()
+    let buffer = std.bytes.Bytes.with_capacity(READ_CAPACITY)
+    for id in ids {
+        try {
+            let stat = read_stat(source, id, mut buffer)?
+            stats.insert(id, move stat)
+        } catch {
+            error => if !is_gone(error) { warn_skipped("skipping unreadable /proc entry", id, error) },
+        }
+    }
+    stats
+}
+
+/// The newest process or thread id the kernel has assigned, from `/proc/loadavg`; `.None` when it
+/// is not available.
+pub fn ProcSource.newest_id(source: ProcSource) -> Option<i32> needs { std.sys.Fs } {
+    let buffer = std.bytes.Bytes.with_capacity(READ_CAPACITY)
+    if (try read_bytes(std.path.join(source.root, "loadavg"), mut buffer)).is_err() { return .None }
+    let line = buffer.view_of().trim_ascii()
+    let .Some(space) = line.rfind_byte(' ') else { return .None }
+    (try parse_i32(line[space + 1..])).ok()
 }
 
 /// Reads `/proc/<pid>/cmdline` as individual arguments. Bytes that are not UTF-8 are replaced.
@@ -84,6 +117,19 @@ pub fn ProcSource.status(source: ProcSource, pid: i32) -> StatusInfo needs { std
     }
 }
 
+/// Reads `/proc/<pid>/status` for each of `pids`, keyed by PID.
+///
+/// Unreadable or vanished entries are skipped with a warning.
+pub fn ProcSource.statuses_of(source: ProcSource, pids: [i32]) -> std.BTreeMap<i32, StatusInfo> needs { std.sys.Fs, std.Log } {
+    let statuses: std.BTreeMap<i32, StatusInfo> = std.BTreeMap.new()
+    for pid in pids {
+        try { statuses.insert(pid, source.status(pid)?) } catch {
+            error => warn_skipped("skipping unreadable /proc entry", pid, error),
+        }
+    }
+    statuses
+}
+
 /// Reads the thread count from `/proc/<pid>/status`.
 pub fn ProcSource.threads(source: ProcSource, pid: i32) -> u32 needs { std.sys.Fs } fails { ProcError } {
     require_threads(source, pid, source.status(pid)?)?
@@ -113,20 +159,21 @@ pub fn ProcSource.cpu_stat(source: ProcSource) -> CpuStat needs { std.sys.Fs } f
 
 /// Builds a `ProcessSample` for `pid` using the supplied CPU percentage.
 pub fn ProcSource.sample_process(source: ProcSource, pid: i32, cpu_pct: f64) -> procscope.core.model.ProcessSample needs { std.sys.Fs } fails { ProcError } {
-    source.sample_process_with(source.stat(pid)?, cpu_pct)?
+    let memory = MemoryTracker.new()
+    source.sample_process_with(source.stat(pid)?, source.status(pid)?, cpu_pct, mut memory, 0)?
 }
 
-/// Builds a `ProcessSample` from an already parsed `/proc/<pid>/stat`. The GPU fields stay `.None`.
-pub fn ProcSource.sample_process_with(source: ProcSource, stat: ProcStat, cpu_pct: f64) -> procscope.core.model.ProcessSample needs { std.sys.Fs } fails { ProcError } {
+/// Builds a `ProcessSample` at `now_ns` from its parsed `/proc/<pid>/stat` and `status`, with the memory
+/// that `memory` follows across ticks. The GPU fields stay `.None`.
+pub fn ProcSource.sample_process_with(source: ProcSource, stat: ProcStat, status: StatusInfo, cpu_pct: f64, mut memory: MemoryTracker, now_ns: u64) -> procscope.core.model.ProcessSample needs { std.sys.Fs } fails { ProcError } {
     let pid = stat.pid
     let cmdline = source.cmdline(pid)?
-    let status = source.status(pid)?
-    let memory = memory_with(source, pid, status)?
+    let used = tracked_memory(mut memory, source, pid, status, now_ns)?
     let threads = require_threads(source, pid, status)?
     let fds = source.fd_count(pid)?
     procscope.core.model.ProcessSample {
-        pid, ppid: stat.ppid, name: stat.comm.clone(), cmdline, cpu_pct, rss_bytes: memory.rss_bytes,
-        pss_bytes: memory.pss_bytes, threads, fds, gpu_pct: .None, vram_bytes: .None,
+        pid, ppid: stat.ppid, name: stat.comm.clone(), cmdline, cpu_pct, rss_bytes: used.rss_bytes,
+        pss_bytes: used.pss_bytes, threads, fds, gpu_pct: .None, vram_bytes: .None,
     }
 }
 
@@ -143,8 +190,8 @@ pub fn ProcSource.sample_process_or_skip(source: ProcSource, pid: i32, cpu_pct: 
 
 /// Like [[ProcSource.sample_process_with]], but logs a warning and returns `.None` for unreadable
 /// or vanished entries.
-pub fn ProcSource.sample_process_or_skip_with(source: ProcSource, stat: ProcStat, cpu_pct: f64) -> Option<procscope.core.model.ProcessSample> needs { std.sys.Fs, std.Log } {
-    try { .Some(source.sample_process_with(stat, cpu_pct)?) } catch {
+pub fn ProcSource.sample_process_or_skip_with(source: ProcSource, stat: ProcStat, status: StatusInfo, cpu_pct: f64, mut memory: MemoryTracker, now_ns: u64) -> Option<procscope.core.model.ProcessSample> needs { std.sys.Fs, std.Log } {
+    try { .Some(source.sample_process_with(stat, status, cpu_pct, mut memory, now_ns)?) } catch {
         error => {
             warn_skipped("skipping unreadable /proc entry", stat.pid, error)
             .None
@@ -157,6 +204,14 @@ priv fn warn_skipped(message: str, pid: i32, error: ProcError) needs { std.Log }
     if !std.Log.enabled(.Warn, LOG_TARGET) { return }
     let text = "$error"
     std.Log.log(.Warn, LOG_TARGET, message, [.Int("pid", pid.to_i64()), .Str("error", text)])
+}
+
+/// Whether the process does not exist, or stopped existing between the open and the read.
+priv fn is_gone(error: ProcError) -> bool {
+    match error {
+        .Io { kind, .. } => kind == .NotFound || kind == .Other { code: std.os.ESRCH },
+        _ => false,
+    }
 }
 
 priv fn pid_path(source: ProcSource, pid: i32, name: str) -> str { std.path.join(source.root, "$pid/$name") }
